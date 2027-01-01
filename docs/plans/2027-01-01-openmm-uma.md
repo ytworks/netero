@@ -1,6 +1,6 @@
 # UMA-S・UMA-M 専用 OpenMM プラグイン
 
-Status: Planned
+Status: In progress
 
 ## 背景
 

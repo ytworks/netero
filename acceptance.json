@@ -1,0 +1,11 @@
+{
+  "energy_abs_ev": 0.0001,
+  "energy_per_atom_ev": 0.00003,
+  "force_rmse_ev_A": 0.00003,
+  "force_max_ev_A": 0.0002,
+  "layer_atol": 0.0001,
+  "layer_rtol": 0.001,
+  "directional_ev_A": 0.003,
+  "constraint_relative": 0.00001,
+  "nve_ev_atom_ps": 0.001
+}
