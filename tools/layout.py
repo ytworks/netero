@@ -75,7 +75,7 @@ def _dense(shape):
     )
 
 
-def estimate(model, atoms, edges, chunk_size=4096, capacity=None):
+def estimate(model, atoms, edges, chunk_size=4096, capacity=None, geometry_cache_mib=256, recompute=False):
     """One general network force evaluation. E counts directed, active edges."""
     if model not in MODELS or chunk_size not in CHUNKS:
         raise ValueError("Unsupported model or edge chunk size")
@@ -87,21 +87,39 @@ def estimate(model, atoms, edges, chunk_size=4096, capacity=None):
         raise ValueError("Expected 0 <= edges <= capacity. Supply --capacity for multiple periodic images.")
     if capacity > 2**31-1:
         raise ValueError("CUDA physical edge reserve exceeds 32-bit indices")
+    if type(geometry_cache_mib) is not int or not 0 <= geometry_cache_mib < 2**31:
+        raise ValueError("geometry_cache_mib must be an integer from 0 through 2147483647")
+    if type(recompute) is not bool:
+        raise ValueError("recompute must be a boolean")
     width = min(chunk_size, _aligned(capacity, 16))
     windows = (edges + width - 1) // width
     padded = windows * width
     shape = MODELS[model]
+    sizes = _workspace(shape, atoms, width, edges)
+    # Mirror GeometryPlan::needed(P), retained(E) and select(). The rolling
+    # tile can retain the last chunk only when no earlier chunk overwrites it.
+    slot = _aligned(sizes["rotation_jets"] + 4*(width + 2*(atoms+1)), 64)
+    slots = 0 if recompute else min((capacity-1)//width, geometry_cache_mib*2**20//slot)
+    used = min(slots, max(0, windows-1))
+    retained = 0 if recompute else (windows if windows <= slots+1 else slots)
+    passes = 2*(shape.layers+1)  # initial embedding and each layer, forward and reverse
+    reuses = retained*(passes-1)
     rates = _dense(shape)
     edge = rates["edge_forward"] * edges
     forward = edge + rates["node_forward"] * atoms
-    recompute = edge + rates["node_recompute"] * atoms
-    force = 2 * forward + recompute
+    replay = edge + rates["node_recompute"] * atoms
+    force = 2 * forward + replay
     return dict(
         model=model, atoms=atoms, edges=edges, capacity=capacity,
         chunk_size=chunk_size, width=width, active_chunks=windows, padded_edges=padded,
-        bytes=dict(**_workspace(shape, atoms, width, edges), reserved_neighbor_lists=44*capacity),
+        geometry_cache_mib=geometry_cache_mib,
+        geometry_policy="recompute_per_layer" if recompute else "bounded_frame_cache",
+        geometry_reserved_slots=slots, geometry_used_slots=used, geometry_cached_chunks=retained,
+        geometry_builds=windows*passes-reuses, geometry_reuses=reuses,
+        bytes=dict(**sizes, reserved_neighbor_lists=44*capacity, geometry_slot=slot,
+                   geometry_cache_reserved=slots*slot, geometry_cache_used=used*slot),
         dense_flops_per_item=rates,
-        dense_flops=dict(forward=forward, adjoint=forward, recompute=recompute, force_call=force),
+        dense_flops=dict(forward=forward, adjoint=forward, recompute=replay, force_call=force),
         padded_force_flops=force + 3 * (padded-edges) * rates["edge_forward"],
         # Estimate for 32e4199 with active edges only. Its checkpoint option
         # did not replay the edge-degree embedding or the spectral projection.
@@ -119,10 +137,15 @@ def main():
     parser.add_argument("--edges", type=int, required=True, help="active directed edges")
     parser.add_argument("--capacity", type=int, help="physical edge capacity, default N squared")
     parser.add_argument("--chunk-size", type=int, choices=CHUNKS, nargs="+", default=[4096])
+    parser.add_argument("--geometry-cache-mib", type=int, default=256,
+                        help="limit for extra rotation and CSR storage per Force and Context (default 256 MiB)")
+    parser.add_argument("--recompute", action="store_true",
+                        help="rebuild geometry on every pass, including single-chunk inputs")
     parser.add_argument("--json", action="store_true", help="exact integer counts")
     args = parser.parse_args()
     try:
-        rows = [estimate(model, args.atoms, args.edges, chunk, args.capacity)
+        rows = [estimate(model, args.atoms, args.edges, chunk, args.capacity,
+                         args.geometry_cache_mib, args.recompute)
                 for model in ([args.model] if args.model else MODELS)
                 for chunk in args.chunk_size]
     except ValueError as exc:
@@ -141,6 +164,14 @@ def main():
               + f" {row['padded_force_flops']/1e9:9.3f} "
               + " ".join(f"{sizes[k]/2**20:9.3f}" for k in (
                   "nodes", "chunk", "arena", "rotation_jets", "reserved_neighbor_lists")))
+    print(f"Extra geometry storage in MiB, limit {args.geometry_cache_mib}, {rows[0]['geometry_policy']}")
+    print("model          K   reserved      used   chunks     kept    builds    reuses")
+    for row in rows:
+        sizes = row["bytes"]
+        print(f"{row['model']:<11} {row['chunk_size']:4d} "
+              f"{sizes['geometry_cache_reserved']/2**20:10.3f} {sizes['geometry_cache_used']/2**20:9.3f} "
+              f"{row['active_chunks']:8d} {row['geometry_cached_chunks']:8d} "
+              f"{row['geometry_builds']:9d} {row['geometry_reuses']:9d}")
 
 
 if __name__ == "__main__":

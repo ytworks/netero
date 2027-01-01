@@ -39,6 +39,57 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "32-bit"):
             estimate("uma-s-1p2p1", 46_341, 1)
 
+    def test_geometry_cache_reservation_and_active_frame(self):
+        for model, stride, slots, passes in (
+            ("uma-s-1p2p1", 2_318_208, 115, 10),
+            ("uma-m-1p1", 7_561_088, 35, 22),
+        ):
+            for edges, chunks in ((50_000, 13), (100_000, 25)):
+                row = estimate(model, 1000, edges)
+                self.assertEqual(row["geometry_cache_mib"], 256)
+                self.assertEqual(row["bytes"]["geometry_slot"], stride)
+                self.assertEqual(row["bytes"]["geometry_cache_reserved"], slots*stride)
+                self.assertEqual(row["bytes"]["geometry_cache_used"], (chunks-1)*stride)
+                self.assertEqual(row["geometry_cached_chunks"], chunks)
+                self.assertEqual(row["geometry_builds"], chunks)
+                self.assertEqual(row["geometry_reuses"], (passes-1)*chunks)
+
+    def test_partial_cache_does_not_reuse_rolling_scratch(self):
+        uncached = estimate("uma-m-1p1", 1000, 100_000, recompute=True)
+        for limit, kept, builds, reuses in (
+            (0, 0, 550, 0), (64, 8, 382, 168), (128, 17, 193, 357), (256, 25, 25, 525)
+        ):
+            row = estimate("uma-m-1p1", 1000, 100_000, geometry_cache_mib=limit)
+            self.assertEqual(row["geometry_cached_chunks"], kept)
+            self.assertEqual(row["geometry_builds"], builds)
+            self.assertEqual(row["geometry_reuses"], reuses)
+            self.assertEqual(row["bytes"]["arena"], uncached["bytes"]["arena"])
+            self.assertEqual(row["dense_flops"], uncached["dense_flops"])
+            self.assertLessEqual(row["bytes"]["geometry_cache_used"], row["bytes"]["geometry_cache_reserved"])
+            self.assertLessEqual(row["bytes"]["geometry_cache_reserved"], limit*2**20)
+        self.assertEqual(uncached["geometry_builds"], 550)
+        self.assertEqual(uncached["bytes"]["geometry_cache_reserved"], 0)
+
+    def test_actual_edges_drive_reuse_at_zero_budget(self):
+        for edges, kept, builds, reuses in (
+            (0, 0, 0, 0), (4096, 1, 1, 21), (4097, 0, 44, 0),
+        ):
+            row = estimate("uma-m-1p1", 65, edges, geometry_cache_mib=0)
+            self.assertEqual(row["geometry_cached_chunks"], kept)
+            self.assertEqual(row["geometry_builds"], builds)
+            self.assertEqual(row["geometry_reuses"], reuses)
+            self.assertEqual(row["bytes"]["geometry_cache_used"], 0)
+        row = estimate("uma-m-1p1", 65, 4096, recompute=True)
+        self.assertEqual(row["geometry_builds"], 22)
+        self.assertEqual(row["geometry_reuses"], 0)
+        # 65² admits two chunks, so only one extra slot is reserved.
+        row = estimate("uma-m-1p1", 65, 4096)
+        self.assertEqual(row["bytes"]["geometry_cache_reserved"], row["bytes"]["geometry_slot"])
+        self.assertEqual(row["bytes"]["geometry_cache_used"], 0)
+        for bad in (-1, True, 2.2, 2**31):
+            with self.assertRaisesRegex(ValueError, "geometry_cache_mib"):
+                estimate("uma-m-1p1", 65, 4096, geometry_cache_mib=bad)
+
     def test_tail_changes_dense_work_without_growing_scratch(self):
         for chunk in (512, 1024, 2048, 4096):
             a = estimate("uma-m-1p1", 100, chunk, chunk)
@@ -66,9 +117,11 @@ class LayoutTests(unittest.TestCase):
     def test_cli_without_site_packages(self):
         result = subprocess.run(
             [sys.executable, "-S", "-m", "tools.layout", "--atoms", "500", "--edges", "50000",
-             "--chunk-size", "512", "4096", "--json"],
+             "--chunk-size", "512", "4096", "--geometry-cache-mib", "64", "--recompute", "--json"],
             capture_output=True, text=True, check=True,
         )
         rows = json.loads(result.stdout)
         self.assertEqual(len(rows), 4)
         self.assertEqual({row["model"] for row in rows}, {"uma-s-1p2p1", "uma-m-1p1"})
+        self.assertEqual({row["geometry_cache_mib"] for row in rows}, {64})
+        self.assertEqual({row["geometry_reuses"] for row in rows}, {0})
