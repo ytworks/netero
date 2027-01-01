@@ -111,14 +111,21 @@ public:
         auto* xyz = ptr<float>(data->xyz);
         auto* output = forces ? ptr<float>(data->forces) : nullptr;
         auto* current = ptr<int>(data->current);
-        gather(total, ptr<int>(cu.getAtomIndexArray()), ptr<int>(data->mlSlot), ptr<void>(cu.getPosq()),
-               cu.getUseMixedPrecision() ? ptr<void>(cu.getPosqCorrection()) : nullptr,
-               cu.getUseDoublePrecision(), cell, current, xyz, box, stream);
-        double value = data->engine->evaluate(xyz, box, output, stream, energy,
-                                               periodic ? cell.angstrom : nullptr);
-        if (forces)
-            scatter(count, cu.getPaddedNumAtoms(), current, output, forceScale,
-                    ptr<unsigned long long>(cu.getForce()), stream);
+        double value;
+        try {
+            gather(total, ptr<int>(cu.getAtomIndexArray()), ptr<int>(data->mlSlot), ptr<void>(cu.getPosq()),
+                   cu.getUseMixedPrecision() ? ptr<void>(cu.getPosqCorrection()) : nullptr,
+                   cu.getUseDoublePrecision(), cell, current, xyz, box, stream);
+            value = data->engine->evaluate(xyz, box, output, stream, energy,
+                                            periodic ? cell.angstrom : nullptr);
+            if (forces)
+                scatter(count, cu.getPaddedNumAtoms(), current, output, forceScale,
+                        ptr<unsigned long long>(cu.getForce()), data->engine->deviceFailure(), stream);
+        } catch (...) {
+            // Gather may already have been submitted on the new stream.
+            data->finish(stream);
+            throw;
+        }
         data->finish(stream);
         return energy ? value * energyScale : 0.0;
     }

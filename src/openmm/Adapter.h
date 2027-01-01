@@ -12,6 +12,6 @@ void gather(int n, const int* atomIndex, const int* mlSlot, const void* posq,
             const void* correction, bool fp64, BoxVectors cell, int* current,
             float* xyz, float* box, void* stream);
 void scatter(int count, int padded, const int* current, const float* force,
-             double scale, unsigned long long* destination, void* stream);
+             double scale, unsigned long long* destination, const int* failure, void* stream);
 
 } // namespace netero

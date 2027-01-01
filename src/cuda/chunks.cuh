@@ -49,20 +49,23 @@ __global__ void reduceEnergy(const float* input,double* output,int n,double scal
     if (!tid) *output=partial[0]*scale+offset;
 }
 __global__ void resetState(GridState* state) {
+    if (state->invalid) return;
     *state=GridState{};
     state->rebuild=1;
 }
 __global__ void setRebuild(GridState* state,cudaGraphConditionalHandle handle) {
     cudaGraphSetConditional(handle,state->rebuild && !state->invalid);
 }
-__global__ void finishSearch(Search g) {
+__global__ void finishSearch(Search g,int* notice) {
     int last=g.spec.n-1;
-    g.state->total=g.offset[last]+g.activeCounts[last];
-    // Physical capacity is bounded from the box before launch. Never launch
-    // a network on a truncated list, even for corrupt/nonfinite input.
-    if (g.state->invalid || g.state->degree>g.stride || g.state->total>g.capacity)
-        __trap();
-    g.state->rebuild=0;
+    g.state->finish(g.offset[last],g.activeCounts[last],g.stride,g.capacity);
+    if (g.state->invalid) *notice=g.state->invalid;
+}
+__global__ void isolatedState(GridState* state,const float* xyz,int* notice) {
+    state->total=0;
+    state->rebuild=1;
+    if (!state->invalid && !validPosition(load(xyz))) state->invalid=BadCoordinates;
+    if (state->invalid) *notice=state->invalid;
 }
 __global__ void setWindow(Window* w,GridState* g,int rows,cudaGraphConditionalHandle handle,bool first) {
     *w=Window::cover(first?0:w->start+w->count,g->total,rows);

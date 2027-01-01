@@ -19,5 +19,6 @@ public:
     long long fallbacks() const;
     long long syncs() const;
     long long edges() const;
+    const int* deviceFailure() const;
 };
 }

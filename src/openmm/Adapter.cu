@@ -28,9 +28,10 @@ __global__ void gatherPositions(int n, const int* atomIndex, const int* mlSlot,
 }
 
 __global__ void addForces(int count, int padded, const int* current,
-                          const float* forces, double scale, unsigned long long* output) {
+                          const float* forces, double scale, unsigned long long* output,
+                          const int* failure) {
     int m = blockDim.x * blockIdx.x + threadIdx.x;
-    if (m >= count)
+    if (m >= count || *failure)
         return;
     // OpenMM stores signed 32.32 fixed-point components in three padded planes.
     // Unsigned atomic addition preserves the two's-complement representation.
@@ -67,9 +68,9 @@ void gather(int n, const int* atomIndex, const int* mlSlot, const void* posq,
 }
 
 void scatter(int count, int padded, const int* current, const float* forces,
-             double scale, unsigned long long* destination, void* stream) {
+             double scale, unsigned long long* destination, const int* failure, void* stream) {
     addForces<<<(count+127)/128, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        count, padded, current, forces, scale, destination);
+        count, padded, current, forces, scale, destination, failure);
     checkLaunch("UMA force scatter");
 }
 

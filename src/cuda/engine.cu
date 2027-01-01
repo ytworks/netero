@@ -8,6 +8,18 @@
 
 namespace netero {
 namespace cuda_native {
+// One pinned word per Context. Only faulting launches write it. Access
+// from the CPU requires an observed completion event or a stream fence.
+struct FaultNotice {
+    int *host=nullptr,*device=nullptr;
+    FaultNotice() {
+        check(cudaHostAlloc(reinterpret_cast<void**>(&host),sizeof(int),cudaHostAllocMapped));
+        *host=0;
+        auto result=cudaHostGetDevicePointer(reinterpret_cast<void**>(&device),host,0);
+        if (result!=cudaSuccess) {cudaFreeHost(host); check(result);}
+    }
+    ~FaultNotice() {cudaFreeHost(host);}
+};
 template<class T> struct Device {
     T* p=nullptr;
     Device()=default;
@@ -61,6 +73,7 @@ struct GpuEngine::Impl {
     Device<Vec> base,shift,force;
     Device<int> atoms,indices,src,dst;
     Device<GridState> flags;
+    FaultNotice fault;
     Device<Window> window;
     Device<Basis> basis;
     Device<unsigned char> scan,workspace;
@@ -106,7 +119,7 @@ struct GpuEngine::Impl {
             workspace.allocate(workspaceBytes);
             dense.workspace=workspace.p;
         }
-        resetState<<<1,1,0,queue>>>(flags.p);
+        check(cudaMemsetAsync(flags.p,0,sizeof(GridState),queue));
         int initial=n;
         if (auto v=getenv("NETERO_EDGE_CAPACITY")) initial=std::max(1,std::stoi(v)/n);
         grow(initial);
@@ -123,8 +136,11 @@ struct GpuEngine::Impl {
     // Reserve this bound using the box already available in OpenMM on the
     // host. Normal force-only evaluations require no device status transfer.
     int bound(const float* hostBox) const {
+        if (hostBox) for (int i=0;i<9;i++) {
+            if (!std::isfinite(hostBox[i])) throw std::runtime_error("invalid UMA cell");
+        }
         Cell c;
-        if (!c.init(hostBox)) throw std::runtime_error("invalid UMA box");
+        if (!c.init(hostBox)) throw std::runtime_error("invalid UMA cell");
         double degree=m.n;
         if (hostBox) for (auto v:{c.ra,c.rb,c.rc})
             degree*=1+std::floor(2.00001*(m.cutoff+padding)*std::sqrt(dot(v,v)));
@@ -152,11 +168,27 @@ struct GpuEngine::Impl {
         for(auto& g:graphs) g.reset();
         resetState<<<1,1,0,queue>>>(flags.p);
     }
+    void reportFault() const {
+        int code=*fault.host;
+        if (!code) return;
+        // The adapter may still be scattering on queue after ready. Clear
+        // the device latch in queue order and publish that dependency too.
+        check(cudaMemsetAsync(&flags.p->invalid,0,sizeof(int),queue));
+        check(cudaEventRecord(ready,queue));
+        *fault.host=0;
+        switch(code) {
+            case BadCoordinates: throw std::runtime_error("invalid UMA coordinates");
+            case BadCell: throw std::runtime_error("invalid UMA cell");
+            case DegreeOverflow: throw std::overflow_error("UMA neighbor degree exceeds reserved stride");
+            case EdgeOverflow: throw std::overflow_error("UMA active edge count exceeds reserved capacity");
+            default: throw std::runtime_error("invalid UMA search status");
+        }
+    }
     GridState status() const {
         GridState result;
         check(cudaMemcpyAsync(&result,flags.p,sizeof(result),cudaMemcpyDeviceToHost,queue));
         check(cudaStreamSynchronize(queue));
-        if (result.invalid) throw std::runtime_error("invalid UMA coordinates or cell");
+        reportFault();
         return result;
     }
     void neighbors(const float* xyz,const float* box) {
@@ -177,7 +209,7 @@ struct GpuEngine::Impl {
         selectLimits<<<n,256,0,launch>>>(g,xyz);
         compact<false><<<blocks,128,0,launch>>>(g,xyz);
         check(cub::DeviceScan::ExclusiveSum(scan.p,scanBytes,g.activeCounts,g.offset,n,launch));
-        finishSearch<<<1,1,0,launch>>>(g);
+        finishSearch<<<1,1,0,launch>>>(g,fault.device);
         compact<true><<<blocks,128,0,launch>>>(g,xyz);
         check(cudaPeekAtLastError());
         if (!graph) {++syncs; eagerCount=status().total;}
@@ -239,13 +271,19 @@ struct GpuEngine::Impl {
         }
     }
     double evaluate(const float* xyz,const float* box,float* f,void* stream,bool energy,const float* hostBox) {
+        // A force-only graph never waits here. If launches are still queued,
+        // their first failure remains latched until a later completion.
+        auto completed=cudaEventQuery(ready);
+        if (completed==cudaSuccess) reportFault();
+        else if (completed!=cudaErrorNotReady) check(completed);
         auto current=static_cast<cudaStream_t>(stream);
         if (current!=queue) check(cudaStreamWaitEvent(current,ready,0));
         queue=current;
         if (!box && m.isolatedLookup) {
             if (!m.isolatedAvailable) throw std::runtime_error("isolated atom reference unavailable");
-            resetState<<<1,1,0,queue>>>(flags.p);
+            isolatedState<<<1,1,0,queue>>>(flags.p,xyz,fault.device);
             if (f) check(cudaMemsetAsync(f,0,3*sizeof(float),queue));
+            if (!graph || energy) {++syncs; status();}
             check(cudaEventRecord(ready,queue));
             return energy?m.isolatedEnergy:0;
         }
@@ -277,6 +315,7 @@ struct GpuEngine::Impl {
             check(cudaMemcpyAsync(&result,sum.p,sizeof(result),cudaMemcpyDeviceToHost,queue));
             ++syncs;
             check(cudaStreamSynchronize(queue));
+            reportFault();
         }
         check(cudaEventRecord(ready,queue));
         return result;
@@ -293,7 +332,12 @@ long long GpuEngine::recaptures() const {return state->recaptures;}
 long long GpuEngine::fallbacks() const {return state->dense.fallbacks;}
 long long GpuEngine::syncs() const {return state->syncs;}
 long long GpuEngine::edges() const {return state->status().total;}
+const int* GpuEngine::deviceFailure() const {return &state->flags.p->invalid;}
 double GpuEngine::evaluate(const float* x,const float* box,float* f,void* stream,bool energy,const float* hostBox) {
-    return state->evaluate(x,box,f,stream,energy,hostBox);
+    try {return state->evaluate(x,box,f,stream,energy,hostBox);}
+    catch (...) {
+        check(cudaEventRecord(state->ready,state->queue));
+        throw;
+    }
 }
 }

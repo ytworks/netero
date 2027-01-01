@@ -1,16 +1,13 @@
 #pragma once
 #include "ops.h"
+#include "search_status.h"
 #include <cub/block/block_scan.cuh>
 
 namespace netero {
 namespace cuda_native {
 constexpr float padding=0.6f;
-struct GridState {
+struct GridState : SearchStatus {
     Cell cell;
-    int rebuild;
-    int degree;
-    int total;
-    int invalid;
 };
 struct Key {
     int x,y,z;
@@ -76,9 +73,10 @@ struct Search {
 };
 __global__ void checkBox(Search g,const float* box) {
     auto& state=*g.state;
-    state.invalid=state.total=0;
+    state.begin();
+    if (state.invalid) return;
     Cell cell;
-    if (!cell.init(box)) {state.invalid=1; return;}
+    if (!cell.init(box)) {state.invalid=BadCell; return;}
     Vec a=cell.a-state.cell.a,b=cell.b-state.cell.b,c=cell.c-state.cell.c;
     if (dot(a,a)+dot(b,b)+dot(c,c)>0 || cell.periodic!=state.cell.periodic) state.rebuild=1;
     state.cell=cell;
@@ -87,7 +85,7 @@ __global__ void checkMove(Search g,const float* xyz) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=g.spec.n) return;
     Vec p=load(xyz+3*i),d=g.base[i]-p;
-    if (!isfinite(dot(p,p))) atomicExch(&g.state->invalid,1);
+    if (!validPosition(p)) atomicCAS(&g.state->invalid,0,int(BadCoordinates));
     if (dot(d,d)>=padding*padding/4) atomicExch(&g.state->rebuild,1);
 }
 __global__ void clearGrid(Search g) {
