@@ -8,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from tools.uma.checkpoint import cpu_torch, synthetic_config, synthetic_tasks
+from tools.uma import convert
 from tools.uma.compare import check_edges, metrics
 from tools.uma.convert import atom_lookup, check_config, task_parameters, verify
 from tools.uma.fixture import fixture
@@ -41,9 +42,19 @@ class TestConversion(unittest.TestCase):
                 assess(ref(41), repeat, fp64, limits)
 
     def test_cpu_wheel_check_precedes_torch_import(self):
-        with patch("tools.uma.checkpoint.version", return_value="2.13.0+cu130"):
-            with self.assertRaisesRegex(RuntimeError, "CPU"):
-                cpu_torch()
+        for wheel in ("2.13.0+cu130", "2.12.0+cpu"):
+            with patch("tools.uma.checkpoint.version", return_value=wheel):
+                with self.assertRaisesRegex(RuntimeError, "CPU"):
+                    cpu_torch()
+
+    def test_source_check_precedes_any_fairchem_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp, "fairchem/core")
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("raise AssertionError('untrusted source executed')")
+            with patch("sys.path", [tmp]), patch("tools.uma.checkpoint.version", return_value="2.13.0+cpu"):
+                with self.assertRaisesRegex(RuntimeError, "FAIR-Chem"):
+                    cpu_torch()
 
     def test_reject_unknown_architecture_and_head(self):
         for model in (SMALL, MEDIUM):
@@ -74,6 +85,36 @@ class TestConversion(unittest.TestCase):
         next(t for t in tasks if t["name"] == "omol_forces")["normalizer"]["rmsd"] = 2.
         with self.assertRaisesRegex(ValueError, "coordinate derivative"):
             task_parameters(tasks, WATER, SMALL)
+
+    def test_incompatible_task_outputs_are_rejected(self):
+        for field, value in (("level", "system"), ("out_spec", {"dim": [3], "dtype": "float16"}),
+                             ("out_spec", {"dim": [1], "dtype": "float32"})):
+            tasks = synthetic_tasks(MEDIUM)
+            next(t for t in tasks if t["name"] == "omol_forces")[field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "output"):
+                task_parameters(tasks, WATER, MEDIUM)
+
+    def test_ema_wrapping_matches_fairchem_single_and_distributed_models(self):
+        names = {"backbone.norm.affine_bias": 1, "output_heads.energyandforcehead.head.energy_block.0.bias": 2}
+        for prefix in ("", "module.", "module.module."):
+            state = {prefix + name: value for name, value in names.items()}
+            self.assertEqual(convert.canonical_ema(state), (prefix, names))
+        for invalid in (dict(names, **{"module.backbone.norm.affine_bias": 4}),
+                        {"module.module.module.backbone.sphere_embedding.weight": 1}, {}):
+            with self.assertRaisesRegex(ValueError, "EMA"):
+                convert.canonical_ema(invalid)
+
+    def test_legacy_medium_config_has_dataset_list_and_unordered_head(self):
+        config = synthetic_config(SHAPES[MEDIUM])
+        backbone = config["backbone"]
+        backbone.pop("dataset_mapping")
+        backbone.update(model_version="1.1", dataset_list=["oc20", "omol", "omat", "odac", "omc"],
+                        use_global_embedding=False, moe_dropout=0.05, use_pbc=True, use_pbc_single=True)
+        config["heads"]["energyandforcehead"]["dataset_names"] = ["omol", "omat", "oc20", "omc", "odac"]
+        check_config(config, SHAPES[MEDIUM])
+        backbone["dataset_list"].append("omol")
+        with self.assertRaisesRegex(ValueError, "dataset"):
+            check_config(config, SHAPES[MEDIUM])
 
     def test_legacy_medium_uses_its_own_five_tasks(self):
         for t in ("oc22", "oc25"):

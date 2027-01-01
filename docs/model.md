@@ -23,6 +23,11 @@
 
 この表は固定乱数試験の根拠です。実重みはチェックポイントの構成とテンソルを照合して受理します。
 旧 1.1 では `model_id` が欠けるため `backbone.model_version` と全形状を確認します。
+S のタスク順は[公式の重み整形処理](https://github.com/facebookresearch/fairchem/blob/c08e91316ec1cf4ded774442c5518e7fa7635506/packages/fairchem-core/src/fairchem/core/scripts/uma_1p2p1_surgery.py#L40-L105)
+の 7 出力に対応します。M の[事前学習設定](https://github.com/facebookresearch/fairchem/blob/c08e91316ec1cf4ded774442c5518e7fa7635506/packages/fairchem-core/configs/uma/training_release/uma_md_direct_pretrain.yaml#L30-L56)
+からはエキスパート数とタスクを参照し、近傍上限 300 と保存力ヘッドには追加学習設定を用います。
+[公式ローダー](https://github.com/facebookresearch/fairchem/blob/c08e91316ec1cf4ded774442c5518e7fa7635506/packages/fairchem-core/src/fairchem/core/common/utils.py#L341-L366)
+に合わせ、EMA テンソルの共通接頭辞 `module.` を 0〜2 個まで受け入れ、元の接頭辞を記録します。
 未対応のバージョン、直接力ヘッド、未知の演算、未処理の EMA 係数はエラーにします。
 非周期の単原子で旧モデルが単原子非対応の場合は公式の孤立原子参照表から元素と電荷で
 エネルギーを選び、力をゼロとします。表がなければ停止します。
@@ -54,7 +59,10 @@ FP32 の丸め差が生じます。学習パラメータへの勾配は計算し
 ## 再現手順
 
 GPU とドライバーを割り当てない Linux x86_64、Python 3.12 の専用仮想環境で
-リポジトリのルートから実行します。PyTorch は CPU 専用 wheel のメタデータを import 前に検査します。
+リポジトリのルートから実行します。import 前に PyTorch の CPU 専用 wheel の版と
+パス、FAIR-Chem の全 Python ソースと `models/uma/Jd.pt` の SHA-256 を照合します。
+照合対象は `fairchem/core` 以下の 231 ファイルです。ファイルの追加や変更がある場合は
+変換・参照値生成を中断します。
 [照合ワークフロー](../.github/workflows/reference.yml) が固定ソースと依存を準備します。
 
 ```sh
@@ -118,11 +126,12 @@ coeff に参照エネルギーを格納します。隣の `.numa.json` は各テ
 FP32 同士と、各 FP32 と seed 41 の FP64 を `tools.uma.repeatability` で照合します。
 検収前に実系の再現性を確かめ、GPU の結果を見て上限を緩和しません。
 
-[2f0df7b の CPU 測定値](../tests/uma/cpu-results.json) には
-[全 4 ジョブ](https://github.com/ytworks/netero/actions/runs/53089401562)
-の水分子と三斜晶セルでの FP32 照合、縮小形状の水分子での FP64 照合を収録しました。
+[b8c67a8 の CPU 測定値](../tests/uma/cpu-results.json) には
+[全 4 ジョブ](https://github.com/ytworks/netero/actions/runs/53089825836)
+の水分子と三斜晶セルでの FP32 照合、通常形状の二量体、
+縮小形状の水分子での FP64 照合と複数 seed の検証結果を収録しました。
 同一形状・固定乱数の S と M で、力の最大成分差はそれぞれ 7.16×10⁻⁷、
-8.05×10⁻⁶ eV/Å 以下でした。この記録は後から追加した二量体と複数 seed の試験を含みません。
+6.92×10⁻⁶ eV/Å 以下でした。
 
 方向微分は変位 0.01、0.004、0.002 Å の中心差分で照合します。
 0.003 eV/Å の上限には差分の打ち切りと FP32 の桁落ちを含めます。

@@ -3,20 +3,52 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from dataclasses import replace
-from importlib.metadata import version
+from importlib.machinery import PathFinder
+from importlib.metadata import distribution, version
+from importlib.util import find_spec
 from pathlib import Path
 
 from .fixture import RandomWeights
-from .lower import SHAPES, SMALL, TASKS, digest
+from .lower import SHAPES, SMALL, SOURCE, TASKS, digest
+
+
+SOURCE_DIGEST = "de602876f0ab739047ee3c2d3806bb1b20f7182221e97200bfad27325456ef83"
+TORCH_VERSION = "2.13.0+cpu"
+
+
+def verify_reference_source():
+    # Looking up a dotted name via importlib.util can execute its parent. FAIR-Chem
+    # uses a namespace package, so resolve core without executing either module.
+    package = find_spec("fairchem")
+    if not package or package.origin is not None or not package.submodule_search_locations:
+        raise RuntimeError(f"expected the FAIR-Chem source namespace from {SOURCE}")
+    core = PathFinder.find_spec("fairchem.core", package.submodule_search_locations)
+    if not core or not core.origin:
+        raise RuntimeError(f"missing FAIR-Chem core from {SOURCE}")
+    root = Path(core.origin).resolve().parent
+    basis = root / "models/uma/Jd.pt"
+    if not basis.is_file():
+        raise RuntimeError("missing FAIR-Chem Wigner basis")
+    aggregate = hashlib.sha256()
+    for path in sorted([*root.rglob("*.py"), basis]):
+        aggregate.update(f"{path.relative_to(root).as_posix()} {digest(path)}\n".encode())
+    if aggregate.hexdigest() != SOURCE_DIGEST:
+        raise RuntimeError(f"FAIR-Chem source or basis does not match {SOURCE}")
 
 
 def cpu_torch():
     # Check wheel metadata before any imports of torch, ASE, or FAIR-Chem.
     # Only use the Linux CPU wheel in a process without accelerator passthrough.
-    if not version("torch").endswith("+cpu"):
-        raise RuntimeError("CPU references require the PyTorch +cpu wheel")
+    if version("torch") != TORCH_VERSION:
+        raise RuntimeError(f"CPU references require the PyTorch {TORCH_VERSION} wheel")
+    verify_reference_source()
+    package = find_spec("torch")
+    installed = distribution("torch").locate_file("torch/__init__.py")
+    if not package or not package.origin or Path(package.origin).resolve() != Path(installed).resolve():
+        raise RuntimeError("expected torch from the pinned CPU distribution")
     os.environ.update(TORCH_DEVICE_BACKEND_AUTOLOAD="0", CURRRENT_DEVICE_TYPE="cpu",
                       HF_HUB_OFFLINE="1", WANDB_MODE="disabled")
     import torch

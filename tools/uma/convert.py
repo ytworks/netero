@@ -20,6 +20,15 @@ def verify(path, sha256):
         raise ValueError(f"checkpoint SHA-256 mismatch: {path}")
 
 
+def canonical_ema(state):
+    """Match FAIR-Chem's unwrapped, DataParallel and DDP EMA state dictionaries."""
+    for prefix in ("", "module.", "module.module."):
+        roots = (prefix + "backbone.", prefix + "output_heads.")
+        if state and all(name.startswith(roots) for name in state):
+            return prefix, {name[len(prefix):]: tensor for name, tensor in state.items()}
+    raise ValueError("empty EMA or inconsistent/unknown EMA tensor prefixes")
+
+
 def check_config(config, shape):
     """Require the documented conservative, untruncated two-stage network."""
     expected = synthetic_config(shape)
@@ -45,7 +54,7 @@ def check_config(config, shape):
     if b.get("model") == "escnmd_moe_backbone":
         b["model"] = expected["backbone"]["model"]
     if "dataset_list" in b:
-        if b.get("dataset_mapping") is not None:
+        if b.get("dataset_mapping") is not None or len(set(b["dataset_list"])) != len(b["dataset_list"]):
             raise ValueError("ambiguous dataset mapping")
         b["dataset_mapping"] = {t: t for t in b.pop("dataset_list")}
     if shape.model == MEDIUM:
@@ -81,12 +90,18 @@ def task_parameters(tasks, system, model):
         prop = task["property"]
         if prop not in ("energy", "forces", "stress"):
             raise ValueError(f"unknown property {prop}")
+        if prop != "stress":
+            spec = task["out_spec"]
+            level, width = ("system", 1) if prop == "energy" else ("atom", 3)
+            if task["level"] != level or list(spec["dim"]) != [width] or spec["dtype"] != "float32":
+                raise ValueError(f"unsupported {prop} output for {task['name']}")
         for dataset in task["datasets"]:
             if dataset not in TASKS[model] or (dataset, prop) in by_name:
                 raise ValueError(f"unknown or ambiguous task {dataset}.{prop}")
             by_name[dataset, prop] = task
-    energy = by_name[system.task, "energy"]
-    forces = by_name[system.task, "forces"]
+    if any((system.task, p) not in by_name for p in ("energy", "forces")):
+        raise ValueError(f"missing energy or forces for {system.task}")
+    energy, forces = (by_name[system.task, p] for p in ("energy", "forces"))
     e_norm, f_norm = energy["normalizer"], forces["normalizer"]
     for norm in (e_norm, f_norm):
         if norm["_target_"] != "fairchem.core.modules.normalization.normalizer.Normalizer":
@@ -110,7 +125,8 @@ def task_parameters(tasks, system, model):
     if not math.isfinite(scale) or not math.isfinite(mean) or scale <= 0:
         raise ValueError("invalid normalizer")
     atoms = refs[list(system.z)].tolist()
-    return scale, mean + sum(atoms), dict(element_refs=atoms, normalizer_mean=mean, rmsd=scale)
+    return scale, mean + sum(atoms), dict(element_refs=atoms, normalizer_mean=mean, rmsd=scale,
+                                           energy_unit="eV", force_unit="eV/A")
 
 
 def atom_lookup(data, system):
@@ -144,10 +160,10 @@ def convert(path, sha256, model, system, out, tiny=False, atom_refs=None, form_r
     check_config(config, shape)
     scale, offset, constants = task_parameters(checkpoint.tasks_config, system, model)
     state = dict(checkpoint.ema_state_dict)
-    if state.pop("n_averaged").numel() != 1 or any(not key.startswith("module.") for key in state):
-        raise ValueError("invalid EMA state")
-    weights = Weights({key.removeprefix("module."): tensor.detach().numpy()
-                       for key, tensor in state.items()})
+    if "n_averaged" not in state or state.pop("n_averaged").numel() != 1:
+        raise ValueError("invalid EMA averaging count")
+    prefix, state = canonical_ema(state)
+    weights = Weights({key: tensor.detach().numpy() for key, tensor in state.items()})
     # These immutable matrices belong to the Euler path. The native path uses
     # its equivalent real Wigner basis, verified against the same release.
     jd = torch.load(Path(escn_md.__file__).with_name("Jd.pt"), map_location="cpu", weights_only=True)
@@ -165,7 +181,7 @@ def convert(path, sha256, model, system, out, tiny=False, atom_refs=None, form_r
         import yaml
         atom_energy = atom_lookup(yaml.safe_load(atom_refs.read_text()), system)
     provenance = dict(kind=("tiny" if tiny else "synthetic") if seed is not None else "checkpoint",
-                      seed=seed, checkpoint_sha256=sha256, weights="ema_state_dict",
+                      seed=seed, checkpoint_sha256=sha256, weights="ema_state_dict", ema_prefix=prefix,
                       config=config, constants=constants, basis_buffers=basis_buffers,
                       reference_tables={p.name: digest(p) for p in (atom_refs, form_refs) if p})
     return program.write(out, scale, offset, provenance,

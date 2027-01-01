@@ -8,20 +8,23 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-The [native plugin plan](docs/plans/2027-01-01-openmm-uma.md) is in progress. The
-development harness passes its seven tests. Production inputs, reference runs
-and licensed checkpoints have not been identified. No GPU activity is allowed
-until the owner explicitly clears the reviewed revision in the chat.
+The [native plugin plan](docs/plans/2027-01-01-openmm-uma.md) is in progress in
+[Draft PR 2](https://github.com/ytworks/netero/pull/2). Both synthetic model
+families passed all twelve comparisons with official FAIR-Chem on CPU,
+including full-width water, triclinic and dimer cases. The earlier ASE setup
+failure is resolved. Reference wheels passed on macOS and Linux. SM120 and
+ytworks/cuPotential compiled and linked on CPU-only Linux workers.
 
-The first native CPU build passed five focused tests on deterministic small
-fixtures for both degrees. This covers finite differences, symmetry, cell lists
-and invalid input. Full-width fixtures ran on CPU. The first official comparison workflow failed
-at ASE calculator setup. The correction awaits a rerun. The macOS wheel passed
-ten Reference tests for each small fixture. The SM120 kernels and the pinned
-ytworks integration are ready for offline compilation, with no GPU validation.
-See [PR 2](https://github.com/ytworks/netero/pull/2).
+Production inputs, execution logs and licensed checkpoints are unavailable.
+No GPU activity is allowed until the owner explicitly clears the reviewed
+revision in the chat. CUDA correctness and the speed target are unverified.
 
 ## Change Log
+
+### 2027-01-01 — Verify both synthetic UMA families
+
+Recorded the [CPU measurements](tests/uma/cpu-results.json) and pinned the
+reference source tree and Wigner basis to reject unreviewed changes.
 
 ### 2027-01-01 — Start the native implementation
 
