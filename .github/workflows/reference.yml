@@ -6,6 +6,7 @@ on:
       - "acceptance.json"
       - "tools/uma/**"
       - "tests/uma/**"
+      - "examples/water.pdb"
       - "tests/native/**"
       - "src/core/**"
       - "CMakeLists.txt"
@@ -54,5 +55,7 @@ jobs:
         run: |
           cmake -S . -B build/core -DNETERO_OPENMM=OFF -DNETERO_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build/core --parallel 2
+      - name: Check model conversion and validation rules
+        run: python -m unittest discover -s tests/uma -v
       - name: Compare all native layers, energy and forces against unmerged FAIR-Chem
         run: bash tests/uma/official.sh "$MODEL" "$SIZE" "$RUNNER_TEMP/comparison"

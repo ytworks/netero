@@ -12,12 +12,34 @@ from tools.uma.compare import check_edges, metrics
 from tools.uma.convert import atom_lookup, check_config, task_parameters, verify
 from tools.uma.fixture import fixture
 from tools.uma.lower import MEDIUM, SHAPES, SMALL, System, Weights, digest
+from tools.uma.repeatability import assess
 
 
 WATER = System((8, 1, 1), "omol", 0, 1)
 
 
 class TestConversion(unittest.TestCase):
+    def test_dimer_matches_noncontiguous_ml_selection_in_example(self):
+        frame = json.loads(Path("tests/uma/dimer.json").read_text())
+        records = [line.split() for line in Path("examples/water.pdb").read_text().splitlines()
+                   if line.startswith("HETATM") and line.split()[5] in ("1", "3")]
+        self.assertEqual(frame["z"], [{"O": 8, "H": 1}[r[-1]] for r in records])
+        self.assertEqual(frame["positions"], [list(map(float, r[6:9])) for r in records])
+
+    def test_repeatability_requires_distinct_seeds_and_identical_weights(self):
+        limits = json.loads(Path("acceptance.json").read_text())
+
+        def ref(seed, mode="single_point", checkpoint="same", energy=0.):
+            return dict(metadata=json.dumps(dict(checkpoint_sha256=checkpoint, seed=seed, mode=mode)),
+                        energy=energy, forces=np.zeros((1, 3)))
+
+        fp64 = ref(41, "single_point_fp64")
+        self.assertTrue(assess(ref(41), ref(43), fp64, limits)["passed"])
+        self.assertFalse(assess(ref(41), ref(43, energy=1.), fp64, limits)["passed"])
+        for repeat in (ref(41), ref(43, checkpoint="other")):
+            with self.assertRaisesRegex(ValueError, "matching"):
+                assess(ref(41), repeat, fp64, limits)
+
     def test_cpu_wheel_check_precedes_torch_import(self):
         with patch("tools.uma.checkpoint.version", return_value="2.13.0+cu130"):
             with self.assertRaisesRegex(RuntimeError, "CPU"):

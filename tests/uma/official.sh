@@ -21,4 +21,10 @@ done
 if [[ "$size" == tiny ]]; then
   python -m tools.uma.reference "${ckpt[@]}" --system tests/uma/water.json --fp64 --out "$work/fp64.npz"
   python -m tools.uma.compare --model "$work/test.numa" --reference "$work/fp64.npz"
+  python -m tools.uma.reference "${ckpt[@]}" --system tests/uma/water.json --seed 43 --out "$work/repeat.npz"
+  python -m tools.uma.repeatability "$work/water.npz" "$work/repeat.npz" "$work/fp64.npz"
+else
+  python -m tools.uma.convert --model "$model" "${ckpt[@]}" --z 8,1,1,8,1,1 --out "$work/dimer.numa"
+  python -m tools.uma.reference "${ckpt[@]}" --system tests/uma/dimer.json --out "$work/dimer.npz"
+  python -m tools.uma.compare --model "$work/dimer.numa" --reference "$work/dimer.npz"
 fi
