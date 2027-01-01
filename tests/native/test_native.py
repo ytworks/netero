@@ -18,11 +18,11 @@ CLI = os.environ.get("NETERO_EVAL", "build/core/tests/native/uma_eval")
 
 
 def evaluate(model, frames, search="pairs", z="8,1,1", chunk=4096, task="omol", charge=0, spin=1,
-             recompute=False):
+             recompute=False, cache=None):
     lines = [" ".join(map(str, frame.flatten())) for frame in frames]
     p = subprocess.run([CLI, model, z, task,str(charge),str(spin)], input="\n".join(lines),
                        text=True, capture_output=True,
-                       env=dict(os.environ, NETERO_CHECK_ENERGY="1", NETERO_SEARCH=search,
+                       env=dict(os.environ, **({"NETERO_TEST_CACHE": str(cache)} if cache is not None else {}), NETERO_CHECK_ENERGY="1", NETERO_SEARCH=search,
                                 NETERO_RECOMPUTE=str(int(recompute)), NETERO_TEST_CHUNK=str(chunk)))
     if p.returncode:
         raise ValueError(p.stderr)
@@ -74,6 +74,33 @@ class NativeTests(unittest.TestCase):
                 result, = evaluate(model,[x],z=z,chunk=size)
                 self.assertAlmostEqual(base["energy"], result["energy"],delta=1e-4)
                 np.testing.assert_allclose(result["forces"],base["forces"],atol=2e-4)
+
+    def test_partial_cache_and_overflow(self):
+        # 51*50 = 2550 active edges spanning five 512-row chunks.
+        x = np.random.default_rng(72).uniform(0,2,(51,3))
+        z = ",".join(["8"]*len(x))
+        frames = [x, x*1.04]
+        for model,passes,stored in zip(self.models,(10,22),(3,1)):
+            fresh = evaluate(model, frames, z=z, chunk=512, recompute=True,cache=256)
+            for cap,keep in [(0,0),(1,stored),(256,5)]:
+                cached = evaluate(model,frames,z=z,chunk=512,cache=cap)
+                for a,b in zip(cached,fresh):
+                    self.assertEqual(a["edges"],2550)
+                    self.assertEqual(a["energy"],b["energy"])
+                    self.assertEqual(a["forces"],b["forces"])
+                    self.assertEqual(b["geometry"],[0,0,5*passes,0])
+                    size,count,builds,hits=a["geometry"]
+                    self.assertLessEqual(size,cap*1024**2)
+                    self.assertEqual((count,builds,hits),(keep,keep+(5-keep)*passes,keep*(passes-1)))
+
+    def test_one_chunk_despite_larger_reserve(self):
+        x = np.zeros((65,3))
+        x[:,0] = np.arange(65)*1.3
+        for model,passes in zip(self.models,(10,22)):
+            a,b=evaluate(model,[x,x*10],z=",".join(["8"]*65),cache=0)
+            self.assertTrue(0<a["edges"]<=4096)
+            self.assertEqual(a["geometry"],[0,1,1,passes-1])
+            self.assertEqual(b["geometry"],[0,0,0,0])
 
     def test_invalid_chunk_and_legacy_format(self):
         with self.assertRaisesRegex(ValueError,"chunk"):

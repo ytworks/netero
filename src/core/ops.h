@@ -1,5 +1,5 @@
 #pragma once
-#include "geometry.h"
+#include "chunk.h"
 #include "model.h"
 #include <algorithm>
 #include <stdexcept>
@@ -248,27 +248,14 @@ struct Gate {
         }
     }
 };
-struct Window {
-    int start,count;
-    UMA_HD static Window cover(int first,int total,int rows) {
-        int left=total-first;
-        return {first,left<rows?left:rows};
-    }
-};
 struct Batch {
     int L,c,rows;
     const Window* window;
     const Edge* edges;
-    const Jet* rotations;
-    const int *bySrc,*srcOffsets,*dstOffsets;
     Vec* derivative;
-    UMA_HD bool empty(int atom,bool both) const {
-        return dstOffsets[atom]==dstOffsets[atom+1] &&
-               (!both || srcOffsets[atom]==srcOffsets[atom+1]);
-    }
     UMA_HD const Edge& edge(int r) const {return edges[window->start+r];}
     UMA_HD const Jet* rot(int r,int l,int m) const {
-        return rotations+size_t(r)*rotationSize(L)+blocks(l)+(m+(l<2?l:2))*(2*l+1);
+        return window->geometry.rotations+size_t(r)*rotationSize(L)+blocks(l)+(m+(l<2?l:2))*(2*l+1);
     }
     UMA_HD int radial(int r,int l,int m,int ch) const {
         int j=!m?l:(m==1 || m==-1)?L+l:2*L+l-1;
@@ -423,13 +410,14 @@ struct Segments {
     float cutoff;
     bool initial;
     UMA_HD void operator()(int atom,int j) const {
-        if (b.empty(atom,radial!=nullptr)) return;
+        const auto& g=b.window->geometry;
+        if (g.empty(atom,radial!=nullptr)) return;
         int c=b.c,l=degree(j/c),k=j/c-l*l,lim=initial?0:l<2?l:2;
         float value=0;
         for (int side=0;side<=(radial!=nullptr);side++) {
-            auto offsets=side?b.srcOffsets:b.dstOffsets;
+            auto offsets=side?g.srcOffsets:g.dstOffsets;
             for (int p=offsets[atom];p<offsets[atom+1];p++) {
-                int r=side?b.bySrc[p]:p;
+                int r=side?g.bySrc[p]:p;
                 float v=0;
                 for (int m=-lim;m<=lim;m++) {
                     int ch=radial?(side?0:c)+j%c:j%c;
@@ -447,10 +435,11 @@ struct PairForce {
     Batch b;
     Vec* force;
     UMA_HD void operator()(int atom,int) const {
-        if (b.empty(atom,true)) return;
+        const auto& g=b.window->geometry;
+        if (g.empty(atom,true)) return;
         Vec v=force[atom];
-        for(int p=b.dstOffsets[atom];p<b.dstOffsets[atom+1];p++) v=v+b.derivative[p];
-        for(int p=b.srcOffsets[atom];p<b.srcOffsets[atom+1];p++) v=v-b.derivative[b.bySrc[p]];
+        for(int p=g.dstOffsets[atom];p<g.dstOffsets[atom+1];p++) v=v+b.derivative[p];
+        for(int p=g.srcOffsets[atom];p<g.srcOffsets[atom+1];p++) v=v-b.derivative[g.bySrc[p]];
         force[atom]=v;
     }
 };

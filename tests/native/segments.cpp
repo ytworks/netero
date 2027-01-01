@@ -10,7 +10,8 @@ int main() {
     rotation[0].v=1;
     int index=0,src[]={0,0,1,1},dst[]={0,1,1,1};
     Vec d{3,2,1};
-    Batch b{2,1,1,&window,&edge,rotation,&index,src,dst,&d};
+    window.geometry={rotation,&index,src,dst};
+    Batch b{2,1,1,&window,&edge,&d};
     float x[18]={5,7},radial[12]={2,3},out[27]{};
     out[9]=out[18]=-0.f;
     Segments forward{b,{x,2,1,1,0},nullptr,out,6,false};

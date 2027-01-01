@@ -23,7 +23,8 @@ int main(int argc,char** argv) try {
     vector<int> numbers;
     while (getline(z,field,',')) numbers.push_back(stoi(field));
     netero::Engine engine(argv[1],numbers,argv[3],stoi(argv[4]),stoi(argv[5]),
-                            getenv("NETERO_TEST_CHUNK")?stoi(getenv("NETERO_TEST_CHUNK")):4096);
+                            getenv("NETERO_TEST_CHUNK")?stoi(getenv("NETERO_TEST_CHUNK")):4096,
+                            getenv("NETERO_TEST_CACHE")?stoi(getenv("NETERO_TEST_CACHE")):256);
     if (argc==7) {filesystem::create_directories(argv[6]); engine.trace(argv[6]);}
     vector<double> f(3*numbers.size());
     string line;
@@ -33,11 +34,16 @@ int main(int argc,char** argv) try {
         if (!in.eof() || (x.size()!=f.size() && x.size()!=f.size()+9)) throw runtime_error("invalid frame");
         auto box=x.size()==f.size()?nullptr:x.data()+f.size();
         auto E=engine.evaluate(x.data(),box,f.data());
+        auto builds=engine.geometryBuildCount(),hits=engine.geometryReuseCount();
         if (getenv("NETERO_CHECK_ENERGY") && engine.evaluate(x.data(),box,nullptr)!=E)
             throw runtime_error("energy changed without forces");
         cout<<setprecision(16)<<"{\"energy\":"<<E<<",\"forces\":[";
         for (size_t i=0;i<f.size();++i) cout<<(i?",":"")<<f[i];
-        cout<<"],\"edges\":"<<engine.edges()<<",\"rebuilds\":"<<engine.rebuilds()<<"}"<<endl;
+        cout<<"],\"edges\":"<<engine.edges()<<",\"rebuilds\":"<<engine.rebuilds();
+        if (getenv("NETERO_TEST_CACHE"))
+            cout<<",\"geometry\":["<<engine.geometryCacheBytes()<<","<<engine.geometryCachedChunks()
+                <<","<<builds<<","<<hits<<"]";
+        cout<<"}"<<endl;
     }
     return 0;
 } catch (const exception& ex) {cerr<<ex.what()<<endl; return 1;}

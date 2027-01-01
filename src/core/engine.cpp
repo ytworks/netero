@@ -97,7 +97,10 @@ struct Engine::Impl {
     Model model;
     Parameters params;
     int chunk;
-    const bool reuse=reuseGeometry();
+    GeometryPlan plan;
+    GeometryStats stats;
+    int allocated=0;
+    std::unique_ptr<unsigned char[]> cache;
     Basis basis;
     Neighbors neighbors;
     std::vector<Vec> xyz,force,derivative;
@@ -107,13 +110,14 @@ struct Engine::Impl {
     std::vector<int> order,src,dst;
     std::string traceDir;
     double result=0;
-    Impl(const std::string& path,const std::vector<int>& atoms,const std::string& task,int q,int s,int cap):
+    Impl(const std::string& path,const std::vector<int>& atoms,const std::string& task,int q,int s,int cap,int cacheMiB):
         model(path,atoms,task,q,s),
         params(model,[&](const std::string& name,int count) {
             const auto& a=model.tensors.at(name);
             if (int(a.size())!=count) throw std::runtime_error("Unexpected tensor shape "+name);
             return a.data();
         },model.csd.data(),model.z.data()),chunk(chunkLimit(cap)),
+        plan(model.n,model.l,chunk,cacheMiB,reuseGeometry()),
         xyz(atoms.size()),force(atoms.size()),src(atoms.size()+1),dst(atoms.size()+1) {}
 
     template<class F> void map(int n,int w,F f) {
@@ -161,50 +165,70 @@ struct Engine::Impl {
         out.write(reinterpret_cast<const char*>(x),count*sizeof(float));
         if (!out) throw std::runtime_error("cannot write layer trace");
     }
-    template<class F> void chunks(bool first,F fn) {
-        if (!first && reuse && !pairs.empty() && pairs.size()<=size_t(chunk)) {
-            Window window{0,int(pairs.size())};
-            fn(Batch{model.l,model.c,window.count,&window,pairs.data(),rotations.data(),order.data(),
-                     src.data(),dst.data(),derivative.data()});
-            return;
-        }
-        for (int i=0;i<int(pairs.size());) {
-            Window window=Window::cover(i,int(pairs.size()),chunk);
-            int rows=window.count;
-            std::fill(src.begin(),src.end(),0);
-            std::fill(dst.begin(),dst.end(),0);
-            order.resize(rows);
-            for (int j=0;j<rows;j++) {
-                auto& edge=pairs[i+j];
-                ++src[edge.src+1]; ++dst[edge.dst+1];
-                for(int l=0;l<=model.l;l++)
-                    for(int m=-std::min(2,l);m<=std::min(2,l);m++)
-                        rotateRow(edge,l,m,basis,rotations.data()+j*rotationSize(model.l));
+    void prepareGeometry(int total) {
+        int requested=plan.needed(total);
+        if (requested>allocated) {
+            cache.reset();
+            while (requested) {
+                cache.reset(new(std::nothrow) unsigned char[size_t(requested)*plan.stride]);
+                if (cache) break;
+                requested/=2;
             }
-            std::partial_sum(src.begin(),src.end(),src.begin());
-            std::partial_sum(dst.begin(),dst.end(),dst.begin());
-            auto cursor=src;
-            for (int j=0;j<rows;j++) order[cursor[pairs[i+j].src]++]=j;
-            fn(Batch{model.l,model.c,rows,&window,pairs.data(),rotations.data(),order.data(),
-                     src.data(),dst.data(),derivative.data()});
+            allocated=requested;
+        }
+        int width=std::min(chunk,total);
+        rotations.resize(size_t(width)*rotationSize(model.l));
+        order.resize(width);
+        plan.scratch={rotations.data(),order.data(),src.data(),dst.data()};
+        plan.extra=cache.get();
+    }
+
+    template<class F> void chunks(bool first,F fn) {
+        auto current=plan;
+        current.slots=allocated;
+        int total=int(pairs.size());
+        stats.cachedChunks=current.retained(total);
+        for (int i=0;i<total;) {
+            Window window=current.select(i,total,first);
+            int rows=window.count;
+            if (window.build) {
+                ++stats.builds;
+                auto& g=window.geometry;
+                std::fill_n(g.srcOffsets,model.n+1,0);
+                std::fill_n(g.dstOffsets,model.n+1,0);
+                for (int j=0;j<rows;j++) {
+                    auto& edge=pairs[i+j];
+                    ++g.srcOffsets[edge.src+1]; ++g.dstOffsets[edge.dst+1];
+                    for(int l=0;l<=model.l;l++)
+                        for(int m=-std::min(2,l);m<=std::min(2,l);m++)
+                            rotateRow(edge,l,m,basis,g.rotations+j*rotationSize(model.l));
+                }
+                std::partial_sum(g.srcOffsets,g.srcOffsets+model.n+1,g.srcOffsets);
+                std::partial_sum(g.dstOffsets,g.dstOffsets+model.n+1,g.dstOffsets);
+                std::vector<int> cursor(g.srcOffsets,g.srcOffsets+model.n);
+                for (int j=0;j<rows;j++) g.bySrc[cursor[pairs[i+j].src]++]=j;
+            } else ++stats.reuses;
+            fn(Batch{model.l,model.c,rows,&window,pairs.data(),derivative.data()});
             i+=rows;
         }
     }
     double run(const double* pos,const double* pbc,double* f) {
         const int n=model.n;
+        stats={};
+        for (int i=0;i<n;i++) {
+            xyz[i]={float(pos[3*i]),float(pos[3*i+1]),float(pos[3*i+2])};
+            if (!std::isfinite(dot(xyz[i],xyz[i]))) throw std::runtime_error("nonfinite coordinate");
+        }
         if (!pbc && model.isolatedLookup) {
             if (!model.isolatedAvailable) throw std::runtime_error("isolated atom reference unavailable");
             if (f) std::fill_n(f,3,0.0);
             pairs.clear();
             return model.isolatedEnergy;
         }
-        for (int i=0;i<n;i++) {
-            xyz[i]={float(pos[3*i]),float(pos[3*i+1]),float(pos[3*i+2])};
-            if (!std::isfinite(dot(xyz[i],xyz[i]))) throw std::runtime_error("nonfinite coordinate");
-        }
         if (pbc) box.assign(pbc,pbc+9); else box.clear();
         neighbors.update(model,xyz,box);
         neighbors.active(model,xyz,pairs);
+        if (pairs.size()>INT32_MAX) throw std::overflow_error("UMA edge count exceeds 32-bit indices");
         const int E=int(pairs.size());
         if (!traceDir.empty()) {
             std::ofstream output(traceDir+"/edges.tsv");
@@ -216,7 +240,7 @@ struct Engine::Impl {
             if (!output) throw std::runtime_error("cannot write edge trace");
         }
         int rows=std::min(chunk,E);
-        rotations.resize(size_t(rows)*rotationSize(model.l));
+        prepareGeometry(E);
         derivative.resize(rows);
         arena.resize(Nodes(params,nullptr).total+Chunk(params,rows,nullptr).total);
         std::fill(force.begin(),force.end(),Vec{});
@@ -228,10 +252,15 @@ struct Engine::Impl {
     }
 };
 Engine::Engine(const std::string& file,const std::vector<int>& atoms,const std::string& task,
-               int q,int spin,int chunkSize):state(new Impl(file,atoms,task,q,spin,chunkSize)) {}
+               int q,int spin,int chunkSize,int cacheMiB)
+    :state(new Impl(file,atoms,task,q,spin,chunkSize,cacheMiB)) {}
 Engine::~Engine()=default;
 double Engine::evaluate(const double* pos,const double* box,double* f){return state->run(pos,box,f);}
 size_t Engine::edges() const {return state->pairs.size();}
 size_t Engine::rebuilds() const {return state->neighbors.builds;}
+size_t Engine::geometryCacheBytes() const {return state->allocated*state->plan.stride;}
+int Engine::geometryCachedChunks() const {return state->stats.cachedChunks;}
+long long Engine::geometryBuildCount() const {return state->stats.builds;}
+long long Engine::geometryReuseCount() const {return state->stats.reuses;}
 void Engine::trace(const std::string& dir){state->traceDir=dir;}
 }
