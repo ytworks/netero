@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -84,9 +85,18 @@ def audit(build_dir, package, env):
     """Static inspection only. In particular, never run ldd or dlopen."""
     commands = json.loads((build_dir / "compile_commands.json").read_text())
     cuda = [item["command"] for item in commands if item["file"].endswith(".cu")]
-    if not cuda or any("sm_120" not in arg or "fast_math" in arg or "-ffast-math" in arg
-                       or "native" in arg.split() for arg in cuda):
-        raise RuntimeError("Missing strict SM120 compilation")
+    # Keep ytworks' CUDA math settings verbatim. Its explicit FTZ override
+    # follows --use_fast_math and affects the MM plugin alone.
+    expected = ["--use_fast_math", "--ftz=false"]
+    if not cuda:
+        raise RuntimeError("Missing cuPotential CUDA compilation")
+    for command in cuda:
+        args = shlex.split(command)
+        flags = [arg for arg in args if arg.lstrip("-").startswith(
+            ("use_fast_math", "ftz", "prec-div", "prec-sqrt", "fmad"))]
+        if (flags != expected or "sm_120" not in command or "-ffast-math" in command
+                or any(arg == "native" or "=native" in arg for arg in args)):
+            raise RuntimeError("Expected SM120 with original ytworks CUDA math flags")
     lib = package / "lib/libOpenMMNvidiaCUDA.so"
     elf = output("readelf", "-d", lib, env=env)
     for required in ("libOpenMMCUDA.so", "libcupo.so", "libOpenMMNvidia.so"):
@@ -95,7 +105,8 @@ def audit(build_dir, package, env):
     fatbin = output("cuobjdump", "--list-elf", lib, env=env)
     if "sm_120" not in fatbin:
         raise RuntimeError("No sm_120 code in the plugin")
-    return {"cuda_objects": len(cuda), "elf": elf, "fatbin": fatbin}
+    return {"cuda_objects": len(cuda), "cuda_math_flags": expected,
+            "elf": elf, "fatbin": fatbin}
 
 
 def build(work, prefix, release, destination):

@@ -42,10 +42,12 @@ OpenMM を conda で準備した場合は同じ環境で `--openmm-prefix "$COND
 - 差分は Python での OpenMM 自動ロードを除去し、ABI はリンク先の OpenMM コアで
   検査します。CMake 3.31.10 の CUDA コンパイラ ABI テストにはデバイス列挙があるため
   `CMAKE_CUDA_COMPILER_FORCED=ON` と `CMAKE_CUDA_ARCHITECTURES=120` を指定します。
-  改造版の CUDA コンパイルから一括 fast-math を外し、非結合カーネルの評価、
-  Graph 捕捉、既存 Graph 再生のカウンタを Context ごとに公開します。
+  非結合カーネルの評価、Graph 捕捉、既存 Graph 再生のカウンタを Context ごとに公開します。
+- 改造版の CUDA コンパイルは ytworks の `--use_fast_math --ftz=false` をこの順序で
+  維持し、各翻訳単位のコマンドを検査します。この設定は MM 側だけに適用します。
+  独自 UMA の正式経路は FP32 で、fast-math、TF32、半精度の自動選択を使いません。
 - `build/cupo/provenance.json` に SHA、差分ハッシュ、wheel と各ライブラリの
-  SHA-256、ELF の依存先、SM120 の検査結果を保存します。作成した wheel、ランタイム、
+  SHA-256、ELF の依存先、SM120 と CUDA 演算フラグの検査結果を保存します。作成した wheel、ランタイム、
   重みはリポジトリに追加しません。オフラインの合格範囲はコンパイル、リンク、
   静的検査、パッケージ内容までです。
 
@@ -69,8 +71,8 @@ OpenMM を conda で準備した場合は同じ環境で `--openmm-prefix "$COND
 
 オーナーが対象版を明示承認した後の手動検証だけで [GPU 試験](../tests/cupo/test_gpu.py)
 を実行します。対象は RTX PRO 6000 Blackwell 1 枚です。入力
-`NETERO_GPU_FIXTURE` は [使用例](../examples/simulation.py) と同じ
-`omol`、原子番号 `8,1,1,8,1,1`、電荷 0、スピン多重度 1 の変換済みモデルです。
+`NETERO_GPU_FIXTURE` は変換済み NETUMA02 のパスです。[使用例](../examples/simulation.py)
+と同じ `omol`、原子番号 `8,1,1,8,1,1`、電荷 0、スピン多重度 1 を System に指定します。
 計測外で `openmm_uma.cupotential.runtime_report(context)` を呼び、実モジュール、
 ロードされた共有ライブラリ、Force・積分器の型、Graph 回数を記録します。
 実際に非結合力を評価していない Context は失敗します。
@@ -83,7 +85,9 @@ OpenMM を conda で準備した場合は同じ環境で `--openmm-prefix "$COND
 - [改造版の精度試験](https://github.com/ytworks/cuPotential/blob/e8340254313118a7b38d2ff3f33b7a36b12ed10e/plugins/openmm/tests/test_plugin_vs_stock.py)
   に合わせ、MM 置換の相対エネルギー差を 1e-4、力の相対成分 RMSE を 1e-3 以下とします。
   ゼロ近傍での分母の下限はそれぞれ 1 kJ/mol と 1 kJ/(mol·nm) です。
-  UMA 単独の検収には別途 [共通基準](../acceptance.json) を適用します。
+  [共通基準](../acceptance.json)に従い、併用時はグループ 5 の UMA を Reference、
+  残りの MM と合計を標準 CUDA と同じ座標で比較します。初期と 112 ステップ後に
+  分解和と全体の一致も確認します。
 - UMA 併用時は全ステップ Graph の許可リスト外です。Graph 有効時は UMA 内部と
   改造版非結合の両方に再生実績を要求します。捕捉直後の初回起動は既存 Graph の
   再生回数に含めません。無効時も同じ座標で標準 MM と照合します。

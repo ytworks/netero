@@ -2,6 +2,7 @@
 
 import itertools
 import json
+from math import isqrt
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ def pytest_generate_tests(metafunc):
     cases = {
         "test_backend_graph": ("precision,backend", list(itertools.product(
             ("single", "mixed"), ("custom", "cublaslt", "cutlass")))),
+        "test_chunk_boundary": ("chunk_size", [512, 1024, 2048, 4096]),
         "test_atom_reordering": ("precision", ["single", "mixed"]),
         "test_capacity_and_neighbors": ("search", ["pairs", "cells"]),
         "test_partial_and_rollback": ("selection", ["noncontiguous", "link"]),
@@ -21,7 +23,7 @@ def pytest_generate_tests(metafunc):
 
 
 def _approved():
-    from openmm_uma.approval import require_gpu
+    from tools.approval import require_gpu
     require_gpu()
     from openmm_uma import MLPotential, UmaForce, load_cuda_plugin
     load_cuda_plugin()
@@ -37,13 +39,15 @@ def _approved():
                            ml=ML_ATOMS, limits=limits)
 
 
-def _build(env, *, mixed=False, graph=True, backend="custom", link=False, box=None):
+def _build(env, *, mixed=False, graph=True, backend="cublaslt", link=False, box=None,
+           math_mode="fp32", chunk_size=4096):
     top, system, pos = env.water(mixed)
     if box is not None:
         top.setPeriodicBoxVectors(tuple(env.mm.Vec3(*v) for v in box))
         if mixed:
             system.setDefaultPeriodicBoxVectors(*top.getPeriodicBoxVectors())
-    kwargs = dict(task="omol", charge=0, spin=1, graph=graph, backend=backend, forceGroup=5)
+    kwargs = dict(task="omol", charge=0, spin=1, graph=graph, backend=backend, forceGroup=5,
+                  math_mode=math_mode, chunk_size=chunk_size)
     if mixed:
         atoms = env.ml[:-1] if link else env.ml
         info = env.potential.createMixedSystem(
@@ -100,14 +104,16 @@ def _check(env, expected, actual, atoms=6, indices=None):
 
 def _diagnostics(force, ctx):
     return {"model_sha256": force.getModelSha256(), "backend": force.getBackend(),
+            "math_mode": force.getMathMode(), "chunk_size": force.getChunkSize(),
             "edges": force.getEdgeCount(ctx), "captures": force.getGraphCaptures(ctx),
+            "fallbacks": force.getFallbackCount(ctx), "host_syncs": force.getHostSyncCount(ctx),
             "recaptures": force.getGraphRecaptures(ctx),
             "replays": force.getGraphReplays(ctx), "remapped": force.getReorderedParticleCount(ctx)}
 
 
 def test_official_ef(record_property):
     env = _approved()
-    from tools.uma.lower import SOURCE
+    from tools.uma import SOURCE
 
     np = env.np
     manifest = json.loads(Path(str(env.potential.checkpoint) + ".json").read_text())
@@ -120,7 +126,10 @@ def test_official_ef(record_property):
         assert meta["tables"] == manifest["provenance"]["reference_tables"]
         assert env.potential.sha256 == manifest["sha256"]
         frame = meta["frame"]
-        assert all(frame[k] == manifest["system"][k] for k in ("task", "charge", "spin", "z"))
+        assert manifest["format"] == "NETUMA02" and "system" not in manifest
+        assert frame["task"] == "omol" and frame["task"] in manifest["tasks"]
+        assert frame["charge"] == 0 and frame["spin"] == 1
+        assert frame["z"] == [8, 1, 1, 8, 1, 1]
         assert frame.get("cell") is None
         case = _build(env)
         np.testing.assert_allclose(case.x * 10, frame["positions"], rtol=0, atol=1e-12)
@@ -150,32 +159,31 @@ def test_official_ef(record_property):
         "directional_ev_A": derivatives}))
 
 
-def test_backend_graph(precision, backend, record_property, monkeypatch):
+def test_backend_graph(precision, backend, record_property):
     env = _approved()
     records = []
-    for recompute in (False, True):
-        for graph in (False, True):
-            monkeypatch.setenv("NETERO_RECOMPUTE", str(int(recompute)))
-            case = _build(env, graph=graph, backend=backend)
-            cpu = _context(env, case, reference=True)
-            ctx = _context(env, case, precision)
-            expected = _values(env, cpu)
-            for _ in range(5):
-                actual = _values(env, ctx)
-                _check(env, expected, actual)
-            _check(env, actual, _values(env, ctx, {5}, forces=False))
-            _check(env, actual, _values(env, ctx, {5}, energy=False))
-            _check(env, (0.0, env.np.zeros_like(case.x)), _values(env, ctx, {0}))
-            if graph:
-                _check(env, eager, actual)
-            else:
-                eager = actual
-            counts = _diagnostics(case.force, ctx)
-            assert counts["edges"] == case.force.getEdgeCount(cpu) > 0
-            assert (counts["captures"] > 0) == graph
-            assert (counts["replays"] > 0) == graph
-            records.append(dict(counts, recompute=recompute, graph=graph))
-            del cpu, ctx
+    for graph in (False, True):
+        case = _build(env, graph=graph, backend=backend)
+        cpu = _context(env, case, reference=True)
+        ctx = _context(env, case, precision)
+        expected = _values(env, cpu)
+        for _ in range(5):
+            actual = _values(env, ctx)
+            _check(env, expected, actual)
+        _check(env, actual, _values(env, ctx, {5}, forces=False))
+        _check(env, actual, _values(env, ctx, {5}, energy=False))
+        _check(env, (0.0, env.np.zeros_like(case.x)), _values(env, ctx, {0}))
+        if graph:
+            _check(env, eager, actual)
+        else:
+            eager = actual
+        counts = _diagnostics(case.force, ctx)
+        assert counts["edges"] == case.force.getEdgeCount(cpu) > 0
+        assert (counts["captures"] > 0) == graph
+        assert (counts["replays"] > 0) == graph
+        assert counts["math_mode"] == "fp32" and counts["chunk_size"] == 4096
+        records.append(dict(counts, graph=graph))
+        del cpu, ctx
     record_property("graphs", json.dumps(records))
 
 
@@ -207,7 +215,7 @@ def test_capacity_and_neighbors(monkeypatch, search, record_property):
     monkeypatch.setenv("NETERO_EDGE_CAPACITY", "2")
     monkeypatch.setenv("NETERO_SEARCH", search)
     # Initial disconnected positions require no edges, then a dense
-    # multi-image cell forces the old graph's buffers to grow.
+    # multi-image cell forces at least a logical capacity increase.
     box = env.np.array([[0.54, 0, 0], [0.08, 0.56, 0], [-0.06, 0.03, 0.58]])
     # OpenMM specializes its kernels for rectangular or triclinic boxes
     # when creating a Context. Start tilted before any trial deformations.
@@ -217,8 +225,14 @@ def test_capacity_and_neighbors(monkeypatch, search, record_property):
     cpu = _context(env, case, reference=True)
     ctx = _context(env, case)
     records = []
+    # Two bins along each fractional coordinate. Crossing the face puts the
+    # same source bin under two possible translations. Only one may contribute.
+    ordinary = env.np.array([[1.65, 0, 0], [0.42, 1.68, 0], [-0.25, 0.31, 1.74]])
+    wrapped = case.x.copy()
+    wrapped[3:] += ordinary[0] - 2*ordinary[1] + ordinary[2]
     for positions, vectors in [(isolated, initial), (case.x, box),
-                               (case.x + box[0], box), (isolated, initial)]:
+                               (case.x + box[0], box), (case.x, ordinary), (wrapped, ordinary),
+                               (isolated, initial)]:
         for current in (cpu, ctx):
             _place(current, positions, vectors)
         expected = _values(env, cpu)
@@ -229,9 +243,9 @@ def test_capacity_and_neighbors(monkeypatch, search, record_property):
         records.append(record)
     assert records[0]["edges"] == records[-1]["edges"] == 0
     assert records[1]["edges"] == records[2]["edges"] > 30
-    assert records[1]["captures"] > records[0]["captures"] > 0
-    assert records[-1]["replays"] > 0
-    assert records[1]["recaptures"] > 0
+    assert records[3]["edges"] == records[4]["edges"] == 30
+    # Growth within reserved device storage need not recapture the graph.
+    assert records[0]["captures"] > 0 and records[-1]["replays"] > records[0]["replays"]
     record_property("growth", json.dumps(records))
 
 
@@ -341,3 +355,154 @@ def test_dynamics(ensemble, record_property):
         "ps_between_samples": stride * dt, "ev_atom": energies, "kinetic_kj_mol": kinetic,
         "volume_nm3": volumes, "slope_ev_atom_ps": drift, "max_constraint_error": max(errors, default=0),
         **_diagnostics(case.force, ctx)}))
+
+
+def _atoms(env, z, xyz, *, box=None, graph=True, chunk_size=4096, task="omol", charge=0, spin=1):
+    top = env.app.Topology()
+    residue = top.addResidue("ML", top.addChain())
+    for i, number in enumerate(z):
+        top.addAtom(f"A{i}", env.app.Element.getByAtomicNumber(number), residue)
+    if box is not None:
+        top.setPeriodicBoxVectors(tuple(env.mm.Vec3(*v) for v in box))
+    system = env.potential.createSystem(top, task=task, charge=charge, spin=spin, graph=graph,
+                                        chunk_size=chunk_size, forceGroup=5)
+    force, = (env.force.cast(f) for f in system.getForces() if env.force.isinstance(f))
+    return SimpleNamespace(top=top, system=system, force=force, x=xyz)
+
+
+def _chunk_frames(np, size):
+    # Each separated 4x4x4 subgrid is a complete directed graph. Choose the
+    # component sizes to sum to size-2, then toggle two additional dimers.
+    remaining = size - 2
+    points = []
+    origin = 0.0
+    while remaining:
+        n = (1 + isqrt(1 + 4*remaining)) // 2
+        points.extend((origin + .1*(i % 4), .1*((i//4) % 4), .1*(i//16)) for i in range(n))
+        remaining -= n*(n-1)
+        origin += 1.7
+    points.extend([(origin, 0, 0), (origin, .61, 0), (origin+1.7, 0, 0), (origin+1.7, .61, 0)])
+    x = np.array(points, dtype=float)
+    x[:-4] += np.random.default_rng(70).uniform(-.002, .002, size=x[:-4].shape)
+    # Move less than half the skin to exercise changes in active count without
+    # rebuilding the candidates, including a partially occupied second chunk.
+    for count in (0, 1, 2, 0):
+        frame = x.copy()
+        frame[-3::2, 1][:count] = .59
+        yield size - 2 + 2*count, frame
+
+
+def test_chunk_boundary(chunk_size, record_property):
+    env = _approved()
+    frames = list(_chunk_frames(env.np, chunk_size))
+    x = frames[0][1]
+    expected, eager, records = {}, {}, []
+    for graph in (False, True):
+        case = _atoms(env, [6]*len(x), x, graph=graph, chunk_size=chunk_size)
+        assert case.force.getChunkSize() == chunk_size
+        ctx = _context(env, case)
+        if not graph:
+            cpu = _context(env, case, reference=True)
+        for edges, xyz in frames:
+            if edges not in expected:
+                _place(cpu, xyz)
+                expected[edges] = _values(env, cpu)
+                assert case.force.getEdgeCount(cpu) == edges
+            _place(ctx, xyz)
+            actual = _values(env, ctx)
+            _check(env, expected[edges], actual, atoms=len(x))
+            if graph:
+                _check(env, eager[edges], actual, atoms=len(x))
+            else:
+                eager[edges] = actual
+            row = _diagnostics(case.force, ctx)
+            assert row["edges"] == edges and (row["captures"] > 0) == graph
+            records.append(row)
+        if graph:
+            assert records[-1]["replays"] > records[-4]["replays"]
+            assert records[-1]["recaptures"] == records[-4]["recaptures"]
+        else:
+            del cpu
+        del ctx
+    record_property("chunks", json.dumps(records))
+
+
+def test_isolated_after_periodic(record_property):
+    env = _approved()
+    cube = env.np.eye(3)
+    # The 1.01 A box has 1188 skin candidates, 894 inside 6 A. The shell
+    # containing rank 300 ends at edge 304 after the non-strict tie rule.
+    case = _atoms(env, [8], env.np.zeros((1, 3)), box=.101*cube)
+    cpu = _context(env, case, reference=True)
+    ctx = _context(env, case)
+    records = []
+    for length, count in ((.101, 304), (2., 0), (.50, 6), (2., 0)):
+        for current in (cpu, ctx):
+            _place(current, case.x, length*cube)
+        expected, actual = _values(env, cpu), _values(env, ctx)
+        _check(env, expected, actual, atoms=1)
+        row = _diagnostics(case.force, ctx)
+        assert row["edges"] == case.force.getEdgeCount(cpu) == count
+        if count == 0:
+            env.np.testing.assert_array_equal(actual[1], 0)
+        records.append(row)
+    record_property("isolated", json.dumps(records))
+
+
+def test_force_only_no_host_sync(record_property):
+    env = _approved()
+    case = _build(env)
+    cpu = _context(env, case, reference=True)
+    ctx = _context(env, case)
+    ctx.setVelocitiesToTemperature(300*env.unit.kelvin, 156)
+    integrator = ctx.getIntegrator()
+    integrator.step(3)
+    before = _diagnostics(case.force, ctx)
+    # No state reads, energy requests or diagnostic calls inside the window.
+    integrator.step(16)
+    after = _diagnostics(case.force, ctx)
+    for key in ("host_syncs", "fallbacks", "recaptures", "captures"):
+        assert before[key] == after[key], (key, before, after)
+    assert after["replays"] - before["replays"] >= 16
+    xyz = ctx.getState(getPositions=True).getPositions(asNumpy=True)
+    assert not env.np.array_equal(case.x, xyz.value_in_unit(env.unit.nanometer))
+    _place(cpu, xyz)
+    _check(env, _values(env, cpu), _values(env, ctx))
+    record_property("force_only", json.dumps({"before": before, "after": after}))
+
+
+def test_generic_model_contexts():
+    env = _approved()
+    water = _build(env)
+    cpu = _context(env, water, reference=True)
+    ctx = _context(env, water)
+    baseline = _values(env, cpu)
+    for task, charge, spin in (("omol", 1, 2), ("omat", 0, 0)):
+        case = _atoms(env, [6, 1, 1], water.x[:3], task=task, charge=charge, spin=spin)
+        assert case.force.getModelSha256() == water.force.getModelSha256()
+        other_cpu = _context(env, case, reference=True)
+        other_ctx = _context(env, case)
+        for _ in range(2):
+            _check(env, _values(env, other_cpu), _values(env, other_ctx), atoms=3)
+            _check(env, baseline, _values(env, ctx))
+        del other_cpu, other_ctx
+
+
+def test_tf32_advisory(record_property):
+    env = _approved()
+    base = _build(env)
+    cpu = _context(env, base, reference=True)
+    strict = _context(env, base)
+    reference = _values(env, strict)
+    _check(env, _values(env, cpu), reference)
+    case = _build(env, math_mode="tf32", backend="cublaslt")
+    ctx = _context(env, case)
+    actual = _values(env, ctx)
+    row = _diagnostics(case.force, ctx)
+    assert row["math_mode"] == "tf32" and row["backend"] == "cublaslt"
+    delta = actual[1] - reference[1]
+    assert env.np.isfinite(actual[0]) and env.np.isfinite(delta).all()
+    row.update(eligible=False, energy_abs_ev=abs(actual[0] - reference[0]),
+               force_rmse_ev_A=float(env.np.sqrt(env.np.mean(delta**2))),
+               force_max_ev_A=float(env.np.max(env.np.abs(delta))))
+    record_property("tf32_advisory", json.dumps(row))

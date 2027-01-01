@@ -36,24 +36,6 @@
 +endif()
  enable_language(CUDA)
  string(APPEND CMAKE_CUDA_FLAGS " --threads=0")
-@@ -101,15 +105,7 @@
-     INSTALL_RPATH_USE_LINK_PATH FALSE)
-
--# Match OpenMM's JIT path, which compiles every kernel with --use_fast_math
--# (CudaContext defaultOptimizationOptions). Without it the AOT integrator kernels
--# use IEEE-precise div/sqrt and lose ~2-3% on div/sqrt-heavy SETTLE/SHAKE (single)
--# vs the JIT reference. But we override --ftz=false: fast-math bundles --ftz=true
--# (flush denormals), which perturbs the df64/fltflt error-free-transform codegen
--# and costs mixed precision ~2.5% across ALL fltflt kernels (even div/sqrt-free
--# Part1). With ftz=false, single keeps the approximate-div/sqrt + fast-transcendental
--# win and mixed is back to precise-level (Part2 even gains from the fast RNG
--# transcendentals). CUDA-only (the .cpp sources would reject the flags).
-+# Preserve IEEE division and square root for the reviewed build.
- target_compile_options(${SHARED_TARGET} PRIVATE
--    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;--ftz=false>)
-+    $<$<COMPILE_LANGUAGE:CUDA>:--prec-div=true;--prec-sqrt=true;--ftz=false>)
-
- IF(OPENMM_NVIDIA_STANDALONE)
 --- a/plugins/openmm/cpp/openmmapi/include/nvopenmm/NonbondedForce.h
 +++ b/plugins/openmm/cpp/openmmapi/include/nvopenmm/NonbondedForce.h
 @@ -406,4 +406,7 @@

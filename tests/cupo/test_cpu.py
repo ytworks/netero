@@ -26,19 +26,50 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(env["LDFLAGS"], f'-L"{toolkit}/lib"')
             self.assertNotIn("LD_LIBRARY_PATH", env)
 
-    def test_refusal_precedes_plugin_discovery(self):
-        # Load the real guard directly for stdlib-only discovery on Python 3.9.
-        folder = ROOT / "python/openmm_uma"
-        approval = SimpleNamespace(**runpy.run_path(str(folder / "approval.py")))
+    def test_only_reviewed_ytworks_math_settings_pass_offline_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "compile_commands.json"
+
+            def inspect(flags):
+                command = f"nvcc --generate-code=arch=compute_120,code=sm_120 {flags} -c a.cu"
+                database.write_text(json.dumps([dict(file="a.cu", command=command)]))
+                inspection = Mock(side_effect=[
+                    "libOpenMMCUDA.so libcupo.so libOpenMMNvidia.so", "sm_120"])
+                with patch.dict(builder.audit.__globals__, {"output": inspection}):
+                    return builder.audit(root, root, {})
+
+            approved = "--use_fast_math --ftz=false"
+            self.assertEqual(inspect(approved)["cuda_math_flags"], approved.split())
+            for invalid in ("", "--use_fast_math", "--ftz=false --use_fast_math",
+                            approved + " --ftz=true", approved + " -arch=native"):
+                with self.subTest(flags=invalid), self.assertRaises(RuntimeError):
+                    inspect(invalid)
+
+    def test_runtime_checks_dependency_without_development_checkout(self):
+        lookup = Mock(return_value=None)
+        with patch.dict(cupo._load.__globals__, {"find_spec": lookup}):
+            with self.assertRaisesRegex(RuntimeError, "Install.*ytworks"):
+                cupo._load()
+        lookup.assert_called_once_with("nv_openmm_plugin")
+
+    def test_harness_refusal_precedes_plugin_discovery(self):
+        for path, name, args in (("tests/cupo/test_gpu.py", "_environment", (None,)),
+                                 ("tests/gpu/test_native_gpu.py", "_approved", ())):
+            with self.subTest(path=path), patch.dict("os.environ", {"CI": "1"}), \
+                    patch.dict("sys.modules", {"openmm_uma": None, "openmm": None,
+                                               "nv_openmm_plugin": None, "numpy": None}):
+                namespace = runpy.run_path(str(ROOT / path))
+                with self.assertRaisesRegex(RuntimeError, "GPU disabled"):
+                    namespace[name](*args)
+
+    def test_example_launcher_rejects_cuda_before_import(self):
         with patch.dict("os.environ", {"CI": "1"}), \
-                patch.dict("sys.modules", {"offline_cupo.approval": approval}), \
-                patch("importlib.util.find_spec", side_effect=AssertionError("premature lookup")):
-            namespace = runpy.run_path(str(folder / "cupotential.py"),
-                                       run_name="offline_cupo.cupotential")
+                patch.dict("sys.modules", {"openmm_uma": None, "openmm": None}), \
+                patch("sys.argv", ["simulation.py", "unused", "--platform", "CUDA"]):
+            main = runpy.run_path(str(ROOT / "examples/simulation.py"))["main"]
             with self.assertRaisesRegex(RuntimeError, "GPU disabled"):
-                namespace["apply_cupotential"](None)
-            with self.assertRaisesRegex(RuntimeError, "GPU disabled"):
-                namespace["create_integrator"](300, 1, .001, backend="cupotential")
+                main()
 
     def test_patch_pin_and_no_native_or_gpu_launcher(self):
         diff = ROOT / "patches/cupotential-sm120.patch"

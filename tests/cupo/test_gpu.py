@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 from types import SimpleNamespace
+from pathlib import Path
 
 
 def pytest_generate_tests(metafunc):
@@ -27,7 +28,7 @@ def pytest_generate_tests(metafunc):
 
 
 def _environment(monkeypatch, graph=True):
-    from openmm_uma.approval import require_gpu
+    from tools.approval import require_gpu
     require_gpu()
     monkeypatch.setenv("CUPO_PLUGIN_CUDA_GRAPH", str(int(graph)))
     monkeypatch.setenv("CUPO_PLUGIN_WHOLE_STEP_GRAPH", "1")
@@ -266,7 +267,8 @@ def test_nonbonded(monkeypatch, method, record_property):
 def test_combined_graph(monkeypatch, graph, record_property):
     env = _environment(monkeypatch, graph)
     from openmm_uma import UmaForce, load_cuda_plugin
-    from examples.simulation import make_system
+    from examples.simulation import make_system, ML_ATOMS
+    from benchmarks.accuracy import snapshot, compare, validate_errors, verify_selection
     load_cuda_plugin()
     fixture = os.environ["NETERO_GPU_FIXTURE"]
     kwargs = dict(mixed=True, graph=graph)
@@ -274,11 +276,25 @@ def test_combined_graph(monkeypatch, graph, record_property):
     _, candidate, positions = make_system(fixture, mm_backend="cupotential", **kwargs)
     stock, original = _context(env, baseline, xyz, backend="openmm")
     context, integrator = _context(env, candidate, positions)
-    _compare(env, _snapshot(env, stock), _snapshot(env, context))
-    integrator.step(112)
-    snapshot = _snapshot(env, context)
-    stock.setPositions(snapshot[0])
-    _compare(env, _snapshot(env, stock), snapshot)
+    cpu = env.mm.Context(baseline, env.mm.VerletIntegrator(.0001),
+                         env.mm.Platform.getPlatformByName("Reference"))
+    limits = json.loads((Path(__file__).resolve().parents[2] / "acceptance.json").read_text())
+    for system in (baseline, candidate):
+        verify_selection(system, 5, ML_ATOMS, baseline=False)
+    checks = []
+    for steps in (0, 112):
+        if steps:
+            integrator.step(steps)
+        # Compare the CUDA ML group to Reference and the residual MM and total
+        # to the stock CUDA System at the candidate's current coordinates.
+        positions = context.getState(getPositions=True).getPositions()
+        stock.setPositions(positions)
+        cpu.setPositions(positions)
+        errors = compare(snapshot(context, 5, ML_ATOMS), snapshot(cpu, 5, ML_ATOMS),
+                         snapshot(stock, 5, ML_ATOMS))
+        assert validate_errors(dict(mixed=True, math_mode="fp32", **errors), limits)
+        checks.append(errors)
+    record_property("split_accuracy", json.dumps(checks))
     report = env.cupo.runtime_report(context)
     assert report["whole_captures"] == report["whole_replays"] == 0
     counts = [r for r in report["forces"] if "evaluations" in r]

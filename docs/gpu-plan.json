@@ -44,11 +44,11 @@
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_capacity_and_neighbors[pairs]",
-      "expect": "overflow growth, rebuild and re-capture without lost edges"
+      "expect": "overflow, minimum-image and multi-image search without lost edges"
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_capacity_and_neighbors[cells]",
-      "expect": "overflow growth, rebuild and re-capture without lost edges"
+      "expect": "overflow, minimum-image and multi-image search without lost edges"
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_partial_and_rollback[noncontiguous]",
@@ -73,6 +73,38 @@
     {
       "id": "tests/gpu/test_native_gpu.py::test_dynamics[NPT]",
       "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[512]",
+      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[1024]",
+      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[2048]",
+      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[4096]",
+      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_isolated_after_periodic",
+      "expect": "single atom retains no stale periodic images"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_force_only_no_host_sync",
+      "expect": "no steady force-only host synchronization, fallback or recapture"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_generic_model_contexts",
+      "expect": "one NETUMA02 model across compositions, task, charge and spin"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_tf32_advisory",
+      "expect": "explicit cuBLASLt TF32, report finite differences separately"
     },
     {
       "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-single]",
