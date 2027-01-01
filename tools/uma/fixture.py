@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .lower import MEDIUM, Program, SHAPES, SMALL, System, Weights
+from .lower import MEDIUM, SHAPES, SMALL, TASKS, Weights, write_model
 
 
 class RandomWeights(Weights):
@@ -37,40 +37,31 @@ class RandomWeights(Weights):
         return x
 
 
-def fixture(out, model, system, tiny=False, seed=41):
+def fixture(out, model, tiny=False, seed=41):
     shape = SHAPES[model]
     if tiny:
         shape = replace(shape, channels=8, experts=4, basis=8)
-    program = Program(shape, system, RandomWeights(seed)).build()
-    refs = [0.1*z for z in system.z]
-    return program.write(out, float(np.float32(1.342)), sum(refs),
-                         dict(kind="tiny" if tiny else "synthetic", seed=seed,
-                              element_refs=refs, physical=False),
-                         isolated_lookup=model == MEDIUM, atom_energy=refs[0])
+    refs = {z: 0.1*z for z in range(1, 100)}
+    tables = {name: dict(rmsd=float(np.float32(1.342)), normalizer_mean=0., element_refs=refs,
+                         isolated=[(z, 101, v) for z, v in refs.items()] if model == MEDIUM else [])
+              for name in TASKS[model]}
+    provenance = dict(kind="tiny" if tiny else "synthetic", seed=seed, physical=False,
+                      checkpoint_sha256=None, reference_tables={})
+    return write_model(out, shape, RandomWeights(seed), tables, provenance)
 
 
-def add_system_args(parser):
+def add_model_args(parser):
     parser.add_argument("--model", choices=SHAPES, default=SMALL)
-    parser.add_argument("--z", type=lambda z: tuple(map(int, z.split(","))), required=True,
-                        help="ordered atomic numbers, including link atoms, comma-separated")
-    parser.add_argument("--task", default="omol")
-    parser.add_argument("--charge", type=int, default=0)
-    parser.add_argument("--spin", type=int)
     parser.add_argument("--out", type=Path, required=True)
-
-
-def system_args(args):
-    spin = int(args.task == "omol") if args.spin is None else args.spin
-    return System(args.z, args.task, args.charge, spin)
+    parser.add_argument("--tiny", action="store_true", help="reduced channel/expert counts for smoke tests only")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_system_args(parser)
-    parser.add_argument("--tiny", action="store_true", help="reduced channel/expert counts for smoke tests only")
+    add_model_args(parser)
     parser.add_argument("--seed", type=int, default=41)
     args = parser.parse_args()
-    manifest = fixture(args.out, args.model, system_args(args), args.tiny, args.seed)
+    manifest = fixture(args.out, args.model, args.tiny, args.seed)
     print(manifest["sha256"], args.out)
 
 

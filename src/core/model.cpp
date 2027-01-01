@@ -1,176 +1,302 @@
 #include "model.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
 #include <stdexcept>
-#include <map>
-#include <cstdlib>
 
 namespace netero {
 namespace {
-void check(bool ok, const std::string& why) {
-    if (!ok) throw std::runtime_error("Invalid UMA model: "+why);
+using Matrix = std::vector<float>;
+using Names = std::vector<std::string>;
+
+void check(bool ok, const std::string& reason) {
+    if (!ok) throw std::runtime_error("Invalid UMA model: " + reason);
 }
+
+// NETUMA02 is little-endian. Read a fixed schema and validate every extent
+// against the selected architecture before allocating any tensor storage.
 class Reader {
-    std::ifstream in;
-    size_t remaining;
+    std::ifstream input;
+    uint64_t remaining;
+    uint32_t records = 0;
+
+    void bytes(void* to, size_t size) {
+        check(size <= remaining && (size == 0 || input.read(static_cast<char*>(to), size)),
+              "truncated file");
+        remaining -= size;
+    }
+
+    void floats(float* to, size_t count, const std::string& name) {
+        bytes(to, count * sizeof(float));
+        if (!std::all_of(to, to + count, [](float value) { return std::isfinite(value); }))
+            check(false, "nonfinite tensor " + name);
+    }
+
 public:
-    explicit Reader(const std::string& path): in(path, std::ios::binary|std::ios::ate) {
-        check(in.good(), "cannot open "+path);
-        remaining = size_t(in.tellg());
-        in.seekg(0);
+    explicit Reader(const std::string& path) : input(path, std::ios::binary | std::ios::ate) {
+        const uint16_t one = 1;
+        check(*reinterpret_cast<const unsigned char*>(&one) == 1, "little-endian host required");
+        check(input.good() && input.tellg() >= 0, "cannot open " + path);
+        remaining = uint64_t(input.tellg());
+        input.seekg(0);
+        char magic[8];
+        bytes(magic, sizeof(magic));
+        check(std::string(magic, 8) == "NETUMA02", "expected NETUMA02, reconvert original checkpoint");
     }
-    void bytes(void* to, size_t n) {
-        check(n<=remaining && (n==0 || in.read(static_cast<char*>(to), n)), "truncated file");
-        remaining -= n;
+
+    template<class T> T read() {
+        T value;
+        bytes(&value, sizeof(value));
+        return value;
     }
-    template<class T> T read() { T x; bytes(&x,sizeof x); return x; }
-    std::string string(size_t n) { std::string x(n,0); bytes(x.data(),n); return x; }
-    size_t left() const { return remaining; }
+
+    std::string text() {
+        auto n = read<uint32_t>();
+        check(n <= 256, "name length");
+        std::string value(n, 0);
+        bytes(value.data(), n);
+        return value;
+    }
+
+    void startTensors() { records = read<uint32_t>(); }
+
+    void finish() const {
+        check(records == 0 && remaining == 0, "missing or unhandled tensors / trailing data");
+    }
+
+    // All dimensions are derived from the whitelisted family, not file lengths.
+    size_t tensor(const std::string& name, std::initializer_list<int> dims) {
+        check(records > 0 && text() == name, "expected tensor " + name);
+        --records;
+        check(read<uint32_t>() == dims.size(), "rank of " + name);
+        size_t count = 1;
+        for (int d : dims) {
+            check(read<uint32_t>() == uint32_t(d), "extent of " + name);
+            count *= d;
+        }
+        uint64_t size = read<uint64_t>();
+        check(size == count * sizeof(float) && size <= remaining, "payload size of " + name);
+        return count;
+    }
+
+    Matrix matrix(const std::string& name, std::initializer_list<int> dims) {
+        Matrix value(tensor(name, dims));
+        floats(value.data(), value.size(), name);
+        return value;
+    }
+
+    // No copy of the original expert stack survives initialization. Biases
+    // are shared and read separately. Retain the original real/imag row order.
+    Matrix mix(const std::string& name, const Matrix& alpha, int out, int in) {
+        tensor(name, {int(alpha.size()), out, in});
+        Matrix result(size_t(out) * in, 0);
+        Matrix part(std::min<size_t>(result.size(), 65536));
+        for (float a : alpha) {
+            for (size_t j = 0; j < result.size(); j += part.size()) {
+                size_t count = std::min(part.size(), result.size() - j);
+                floats(part.data(), count, name);
+                for (size_t p = 0; p < count; ++p) result[j+p] += a * part[p];
+            }
+        }
+        check(std::all_of(result.begin(), result.end(), [](float v) { return std::isfinite(v); }),
+              "MoLE overflow in " + name);
+        return result;
+    }
 };
+
+void constants(Reader& r, const Names& tasks, int index, Model& model) {
+    check(r.read<uint32_t>() == tasks.size(), "task count");
+    for (int t = 0; t < int(tasks.size()); ++t) {
+        check(r.text() == tasks[t], "task order");
+        double scale = r.read<double>(), mean = r.read<double>();
+        check(scale > 0 && std::isfinite(scale) && std::isfinite(mean), "normalization");
+        auto count = r.read<uint32_t>();
+        check(count && count <= 99, "element reference count");
+        std::array<double, 100> refs;
+        refs.fill(std::numeric_limits<double>::quiet_NaN());
+        for (unsigned i = 0; i < count; ++i) {
+            auto z = r.read<uint32_t>();
+            double energy = r.read<double>();
+            check(z && z < refs.size() && std::isnan(refs[z]) && std::isfinite(energy),
+                  "duplicate or invalid element reference");
+            refs[z] = energy;
+        }
+        if (t == index) {
+            model.scale = scale;
+            model.offset = mean;
+            for (int z : model.z) model.offset += refs[z];
+            check(std::isfinite(model.offset), "missing element reference for task " + tasks[t]);
+        }
+        // 101 denotes a charge-independent table. Per-element tables specify
+        // either individual charge states or this wildcard, never both.
+        auto entries = r.read<uint32_t>();
+        check(entries <= 99 * 201 && (!entries || model.l == 4), "isolated atom table");
+        int prevZ = 0, prevQ = 0;
+        for (unsigned i = 0; i < entries; ++i) {
+            int z = r.read<int32_t>(), q = r.read<int32_t>();
+            float energy = r.read<float>();
+            check(z > 0 && z < 100 && q >= -100 && q <= 101 && std::isfinite(energy)
+                  && (z > prevZ || (z == prevZ && q > prevQ && q != 101)),
+                  "isolated atom lookup key or energy");
+            prevZ = z;
+            prevQ = q;
+            if (t == index && model.isolatedLookup && z == model.z[0]
+                && (q == 101 || q == model.charge)) {
+                model.isolatedAvailable = true;
+                model.isolatedEnergy = energy;
+            }
+        }
+    }
 }
 
-Model::Model(const std::string& file, const std::vector<int>& z, const std::string& task,
-             int charge, int spin) {
-    Reader r(file);
-    check(r.string(8)=="NETUMA01", "unknown format");
-    n=r.read<int32_t>(); l=r.read<int32_t>(); c=r.read<int32_t>();
-    maxNeighbors=r.read<int32_t>();
-    auto total=r.read<uint32_t>();
-    cutoff=r.read<float>(); scale=r.read<double>(); offset=r.read<double>();
-    check(n>0 && n<=10000000 && size_t(n)==z.size(), "atom count");
-    check((l==2 || l==4) && c>0 && c<=1024 && total>0 && total<=65536, "architecture");
-    check(maxNeighbors>0 && maxNeighbors<=65536 && cutoff>0 && std::isfinite(cutoff)
-          && std::isfinite(scale) && std::isfinite(offset), "scales");
-    for (int atom:z) check(atom>0 && r.read<int32_t>()==atom, "composition or order");
-    check(r.read<uint32_t>()==task.size() && r.string(task.size())==task, "task mismatch");
-    check(r.read<int32_t>()==charge && r.read<int32_t>()==spin, "charge or spin mismatch");
-    const unsigned full=c*(l+1)*(l+1), reduced=c*(5*l-1);
-    for (unsigned i=0;i<total;++i) {
-        Instruction op;
-        static_assert(sizeof(Op)==36);
-        r.bytes(static_cast<Op*>(&op),sizeof(Op));
-        auto w=op.width;
-        const std::string why="op "+std::to_string(i)+" shape, domain or opcode";
-        check(w && w<=1048576 && op.edge<=1 && std::isfinite(op.coeff), why);
-        if (op.code>EdgeFeatures) check(op.a<i, why);
-        const bool binary=op.code==Add || op.code==Multiply || op.code==Concat || op.code==Gate;
-        if (binary) check(op.b<i && ops[op.b].edge==op.edge, why);
-        unsigned x=op.a<i?ops[op.a].width:0, y=binary?ops[op.b].width:0;
-        if (op.code>EdgeFeatures)
-            check(ops[op.a].edge==(op.code==Gather || op.code==Scatter ? 1-op.edge : op.edge),why);
-        size_t count=0;
-        switch(op.code) {
-        case Constant: check(!op.edge,why); count=size_t(n)*w; break;
-        case EdgeFeatures: check(op.edge && op.p && size_t(op.p)+2ull*op.q==w,why);
-            count=op.p+2ull*n*op.q; break;
-        case Linear: {
-            auto repeat=std::max(1u,op.p);
-            check(x%repeat==0 && w%repeat==0,why);
-            count=(size_t(x/repeat)+1)*(w/repeat); break;
-        }
-        case Add: case Multiply: check(x==w && y==w,why); break;
-        case Silu: case Sigmoid: check(x==w,why); break;
-        case Slice: check(size_t(op.p)+w<=x,why); break;
-        case Concat: check(x+y==w,why); break;
-        case LayerNorm: check(x==w && op.coeff>0,why); count=2*w; break;
-        case RmsNorm: check(x==w && w==full && op.coeff>0,why); count=(l+2)*c; break;
-        case Gather: check(op.edge && x==full && w==2*reduced,why); break;
-        case Scatter: check(!op.edge && w==full && (x==reduced || x==unsigned(c*(l+1))),why); break;
-        case Balance: check(!op.edge && x==w && op.p<op.q && op.q<=w,why); break;
-        case Gate: check(x==w && w%c==0 && y%c==0,why); count=w/c-1; break;
-        default: check(false,why);
-        }
-        check(count==op.count && count<=r.left()/4, why+" weight count");
-        op.weights.resize(count);
-        r.bytes(op.weights.data(),count*4);
-        for (float v:op.weights) {
-            check(std::isfinite(v),"nonfinite coefficient");
-            if (op.code==Gate) check(v>=0 && v<y/c && v==floorf(v),why);
-        }
-        ops.push_back(std::move(op));
+Matrix denseSilu(Reader& r, const std::string& name, const Matrix& input, int out) {
+    Matrix w = r.matrix(name + ".weight", {out, int(input.size())});
+    Matrix b = r.matrix(name + ".bias", {out});
+    for (int row = 0; row < out; ++row) {
+        float sum = 0;
+        for (size_t i = 0; i < input.size(); ++i) sum += input[i] * w[row*input.size()+i];
+        sum += b[row];
+        check(std::isfinite(sum), "overflow in " + name);
+        b[row] = sum / (1.f + std::exp(-sum));
     }
-    check(r.left()==0 && !ops.back().edge && ops.back().width==1, "trailing data or missing energy");
+    return b;
 }
 
-// Compute live intervals across the forward and reverse sweeps. Keep inputs
-// needed by Jacobians, not every rotated edge and every linear intermediate.
-Layout::Layout(const Model& m, size_t capacity, bool forces):size(0) {
-    int n=int(m.ops.size());
-    value.resize(n); grad.resize(n);
-    std::vector<int> last(n),first(n);
-    for (int i=0;i<n;i++) {
-        last[i]=i; first[i]=2*n-1-i;
-        const auto& o=m.ops[i];
-        if (o.code<=EdgeFeatures) continue;
-        bool save=o.code==Multiply || o.code==Gate || o.code==Silu || o.code==Sigmoid ||
-            o.code==LayerNorm || o.code==RmsNorm || o.code==Gather || o.code==Scatter;
-        auto input=[&](int j) {
-            last[j]=std::max(last[j],(forces && save)?2*n-1-i:i);
-            first[j]=std::min(first[j],2*n-1-i);
-        };
-        input(o.a);
-        if (o.code==Add || o.code==Multiply || o.code==Concat || o.code==Gate) input(o.b);
+void condition(Reader& r, const Names& tasks, int index, int experts, Model& model) {
+    const int c = model.c;
+    Matrix csd(3*c);
+    auto copyRow = [&](const Matrix& table, int row, int slot) {
+        std::copy_n(table.begin() + row*c, c, csd.begin() + slot*c);
+    };
+    copyRow(r.matrix("backbone.charge_embedding.rand_emb.weight", {201, c}), model.charge + 100, 0);
+    copyRow(r.matrix("backbone.spin_embedding.rand_emb.weight", {101, c}), model.spin, 1);
+    for (int i = 0; i < int(tasks.size()); ++i) {
+        auto name = "backbone.dataset_embedding.dataset_emb_dict." + tasks[i] + ".weight";
+        auto value = r.matrix(name, {1, c});
+        if (i == index) copyRow(value, 0, 2);
     }
-    // Optionally checkpoint each edge block. Its only externally visible
-    // result is the aggregated node tensor. Save the block inputs, then
-    // regenerate the entire edge block into shared scratch before its VJP.
-    recompute.assign(n,-1);
-    std::vector<bool> scratch(n,false);
-    size_t scratchSize=0;
-    const char* option=std::getenv("NETERO_RECOMPUTE");
-    if (forces && option && std::string(option)=="1") {
-        int begin=-1;
-        for (int i=0;i<n;i++) {
-            const auto& op=m.ops[i];
-            if (op.code==Gather) begin=i;
-            if (op.code!=Scatter || begin<0) continue;
-            size_t offset=0;
-            for (int j=begin;j<i;j++) {
-                const auto& part=m.ops[j];
-                check(part.edge && part.code>EdgeFeatures,"invalid edge block");
-                auto preserve=[&](unsigned ix) {
-                    if (int(ix)<begin) last[ix]=std::max(last[ix],2*n-1-i);
-                };
-                preserve(part.a);
-                if (part.code==Add || part.code==Multiply || part.code==Gate || part.code==Concat)
-                    preserve(part.b);
-                scratch[j]=true;
-                value[j]=offset;
-                offset+=(capacity*part.width+63)/64*64;
+    model.csd = denseSilu(r, "backbone.mix_csd", csd, c);
+    Matrix elements = r.matrix("backbone.composition_embedding.weight", {100, c});
+    Matrix input(2*c);
+    for (int z : model.z)
+        for (int i = 0; i < c; ++i) input[i] += elements[z*c+i];
+    for (int i = 0; i < c; ++i) input[i] /= model.n;
+    std::copy(model.csd.begin(), model.csd.end(), input.begin()+c);
+    for (int layer : {0, 2, 4})
+        input = denseSilu(r, "backbone.routing_mlp." + std::to_string(layer), input,
+                          layer == 4 ? experts : 2*experts);
+    float max = *std::max_element(input.begin(), input.end()), sum = 0;
+    for (float& value : input) {
+        value = std::exp(value - max);
+        sum += value;
+    }
+    // FAIR-Chem adds its floor after softmax, without renormalizing it.
+    for (float value : input) model.alpha.push_back(value / sum + 0.005f);
+}
+
+} // namespace
+
+Model::Model(const std::string& path, const std::vector<int>& atoms, const std::string& task,
+             int charge, int spin) : charge(charge), spin(spin), z(atoms) {
+    check(!z.empty() && z.size() <= 10000000, "atom count");
+    for (int atom : z) check(atom >= 1 && atom < 100, "atomic number outside 1..99");
+    check(charge >= -100 && charge <= 100 && spin >= 0 && spin <= 100, "charge or spin");
+    n = int(z.size());
+    Reader r(path);
+    const auto family = r.text();
+    const bool small = family == "uma-s-1p2p1";
+    check(small || family == "uma-m-1p1", "family");
+    check(r.text() == "c08e91316ec1cf4ded774442c5518e7fa7635506", "FAIR-Chem revision");
+    const std::string checkpoint = r.text();
+    check(checkpoint.empty() || (checkpoint.size() == 64 &&
+          checkpoint.find_first_not_of("0123456789abcdef") == std::string::npos), "checkpoint digest");
+    l = r.read<int32_t>();
+    layers = r.read<int32_t>();
+    c = r.read<int32_t>();
+    int k = r.read<int32_t>();
+    basis = r.read<int32_t>();
+    maxNeighbors = r.read<int32_t>();
+    cutoff = r.read<float>();
+    check(l == (small ? 2 : 4) && layers == (small ? 4 : 10)
+          && ((c == 128 && k == (small ? 64 : 32) && basis == (small ? 32 : 128))
+          || (c == 8 && k == 4 && basis == 8)), "architecture");
+    check(cutoff == 6.f && maxNeighbors == 300, "cutoff or max neighbors");
+    const Names tasks = small ? Names{"oc20", "oc22", "oc25", "odac", "omat", "omc", "omol"}
+                              : Names{"oc20", "odac", "omat", "omc", "omol"};
+    auto found = std::find(tasks.begin(), tasks.end(), task);
+    check(found != tasks.end(), "unsupported task " + task);
+    const int index = int(found - tasks.begin());
+    isolatedLookup = n == 1 && !small;
+    constants(r, tasks, index, *this);
+    r.startTensors();
+    condition(r, tasks, index, k, *this);
+
+    auto read = [&](const std::string& name, std::initializer_list<int> dims) {
+        tensors.emplace(name, r.matrix(name, dims));
+    };
+    auto linear = [&](const std::string& path, int out, int in) {
+        read(path + ".weight", {out, in});
+        read(path + ".bias", {out});
+    };
+    auto radial = [&](const std::string& path, int out) {
+        linear(path + ".net.0", c, basis + 2*c);
+        linear(path + ".net.3", c, c);
+        linear(path + ".net.6", out, c);
+        for (int i : {1, 4}) {
+            auto prefix = path + ".net." + std::to_string(i);
+            read(prefix + ".weight", {c});
+            read(prefix + ".bias", {c});
+        }
+    };
+    auto rms = [&](const std::string& path) {
+        read(path + ".affine_weight", {l+1, c});
+        read(path + ".affine_bias", {c});
+    };
+    for (std::string name : {"sphere", "source", "target"})
+        read("backbone." + name + "_embedding.weight", {100, c});
+    radial("backbone.edge_degree_embedding.rad_func", (l+1)*c);
+    for (int i = 0; i < layers; ++i) {
+        const std::string block = "backbone.blocks." + std::to_string(i);
+        rms(block + ".norm_1");
+        rms(block + ".norm_2");
+        for (int j : {1, 2}) {
+            const auto conv = block + ".edge_wise.so2_conv_" + std::to_string(j);
+            const int in = j == 1 ? 2*c : c;
+            if (j == 1) radial(conv + ".rad_func", 3*l*in);
+            for (int m = 0; m <= 2; ++m) {
+                const auto fc = conv + (m ? ".so2_m_conv." + std::to_string(m-1) + ".fc" : ".fc_m0");
+                const int levels = l+1-m;
+                const int out = (m ? 2*levels : levels + (j == 1 ? l : 0))*c;
+                tensors.emplace(fc + ".weights", r.mix(fc + ".weights", alpha, out, levels*in));
+                if (!m) read(fc + ".bias", {out});
             }
-            for (int j=i+1;j<n;j++) {
-                const auto& after=m.ops[j];
-                auto external=[&](unsigned ix){return int(ix)<begin || int(ix)>=i;};
-                check(external(after.a) && external(after.b),"edge block escapes checkpoint");
-            }
-            scratchSize=std::max(scratchSize,offset);
-            recompute[i]=begin;
-            begin=-1;
+        }
+        linear(block + ".atom_wise.scalar_mlp.0", l*c, c);
+        for (int j : {1, 2}) {
+            const auto path = block + ".atom_wise.so3_linear_" + std::to_string(j);
+            read(path + ".weight", {l+1, c, c});
+            read(path + ".bias", {c});
         }
     }
-    size=scratchSize;
-    last.back()=n;
-    clear.resize(n);
-    std::vector<std::vector<int>> start(2*n);
-    for (int i=0;i<n;i++) if (forces) {start[first[i]].push_back(i); clear[2*n-1-first[i]].push_back(i);}
-    std::multimap<size_t,size_t> available;
-    std::vector<std::vector<std::pair<size_t,size_t>>> release(2*n+1);
-    for (int time=0;time<(forces?2*n:n);++time) {
-        for (auto item:release[time]) available.insert(item);
-        auto allocate=[&](int i,int end) {
-            auto& op=m.ops[i];
-            size_t count=(op.edge?capacity:m.n)*op.width;
-            count=(count+63)/64*64;
-            auto reuse=available.lower_bound(count);
-            size_t offset=size;
-            if (reuse==available.end()) size+=count;
-            else {offset=reuse->second; count=reuse->first; available.erase(reuse);}
-            release[end+1].emplace_back(count,offset);
-            return offset;
-        };
-        if (time<n && !scratch[time]) value[time]=allocate(time,last[time]);
-        for (int i:start[time]) grad[i]=allocate(i,2*n-1-i);
+    rms("backbone.norm");
+    for (int i : {0, 2, 4}) {
+        int out = i == 4 ? 1 : c;
+        const auto head = "output_heads.energyandforcehead.head.energy_block." + std::to_string(i);
+        if (small) {
+            const auto name = head + ".weights";
+            auto all = r.matrix(name, {int(tasks.size()), out, c});
+            auto row = all.begin() + index * out * c;
+            tensors.emplace(name, Matrix(row, row + out*c));
+            read(head + ".bias", {out});
+        } else {
+            linear(head, out, c);
+        }
     }
+    r.finish();
 }
-}
+
+} // namespace netero

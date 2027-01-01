@@ -1,4 +1,4 @@
-"""Parameter accounting, input binding and acceptance checks without PyTorch."""
+"""Parameter accounting, model format and acceptance checks without PyTorch."""
 import json
 from pathlib import Path
 import tempfile
@@ -10,13 +10,10 @@ import numpy as np
 from tools.uma.checkpoint import cpu_torch, synthetic_config, synthetic_tasks
 from tools.uma import convert
 from tools.uma.compare import check_edges, metrics
-from tools.uma.convert import atom_lookup, check_config, task_parameters, verify
-from tools.uma.fixture import fixture
-from tools.uma.lower import MEDIUM, SHAPES, SMALL, System, Weights, digest
+from tools.uma.convert import check_config, task_parameters, verify
+from tools.uma.fixture import fixture, RandomWeights
+from tools.uma.lower import MEDIUM, SHAPES, SMALL, TASKS, System, Weights, digest, tensor_layout
 from tools.uma.repeatability import assess
-
-
-WATER = System((8, 1, 1), "omol", 0, 1)
 
 
 class TestConversion(unittest.TestCase):
@@ -79,12 +76,14 @@ class TestConversion(unittest.TestCase):
 
     def test_task_references_and_force_scale(self):
         tasks = synthetic_tasks(SMALL)
-        scale, offset, _ = task_parameters(tasks, WATER, SMALL)
-        self.assertAlmostEqual(scale, 1.342)
-        self.assertEqual(offset, 1.)
+        constants = task_parameters(tasks, SMALL)
+        self.assertEqual(list(constants), list(TASKS[SMALL]))
+        for params in constants.values():
+            self.assertAlmostEqual(params["rmsd"], 1.342)
+            self.assertEqual(params["element_refs"][8], .8)
         next(t for t in tasks if t["name"] == "omol_forces")["normalizer"]["rmsd"] = 2.
         with self.assertRaisesRegex(ValueError, "coordinate derivative"):
-            task_parameters(tasks, WATER, SMALL)
+            task_parameters(tasks, SMALL)
 
     def test_incompatible_task_outputs_are_rejected(self):
         for field, value in (("level", "system"), ("out_spec", {"dim": [3], "dtype": "float16"}),
@@ -92,7 +91,7 @@ class TestConversion(unittest.TestCase):
             tasks = synthetic_tasks(MEDIUM)
             next(t for t in tasks if t["name"] == "omol_forces")[field] = value
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "output"):
-                task_parameters(tasks, WATER, MEDIUM)
+                task_parameters(tasks, MEDIUM)
 
     def test_ema_wrapping_matches_fairchem_single_and_distributed_models(self):
         names = {"backbone.norm.affine_bias": 1, "output_heads.energyandforcehead.head.energy_block.0.bias": 2}
@@ -123,50 +122,69 @@ class TestConversion(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not support"):
                 system.validate(MEDIUM)
 
-    def test_monoatomic_lookup_is_charge_specific(self):
-        table = {"omol_elem_refs": {8: {0: -10.0, -1: -20.0}}}
-        self.assertEqual(atom_lookup(table, System((8,), "omol", -1, 2)), -20.)
-        self.assertIsNone(atom_lookup(table, System((8,), "omol", 1, 2)))
-        with tempfile.TemporaryDirectory() as tmp:
-            for model, marker in ((MEDIUM, 1), (SMALL, 0)):
-                record = fixture(Path(tmp) / "atom.numa", model, System((8,), "omol", 0, 1), tiny=True)
-                self.assertEqual(record["ops"][0]["p"], marker)
+    def test_audit_training_options_without_accepting_unknown_model_changes(self):
+        shape = SHAPES[SMALL]
+        config = synthetic_config(shape)
+        config.update(logger={"token": "secret-example"}, _recursive_=True, _convert_="all")
+        config["backbone"].update(optimizer="adam", regress_stress=False)
+        config["heads"]["energyandforcehead"]["head_kwargs"].update(reduce="sum", prefix=None)
+        audit = check_config(config, shape)
+        self.assertEqual(audit["ignored_options"], ["backbone.optimizer", "model._convert_",
+                                                     "model._recursive_", "model.logger"])
+        self.assertNotIn("secret-example", json.dumps(audit))
+        config["heads"]["energyandforcehead"]["head_kwargs"]["reduce"] = "mean"
+        with self.assertRaisesRegex(ValueError, "head_kwargs"):
+            check_config(config, shape)
 
-    def test_reproducible_and_auditable_binary(self):
+    def test_auxiliary_stress_head_requires_proven_module_and_all_its_tensors(self):
+        config = synthetic_config(SHAPES[MEDIUM])
+        config["heads"]["stress"] = dict(module=convert.STRESS_MODULE)
+        names = check_config(config, SHAPES[MEDIUM])["auxiliary_stress_heads"]
+        self.assertEqual(names, ["stress"])
+        data = RandomWeights(35)
+        convert.account_auxiliary(data, names, 8)
+        self.assertEqual(len(data.records), 8)
+        self.assertEqual(data.records["output_heads.stress.l2_linear.weight"]["shape"], (3, 1, 8))
+        self.assertTrue(all(x["role"] == "stress_only" for x in data.records.values()))
+        with self.assertRaisesRegex(KeyError, "scalar_block"):
+            convert.account_auxiliary(Weights({}), names, 8)
+        config["heads"]["stress"]["module"] = "unknown.StressHead"
+        with self.assertRaisesRegex(ValueError, "auxiliary"):
+            check_config(config, SHAPES[MEDIUM])
+
+    def test_all_tasks_are_required_even_when_only_one_is_used(self):
+        tasks = synthetic_tasks(SMALL)
+        with self.assertRaisesRegex(ValueError, "energy or forces for oc22"):
+            task_parameters([t for t in tasks if t["name"] != "oc22_energy"], SMALL)
+
+    def test_reproducible_auditable_and_unmerged(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "fixture.numa"
             for model in (SMALL, MEDIUM):
-                data = fixture(out, model, WATER, tiny=True)
+                data = fixture(out, model, tiny=True)
+                self.assertNotIn("system", data)
+                self.assertNotIn("routing", data)
                 self.assertEqual(data["sha256"], digest(out))
-                self.assertEqual(data["sha256"], fixture(out, model, WATER, tiny=True)["sha256"])
+                self.assertEqual(data["sha256"], fixture(out, model, tiny=True)["sha256"])
                 self.assertEqual(len(data["outputs"]), 3 + SHAPES[model].layers)
-                self.assertAlmostEqual(sum(data["routing"]), 1.02, places=5)
-                self.assertEqual(out.read_bytes()[:8], b"NETUMA01")
+                self.assertEqual(out.read_bytes()[:8], b"NETUMA02")
+                self.assertEqual(data["tasks"], list(TASKS[model]))
                 with self.assertRaisesRegex(ValueError, "mismatch"):
                     verify(out, "0"*64)
-                # One explicit complex-pair block uses identical real weights
-                # and opposite imaginary parts, with a zero bias.
-                op = next(o for o in data["ops"] if
-                          "backbone.blocks.0.edge_wise.so2_conv_1.so2_m_conv.0.fc.weights" in o["source"])
-                rows = op["width"]
-                blob = np.fromfile(out, dtype="<f4", count=op["shape"][0], offset=op["offset_bytes"])
-                w = blob[:-rows].reshape(rows, -1)
-                np.testing.assert_array_equal(blob[-rows:], 0)
-                rr, ri = np.split(w[:rows//2], 2, axis=1)
-                ir, ii = np.split(w[rows//2:], 2, axis=1)
-                np.testing.assert_array_equal(rr, ii)
-                np.testing.assert_array_equal(ri, -ir)
+                name = "backbone.blocks.0.edge_wise.so2_conv_1.so2_m_conv.0.fc.weights"
+                record = data["parameters"][name]
+                expected_shape = (4, 16*SHAPES[model].degree, 16*SHAPES[model].degree)
+                self.assertEqual(record["shape"], expected_shape)
+                values = np.fromfile(out, dtype="<f4", count=np.prod(expected_shape),
+                                     offset=record["offset_bytes"]).reshape(expected_shape)
+                np.testing.assert_array_equal(values, RandomWeights(41).read(name, expected_shape))
 
-    def test_charge_spin_and_composition_bind_static_routing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "cache.numa"
-            original = fixture(out, SMALL, WATER, tiny=True)
-            for variant in (System(WATER.z, "omol", 1, 1), System(WATER.z, "omol", 0, 3),
-                            System((6, 1, 1), "omol", 0, 1), System(WATER.z, "omat", 0, 0)):
-                after = fixture(out, SMALL, variant, tiny=True)
-                self.assertNotEqual(original["sha256"], after["sha256"])
-                self.assertNotEqual(original["routing"], after["routing"])
-                self.assertEqual(original["parameters"], after["parameters"])
+    def test_full_width_tensor_footprint_uses_file_sizes_above_four_gib(self):
+        for model in (SMALL, MEDIUM):
+            records = list(tensor_layout(SHAPES[model]))
+            self.assertEqual(len(dict(records)), len(records))
+            raw = sum(4*int(np.prod(extent)) for _, extent in records)
+            self.assertGreater(raw, (1 << 32) if model == MEDIUM else 100000000)
 
     def test_missing_or_repeated_periodic_image_is_detected(self):
         ref = {"edge_index": [[0, 0], [0, 0]], "edge_vec": [[-3, 0, 0], [3, 0, 0]]}

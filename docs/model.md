@@ -7,7 +7,19 @@
 [対応機種](https://github.com/facebookresearch/fairchem/blob/c08e91316ec1cf4ded774442c5518e7fa7635506/packages/fairchem-core/src/fairchem/core/models/uma/uma_nitro/__init__.py#L52-L66)
 に SM120 はありません。旧 Nitro は import 時に GPU を調べるため CPU 照合では読み込みません。
 
-## 固定するモデルと入力
+## ファイルと系の関係
+
+チェックポイントを一度だけ変換します。同じ `.numa` で原子数・元素・順序・電荷・
+スピン・タスクの異なる全系と部分系を扱えます。部分系では境界に追加したリンク水素を
+含めた順序が入力です。原子番号は 1〜99、全電荷は −100〜100、
+スピン多重度の入力値は 0〜100 です。既定値は電荷が 0、
+スピンは `omol` が 1、その他が 0 です。OpenMM では両方を明示します。
+
+元のチェックポイントから `NETUMA02` に再変換し、System XML も作り直します。
+旧 `NETUMA01` では選択されなかった元素やタスク、統合前のエキスパート重みを
+復元できないため、旧ファイルを読み込むと明示的に停止します。
+
+## モデル構成
 
 | 項目 | UMA-S | UMA-M |
 |---|---|---|
@@ -33,27 +45,36 @@ S のタスク順は[公式の重み整形処理](https://github.com/facebookres
 エネルギーを選び、力をゼロとします。表がなければ停止します。
 周期系では同一原子の別の周期像も近傍になり得ます。
 
+[構成検査](../tools/uma/convert.py) は既知の学習・ログ項目と Hydra の生成オプションを
+階層ごとに検査し、除外した項目名を `provenance.ignored_options` に残します。
+独立した補助出力は、固定した公式の
+[`MLP_Stress_Head`](https://github.com/facebookresearch/fairchem/blob/c08e91316ec1cf4ded774442c5518e7fa7635506/packages/fairchem-core/src/fairchem/core/models/uma/escn_md.py#L1328-L1396)
+だけを受け付けます。これは埋め込みを読み、応力のみを返します。8 個のテンソルの
+形状・型・有限性・ハッシュを検査し `stress_only` と記録します。名称だけが stress の
+未知ヘッド、直接力、エネルギーの平均化、余剰テンソルは受け付けません。
+利用許諾済みの実ファイルでの互換性は未確認です。
+
 ## 参照コードと演算の対応
 
 N は原子数、E は有効辺数、C は幅です。角運動量の基底順はノードで次数ごとの
 −ℓ…+ℓ、辺で m = 0, +1, −1, +2, −2 の順に ℓ = |m|…L です。
-[変換器](../tools/uma/lower.py) が重みと演算順を固定します。
+[変換器](../tools/uma/lower.py) が未統合の EMA テンソルを行優先で順に書き出します。
 [形状検査](../src/core/model.cpp)、[座標の処理](../src/core/geometry.h)、
-[順逆の演算](../src/core/ops.h) は C++ と CUDA で共有します。
+[順逆の演算](../src/core/ops.h)、[層の接続](../src/core/network.h) は C++ と CUDA で共有します。
 
 | FAIR-Chem の実装 | 入出力と計算 | ネイティブでの処理 |
 |---|---|---|
-| `escn_md.csd_embedding`、`escn_moe.set_MOLE_coefficients`、`nn/mole.py` | 電荷・スピン・タスク埋め込みを射影し SiLU を適用。元素埋め込みの平均と連結。3 段の線形層と SiLU の後で softmax + 0.005 | 変換時に全エキスパートの重みを加重和。共有バイアスは一度加算。組成・順序・電荷・スピン・タスク変更時は再変換 |
+| `escn_md.csd_embedding`、`escn_moe.set_MOLE_coefficients`、`nn/mole.py` | 電荷・スピン・タスク埋め込みを射影し SiLU を適用。元素埋め込みの平均と連結。3 段の線形層と SiLU の後で softmax + 0.005 | Context 初期化時に C++ で全エキスパートの重みを加重和。共有バイアスは一度加算。CSD は C 要素のベクトルで保持し、スカラー成分に加算 |
 | `graph/radius_graph_pbc.py`、`graph/compute.py` | 原子位置 N×3 と行ベクトルのセルから E×3 の source − target + 周期シフト。0 < 距離² ≤ 36 Å² | 近傍上限 300。超過時は 301 番目の距離² + 0.01 Å² 以下を保持する公式の非厳密規則。候補の余白と実際の辺を分離 |
 | `nn/radial.GaussianSmearing`、`RadialMLP` | 0〜6 Å の等間隔 B 個、標準偏差は基底間隔の 2 倍。両端の元素埋め込みを連結して E×(B+2C) | Gaussian と 3 段の全結合。前 2 段に LayerNorm と SiLU。距離依存項を毎回微分 |
 | `common/quaternion/wigner_d_hybrid.py`、`nn/execution_backends.py` | 実球面調和関数で辺を +Y へ回転。M×H の回転と H×M の転置 | 角度基準の自由度を固定し、実調和関数から線形変換を再構成。辺フレーム、方向の正規化、順逆回転を座標まで微分。中間の辺表現にはロール角依存性があるため、比較は実験室座標に戻した各層の値で行う |
 | `nn/embedding.EdgeDegreeEmbedding` | E×((L+1)C) を m=0 として逆回転 | t = 距離 / 6 で t < 1 のとき 1 − 21t⁵ + 35t⁶ − 15t⁷、以外は 0。包絡を掛け target に加算し 5 で割る |
 | `nn/layer_norm.EquivariantRMSNormArraySphericalHarmonicsV2` | N×H×C。ℓ=0 のみ C 方向に中心化。次数ごとの二乗を C(2ℓ+1)(L+1) で除して合計 | ε = 10⁻⁵。逆平方根と次数別係数を全成分に適用し、バイアスは ℓ=0 のみ。各ブロックの前半・後半と最終層に適用 |
-| `escn_md_block.Edgewise`、`nn/so2_layers.SO2_Convolution` | 系埋め込みをスカラーに加え、source、target を回転して E×M×2C に連結。1 段目は距離依存重み、2 段目は内部重み | m≠0 は実行列 [[R, −I], [I, R]]。±m の距離係数は共有。1 段目の m=0 先頭 LC 個がゲート。逆回転と包絡を掛けて集約し残差を加える |
+| `escn_md_block.Edgewise`、`nn/so2_layers.SO2_Convolution` | 系埋め込みをスカラーに加え、source、target を回転して E×M×2C に連結。1 段目は距離依存重み、2 段目は内部重み | m≠0 の重みは実部 R と虚部 I の順で保持し、実部 Rx − Iy と虚部 Ix + Ry を計算。±m の距離係数は共有。1 段目の m=0 先頭 LC 個がゲート。逆回転と包絡を掛けて集約し残差を加える |
 | `SpectralAtomwise`、`GateActivation`、`SO3_Linear` | ノードの ℓ=0 からゲート値を生成。次数ごとに全 m 共通の行列を 2 回適用 | 2 回の間で ℓ=0 に SiLU、他に次数別の sigmoid ゲート。残差後、指定チャネルから (合計 − 電荷) / N を引く |
 | `MLP_EFS_Head`、`outputs.compute_energy`、`MLIPPredictUnit._process_outputs` | 最終スカラー N×C に 3 段の線形層、間に SiLU。N×1 の原子エネルギーを FP64 で合計 | タスクの RMSD を掛け平均と元素別参照値の合計を復元。力は −∂E/∂r。単位は eV、eV/Å |
 
-重みの混合、複素行列の実行列への展開、辺の整列、回転・集約の積和順により
+重みの混合、複素積、辺の整列、回転・集約の積和順により
 FP32 の丸め差が生じます。学習パラメータへの勾配は計算しません。
 
 ## 再現手順
@@ -86,7 +107,7 @@ bash tests/uma/official.sh uma-m-1p1 full build/official/m
 NumPy だけで生成する場合は次のコマンドを使えます。
 
 ```sh
-python -m tools.uma.fixture --model uma-s-1p2p1 --tiny --z 8,1,1 --out build/water.numa
+python -m tools.uma.fixture --model uma-s-1p2p1 --tiny --out build/model.numa
 ```
 
 許諾済みの信頼できる実重みを使う場合は、元ファイルと信頼できる配布経路で確認した
@@ -98,19 +119,39 @@ Python オブジェクトの復元を含むので、出所不明のファイル�
 
 ```sh
 python -m tools.uma.convert --checkpoint "$CHECKPOINT" --sha256 "$SHA256" \
-  --model uma-m-1p1 --z 8,1,1 --task omol --charge 0 --spin 1 --out build/water.numa
+  --model uma-m-1p1 --out build/model.numa
 python -m tools.uma.reference --checkpoint "$CHECKPOINT" --sha256 "$SHA256" \
   --system tests/uma/water.json --out build/water.npz
-python -m tools.uma.compare --model build/water.numa --reference build/water.npz
+python -m tools.uma.compare --model build/model.numa --reference build/water.npz
 ```
 
-`NETUMA01` はリトルエンディアンで、ヘッダー、原子番号列、条件、演算列を格納します。
-各演算は先行出力の番号と FP32 行優先データを保持します。先頭の定数演算の p は
-通常 0 です。旧モデルの孤立原子では 1 が参照値あり、2 が参照値なしを示し、1 の場合のみ
-coeff に参照エネルギーを格納します。隣の `.numa.json` は各テンソルの由来、
-形状、型、バイト位置、ハッシュ、出力層の番号と変換条件の監査用です。
+## NETUMA02 の保存内容と初期化
+
+バイナリ単体で C++ が初期化できます。隣の `.numa.json` は検証・監査用です。
+元のチェックポイントの SHA-256、モデル構成、タスク定数、各テンソル名・形状・型・
+ハッシュ・保存位置、変換済みファイル全体の SHA-256 を記録します。
+座標、原子番号列、系に固有の混合係数や展開したノード定数は保存しません。
+
+| 区間 | リトルエンディアンでの格納内容 |
+|---|---|
+| 識別情報 | 8 バイトの `NETUMA02`、モデル名、公式ソースの SHA、元のチェックポイントの SHA-256。文字列は uint32 長と ASCII。NumPy で直接作ったテスト重みは元ファイルのハッシュが空 |
+| 構成 | uint32 で L、層数、C、エキスパート数、基底数、近傍上限。次に FP32 のカットオフと uint32 のタスク数 |
+| タスク別の定数 | タスク名、FP64 の倍率と平均、元素別参照エネルギー表、非周期単原子表。各表は uint32 件数、行は原子番号と FP64 参照値、または原子番号・電荷と FP32 孤立原子値。電荷 101 は電荷非依存を示す |
+| テンソル | uint32 件数。各レコードは名前、uint32 の階数と各次元、uint64 のデータバイト数、FP32 本体。既知の順序・寸法・全値の有限性・末尾を検査 |
+
+通常幅の FP32 本体は S が約 1.09 GiB、M が約 5.20 GiB です。M の固定乱数による
+公式照合では `.pt` と `.numa` だけで約 10.5 GiB を必要とします。
+変換は PyTorch のファイルマッピングを使いテンソル単位で出力します。
+C++ は各エキスパートを最大 65,536 要素ずつ読み、生成した混合係数で加重和を取ります。
+共有バイアスに係数を掛けません。S のヘッドはタスクの辞書順で 1 組を選択し、
+M は共有ヘッドを読み込みます。各 Context の選択原子の変更には Context を再作成します。
+別 Context の作業領域を流用せず、位置・距離・回転・特徴量を毎評価で更新します。
+
 `.npz` は公式 `single_point` の未統合 FP32 の辺、各層、エネルギー、力と入力情報です。
-`--fp64` で `single_point_fp64` を選べます。
+`--fp64` で `single_point_fp64` を選べます。通常幅と縮小幅の両方で、水分子、三斜晶セル、
+二量体の照合に同じモデルを使います。縮小幅ではさらに陽イオンと周期的な Si を照合します。
+[単体試験](../tests/uma/test_specialization.py) は C++ を直接呼び、監査 JSON を除いた状態で、
+全タスクについて CSD、混合係数、統合後の全重み・バイアスを NumPy の計算と照合します。
 
 ## 数値基準
 
@@ -126,12 +167,12 @@ coeff に参照エネルギーを格納します。隣の `.numa.json` は各テ
 FP32 同士と、各 FP32 と seed 41 の FP64 を `tools.uma.repeatability` で照合します。
 検収前に実系の再現性を確かめ、GPU の結果を見て上限を緩和しません。
 
-[b8c67a8 の CPU 測定値](../tests/uma/cpu-results.json) には
+旧形式の [b8c67a8 の CPU 測定値](../tests/uma/cpu-results.json) には
 [全 4 ジョブ](https://github.com/ytworks/netero/actions/runs/53089825836)
 の水分子と三斜晶セルでの FP32 照合、通常形状の二量体、
 縮小形状の水分子での FP64 照合と複数 seed の検証結果を収録しました。
 同一形状・固定乱数の S と M で、力の最大成分差はそれぞれ 7.16×10⁻⁷、
-6.92×10⁻⁶ eV/Å 以下でした。
+6.92×10⁻⁶ eV/Å 以下でした。これらは NETUMA02 移行前の記録です。
 
 方向微分は変位 0.01、0.004、0.002 Å の中心差分で照合します。
 0.003 eV/Å の上限には差分の打ち切りと FP32 の桁落ちを含めます。
@@ -149,11 +190,11 @@ MD の時間刻みや入力を変えた結果は別系列に保持します。
 ```sh
 bash tests/uma/dimer.sh uma-s-1p2p1 build/dimer/s
 bash tests/uma/dimer.sh uma-m-1p1 build/dimer/m
-export NETERO_GPU_FIXTURE="$PWD/build/dimer/s/dimer.numa"
+export NETERO_GPU_FIXTURE="$PWD/build/dimer/s/model.numa"
 export NETERO_GPU_REFERENCE="$PWD/build/dimer/s/dimer.npz"
 ```
 
 M の場合は両方のパスで `s` を `m` に変更します。実重みの検証では
-`tools.uma.convert` に `--z 8,1,1,8,1,1`、`tools.uma.reference` に
+変換済みの同一モデルを指定し、`tools.uma.reference` に
 `--system tests/uma/dimer.json` を指定します。これらのコマンドは CPU 上で
 入力だけを準備します。GPU 実行はオーナーの明示的な承認後に限ります。

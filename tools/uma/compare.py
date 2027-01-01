@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .lower import SOURCE, digest
+from .lower import MEDIUM, SHAPES, SOURCE, TASKS, digest, layer_names
 from .reference import load_system
 
 
@@ -56,7 +56,13 @@ def compare(exe, model, reference, limits):
             meta["source"] != SOURCE or manifest["provenance"]["checkpoint_sha256"] != meta["checkpoint_sha256"]
             or manifest["provenance"]["reference_tables"] != meta["tables"]):
         raise ValueError("model/reference/manifest version mismatch")
-    isolated = len(system.z) == 1 and cell is None and manifest["ops"][0]["p"] == 1
+    family = manifest["model"]["model"]
+    system.validate(family)
+    outputs = layer_names(SHAPES[family])
+    if (manifest["format"] != "NETUMA02" or outputs != manifest["outputs"]
+            or tuple(manifest["tasks"]) != TASKS[family]):
+        raise ValueError("invalid model format or incomplete layer/task catalog")
+    isolated = len(system.z) == 1 and cell is None and family == MEDIUM
     with TemporaryDirectory() as tmp:
         trace = Path(tmp)
         data = xyz.flatten() if cell is None else np.concatenate((xyz.flatten(), cell.flatten()))
@@ -68,14 +74,15 @@ def compare(exe, model, reference, limits):
             check_edges(trace, reference)
         errors, ok = metrics(actual, reference, limits)
         layer_errors = {}
-        for name, i in (() if isolated else manifest["outputs"].items()):
+        for name in (() if isolated else outputs):
             expected = reference[name]
-            values = np.fromfile(trace / f"{i}.f32", "<f4").reshape(expected.shape)
+            values = np.fromfile(trace / f"{name}.f32", "<f4").reshape(expected.shape)
             layer_errors[name] = float(np.max(np.abs(values - expected)))
             ok &= bool(np.allclose(values, expected, atol=limits["layer_atol"], rtol=limits["layer_rtol"]))
     return dict(model=manifest["model"]["model"], kind=manifest["provenance"]["kind"],
                 checkpoint_sha256=meta["checkpoint_sha256"], seed=meta["seed"], mode=meta["mode"],
-                native_sha256=manifest["sha256"], errors=errors, layer_max_abs=layer_errors, passed=ok)
+                system=frame, native_sha256=manifest["sha256"], errors=errors,
+                layer_max_abs=layer_errors, passed=ok)
 
 
 def main():
