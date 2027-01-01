@@ -1,0 +1,435 @@
+"""Isolated single-GPU trials and profile runs. No compute import before the gate."""
+
+import argparse
+import csv
+import importlib.metadata
+import io
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import runpy
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+from .manifest import load, sha
+from .report import write
+
+ROOT = Path(__file__).resolve().parents[1]
+LIMITS = ROOT / "acceptance.json"
+
+
+def authorize():
+    if Path(os.environ.get("NETERO_REVIEWED_TREE", ".")).resolve() != ROOT:
+        raise RuntimeError("Run the benchmark from the reviewed checkout")
+    runpy.run_path(str(ROOT / "python/openmm_uma/approval.py"))["require_gpu"]()
+
+
+def counter_delta(before, after, require_cupo, require_graph):
+    delta = {key: after[key] - value for key, value in before.items()}
+    if require_cupo and delta["evaluations"] <= 0:
+        raise ValueError("No cuPotential evaluations during steady timing")
+    if require_graph and (delta["replays"] <= 0 or delta["captures"]):
+        raise ValueError("UMA graph was inactive or unstable during steady timing")
+    return delta
+
+
+def hardware():
+    authorize()
+    fields = "name,uuid,memory.total,driver_version,clocks.sm,clocks.mem,power.limit,compute_cap"
+    raw = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"], text=True
+    )
+    rows = list(csv.reader(io.StringIO(raw), skipinitialspace=True))
+    if len(rows) != 1 or "RTX PRO 6000 Blackwell" not in rows[0][0] or rows[0][-1] != "12.0":
+        raise RuntimeError("Reserve exactly one visible RTX PRO 6000 Blackwell")
+    return dict(zip(fields.split(","), rows[0]))
+
+
+def environment(hw):
+    deps = {d.metadata["Name"]: d.version for d in importlib.metadata.distributions()}
+    return dict(
+        hardware=hw,
+        python=sys.version,
+        os=platform.platform(),
+        packages=deps,
+        command=shlex.join(sys.argv),
+        revision=os.environ["NETERO_REVIEWED_SHA"],
+        limits_sha256=sha(LIMITS),
+    )
+
+
+def simulation(cfg, case, args):
+    authorize()
+    if importlib.metadata.version("openmmml") != "1.9":
+        raise ValueError("OpenMM-ML 1.9 required")
+    from openmm import app, unit, XmlSerializer, Platform
+    from openmm_uma import MLPotential, create_integrator
+    from openmm_uma.cupotential import apply_cupotential
+    from examples.simulation import water_input
+    import numpy as np
+
+    ml = cfg["ml_atoms"]
+    if cfg.get("structure"):
+        pdb = app.PDBFile(cfg["structure"]["path"])
+        topology, positions = pdb.topology, pdb.positions
+        mm = XmlSerializer.deserialize(Path(cfg["mm_xml"]["path"]).read_text()) if ml else None
+    else:
+        topology, mm, positions = water_input(bool(ml))
+    if cfg.get("positions"):
+        positions = np.load(cfg["positions"]["path"], allow_pickle=False) * unit.angstrom
+    if ml:
+        if mm.usesPeriodicBoundaryConditions():
+            topology.setPeriodicBoxVectors(mm.getDefaultPeriodicBoxVectors())
+        elif topology.getPeriodicBoxVectors() is not None:
+            raise ValueError("Periodic topology supplied with nonperiodic MM")
+    state = cfg["system"]
+    info = dict(charge=state["charge"], spin=state["spin"])
+    baseline = case in ("A", "S")
+    if baseline:
+        from tools.uma.checkpoint import verify_reference_source
+
+        verify_reference_source()
+        from openmmml import MLPotential as Registered
+        import torch
+        import yaml
+        from fairchem.core import FAIRChemCalculator
+        from fairchem.core.units.mlip_unit import load_predict_unit
+
+        torch.set_float32_matmul_precision("highest")
+
+        def ref(key):
+            return yaml.safe_load(Path(cfg[key]["path"]).read_text()) if cfg.get(key) else None
+
+        form = ref("form_refs")
+        model = load_predict_unit(
+            cfg["checkpoint"]["path"],
+            device="cuda",
+            workers=1,
+            inference_settings=cfg["inference"],
+            seed=cfg["seed"],
+            atom_refs=ref("atom_refs"),
+            form_elem_refs=form["refs"] if form else None,
+        )
+        if model.inference_settings.tf32:
+            raise ValueError("Unexpected lower precision in the source model")
+        potential = Registered("ase")
+        options = dict(calculator=FAIRChemCalculator(model, task_name=state["task"]), info=info)
+    else:
+        from openmm_uma import load_cuda_plugin
+
+        load_cuda_plugin()
+        potential = MLPotential("uma", checkpoint=cfg["converted"]["path"])
+        options = dict(**info, task=state["task"], backend=args.backend, graph=args.graph)
+    if ml:
+        options.update(
+            mlLongRange=cfg["mlLongRange"],
+            returnInfo=True,
+            removeConstraints=cfg.get("removeConstraints", True),
+            linkAtomDistances=[(i, j, d * unit.nanometer) for i, j, d in cfg.get("links_nm", [])],
+        )
+        if baseline:
+            from openmm_uma.api import split_with_virtual_sites
+
+            split = split_with_virtual_sites(potential, topology, mm, ml, **options)
+        else:
+            split = potential.createMixedSystem(topology, mm, ml, **options)
+        topology, system = split["topology"], split["system"]
+        if baseline and cfg["mlLongRange"] and len(split["oldToNew"]) < system.getNumParticles():
+            from openmm_uma.ml import fix_link_pme
+
+            fix_link_pme(system)
+        xyz = np.zeros((system.getNumParticles(), 3))
+        xyz[split["oldToNew"]] = positions.value_in_unit(unit.nanometer)
+        positions = xyz * unit.nanometer
+    else:
+        system = potential.createSystem(topology, removeCMMotion=True, **options)
+    use_cupo = bool(ml) and (
+        case in ("C", "D") or (case in ("A", "B") and cfg["mm_backend"] == "cupotential")
+    )
+    if use_cupo:
+        apply_cupotential(system)
+    integrator = create_integrator(
+        cfg["temperature_K"] * unit.kelvin,
+        cfg["friction_ps"] / unit.picosecond,
+        cfg["fs"] * unit.femtosecond,
+        backend="cupotential" if case == "D" else cfg.get("integrator_backend", "openmm"),
+        seed=cfg["seed"],
+        constraint_tolerance=cfg["constraint_tolerance"],
+    )
+    sim = app.Simulation(
+        topology,
+        system,
+        integrator,
+        Platform.getPlatformByName("CUDA"),
+        {"DeviceIndex": "0", "Precision": cfg["precision"]},
+    )
+    sim.context.setPositions(positions)
+    sim.context.computeVirtualSites()
+    sim.context.setVelocitiesToTemperature(cfg["temperature_K"] * unit.kelvin, cfg["seed"])
+    if cfg["report_every"]:
+        sim.reporters.append(
+            app.StateDataReporter(
+                str(args.out / f"trajectory-{case}-{args.index}.csv"),
+                cfg["report_every"],
+                step=True,
+                potentialEnergy=True,
+                temperature=True,
+            )
+        )
+    return sim, use_cupo
+
+
+def trial(cfg, case, args, hw):
+    authorize()
+    import numpy as np
+    import openmm as mm
+    import ase.units
+    from openmm import unit
+    from tools.uma.compare import metrics
+
+    if mm.Platform.getOpenMMVersion() != "8.6.1":
+        raise ValueError("Use the pinned OpenMM ABI")
+    started = time.perf_counter()
+    sim, cupo = simulation(cfg, case, args)
+    initialization = time.perf_counter() - started
+    context = sim.context
+    snapshot = context.getState(getEnergy=True, getForces=True)
+    kj = unit.kilojoules_per_mole
+    factor = ase.units.kJ / ase.units.mol
+    measured = dict(
+        energy=snapshot.getPotentialEnergy().value_in_unit(kj) * factor,
+        forces=snapshot.getForces(asNumpy=True).value_in_unit(kj / unit.nanometer) * factor / 10,
+    )
+    ref = args.out / "snapshot.npz"
+    if not ref.exists():
+        if case != "A":
+            raise RuntimeError("Measure A first")
+        np.savez(ref, **measured)
+    with np.load(ref, allow_pickle=False) as archive:
+        errors, ok = metrics(measured, archive, json.loads(LIMITS.read_text()))
+    if not ok:
+        (args.out / f"rejected-{case}-{args.index}.json").write_text(json.dumps(errors))
+        raise RuntimeError(f"{case} failed snapshot comparison {errors}")
+    force = None
+    if case not in ("A", "S"):
+        from openmm_uma import UmaForce
+
+        force = next(UmaForce.cast(f) for f in sim.system.getForces() if UmaForce.isinstance(f))
+        if force.getBackend() != args.backend:
+            raise RuntimeError("Wrong backend")
+    start = time.perf_counter()
+    sim.step(cfg["warmup"])
+    warmup = time.perf_counter() - start
+    if force and args.graph and force.getGraphReplays(context) == 0:
+        raise RuntimeError("No graph replays after warmup")
+    if force and args.graph:
+        previous = force.getGraphCaptures(context)
+        sim.step(16)
+        if previous != force.getGraphCaptures(context):
+            raise RuntimeError("Graph not stable. Increase warmup for every path.")
+    else:
+        sim.step(16)
+
+    def sync():
+        # OpenMM uses its own driver context. A process-wide runtime call
+        # could synchronize a different context. Use exactly one boundary
+        # read on this Context, including the final read in every timing.
+        context.getState(getPositions=True)
+
+    def counters():
+        result = dict(
+            captures=force.getGraphCaptures(context) if force else 0,
+            replays=force.getGraphReplays(context) if force else 0,
+            evaluations=0,
+        )
+        if cupo:
+            from openmm_uma.cupotential import runtime_report
+
+            result["evaluations"] = sum(
+                row.get("evaluations", 0) for row in runtime_report(context)["forces"]
+            )
+        return result
+
+    initial = counters()
+    # Sample the whole dedicated device independently. Never synchronize inside step().
+    import pynvml as nv
+
+    nv.nvmlInit()
+    handle = nv.nvmlDeviceGetHandleByUUID(hw["uuid"])
+    stop = threading.Event()
+    samples = []
+
+    def poll():
+        while not stop.is_set():
+            samples.append(nv.nvmlDeviceGetMemoryInfo(handle).used)
+            stop.wait(0.02)
+
+    thread = threading.Thread(target=poll, daemon=True)
+    thread.start()
+    try:
+        sync()
+        if args.profile:
+            import nvtx
+
+            nvtx.push_range("steady")
+        before = time.perf_counter_ns()
+        sim.step(cfg["steps"])
+        sync()
+        elapsed = time.perf_counter_ns() - before
+        if args.profile:
+            nvtx.pop_range()
+        samples.append(nv.nvmlDeviceGetMemoryInfo(handle).used)
+    finally:
+        stop.set()
+        thread.join()
+        nv.nvmlShutdown()
+    delta = counter_delta(initial, counters(), cupo, force is not None and args.graph)
+    report = {}
+    if cupo:
+        from openmm_uma.cupotential import runtime_report
+
+        report = runtime_report(context)
+        report["conversion"] = sim.system.cupotential_report
+    final = context.getState(getEnergy=True)
+    if not math.isfinite(final.getPotentialEnergy().value_in_unit(kj)):
+        raise RuntimeError("Nonfinite trajectory")
+    return dict(
+        case=case,
+        round=args.index,
+        model=cfg["model"],
+        weights=cfg["checkpoint"]["sha256"],
+        revision=os.environ["NETERO_REVIEWED_SHA"],
+        gpu_uuid=hw["uuid"],
+        fs=cfg["fs"],
+        precision=cfg["precision"],
+        warmup=cfg["warmup"] + 16,
+        steps=cfg["steps"],
+        target=cfg["target"],
+        actual_baseline=cfg["actual_baseline"],
+        real_weights=cfg["real_weights"],
+        backend=args.backend if force else cfg["inference"],
+        graph=args.graph if force else None,
+        search=os.environ.get("NETERO_SEARCH", "auto"),
+        recompute=os.environ.get("NETERO_RECOMPUTE", "0"),
+        atoms=sim.system.getNumParticles(),
+        ml_atoms=len(cfg["system"]["z"]),
+        edges=force.getEdgeCount(context) if force else None,
+        captures=force.getGraphCaptures(context) if force else 0,
+        replays=force.getGraphReplays(context) if force else 0,
+        recaptures=force.getGraphRecaptures(context) if force else 0,
+        mm_evaluations=delta["evaluations"],
+        steady_counters=delta,
+        integrator=type(sim.integrator).__name__,
+        mm_report=report,
+        init_s=initialization,
+        warmup_s=warmup,
+        peak_mib=max(samples) / 2**20,
+        ms_step=elapsed / 1e6 / cfg["steps"],
+        elapsed_ns=elapsed,
+        passed=True,
+        equivalent=case != "D" or cfg.get("d_equivalent", False),
+        **errors,
+    )
+
+
+def main():
+    authorize()
+    p = argparse.ArgumentParser()
+    p.add_argument("--qualification", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--backend", choices=("custom", "cublaslt", "cutlass"), default="custom")
+    p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--profile", choices=("nsys", "ncu"))
+    p.add_argument("--trial", choices=tuple("ABCDS"))
+    p.add_argument("--index", type=int)
+    args = p.parse_args()
+    record = load(args.manifest)
+    cfg = record["settings"]
+    hw = hardware()
+    from .validation import qualified
+
+    qualified(args.qualification, cfg, hw)
+    if args.trial:
+        row = trial(cfg, args.trial, args, hw)
+        row["conditions"] = record["conditions"]
+        (args.out / f"{args.trial}-{args.index}.json").write_text(
+            json.dumps(row, allow_nan=False) + "\n"
+        )
+        return
+    args.out.mkdir(parents=True, exist_ok=False)
+    (args.out / "environment.json").write_text(json.dumps(environment(hw), indent=2))
+    (args.out / "manifest.json").write_text(json.dumps(record, indent=2))
+    cases = ["A", "B"]
+    if cfg["ml_atoms"]:
+        cases.extend(["C", "D"])
+        if cfg["mm_backend"] == "cupotential":
+            cases.append("S")
+    rng = random.Random(cfg["seed"])
+    # Independent processes isolate allocators and ensure no replica overlap.
+    for i in range(1 if args.profile else cfg["repeats"]):
+        if i:
+            rng.shuffle(cases)
+        for case in cases:
+            cmd = [
+                sys.executable,
+                "-m",
+                "benchmarks.runner",
+                "--manifest",
+                str(args.manifest),
+                "--qualification",
+                str(args.qualification),
+                "--out",
+                str(args.out),
+                "--backend",
+                args.backend,
+                "--trial",
+                case,
+                "--index",
+                str(i),
+            ]
+            if not args.graph:
+                cmd.append("--no-graph")
+            if args.profile:
+                cmd.extend(["--profile", args.profile])
+                prefix = (
+                    [
+                        "nsys",
+                        "profile",
+                        "-t",
+                        "cuda,nvtx,osrt",
+                        "--capture-range=nvtx",
+                        "--nvtx-capture=steady",
+                        "--capture-range-end=stop",
+                    ]
+                    if args.profile == "nsys"
+                    else [
+                        "ncu",
+                        "--nvtx",
+                        "--nvtx-include",
+                        "steady/",
+                        "--set",
+                        "full",
+                        "--launch-count",
+                        "50",
+                    ]
+                )
+                cmd = prefix + ["-o", str(args.out / case)] + cmd
+            subprocess.run(cmd, check=True)
+            row = json.loads((args.out / f"{case}-{i}.json").read_text())
+            if row["conditions"] != record["conditions"] or row["gpu_uuid"] != hw["uuid"]:
+                raise RuntimeError("Environment changed")
+            with (args.out / ("profiles.jsonl" if args.profile else "samples.jsonl")).open("a") as out:
+                print(json.dumps(row), file=out)
+    if not args.profile:
+        print(json.dumps(write(args.out), indent=2))
+
+
+if __name__ == "__main__":
+    main()

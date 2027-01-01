@@ -11,7 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
-SOURCE = "c08e91316ec1cf4ded774442c5518e7fa7635506"
+from . import SOURCE
+
 SMALL = "uma-s-1p2p1"
 MEDIUM = "uma-m-1p1"
 COMMON = ("oc20", "odac", "omat", "omc", "omol")

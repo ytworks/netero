@@ -1,0 +1,140 @@
+{
+  "hardware": "RTX PRO 6000 Blackwell x 1",
+  "status": "unverified",
+  "models": [
+    "uma-s-1p2p1",
+    "uma-m-1p1"
+  ],
+  "tests": [
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_official_ef",
+      "expect": "official CPU E/F and matching checkpoint"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[single-custom]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[single-cublaslt]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[single-cutlass]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[mixed-custom]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[mixed-cublaslt]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[mixed-cutlass]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_atom_reordering[single]",
+      "expect": "real remap and invariant source atom forces"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_atom_reordering[mixed]",
+      "expect": "real remap and invariant source atom forces"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_capacity_and_neighbors[pairs]",
+      "expect": "overflow growth, rebuild and re-capture without lost edges"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_capacity_and_neighbors[cells]",
+      "expect": "overflow growth, rebuild and re-capture without lost edges"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_partial_and_rollback[noncontiguous]",
+      "expect": "ML/MM additivity and restoration after box trial"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_partial_and_rollback[link]",
+      "expect": "ML/MM additivity and restoration after box trial"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_context_isolation_and_xml",
+      "expect": "independent graph state and serialized model identity"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_dynamics[NVE]",
+      "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_dynamics[NVT]",
+      "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_dynamics[NPT]",
+      "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-single]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-mixed]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1024-single]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1024-mixed]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1025-single]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1025-mixed]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_constraints[AllBonds]",
+      "expect": "equivalent constrained integration and error per bond"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_constraints[HAngles]",
+      "expect": "equivalent constrained integration and error per bond"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_npt[stock]",
+      "expect": "volume moves and constraint tolerance"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_npt[plugin]",
+      "expect": "volume moves and constraint tolerance"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_nonbonded[PME]",
+      "expect": "actual nonbonded evaluations and stock PME parity"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_nonbonded[LJPME]",
+      "expect": "actual nonbonded evaluations and stock PME parity"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_combined_graph[eager]",
+      "expect": "both component graphs, zero whole-step captures"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_combined_graph[graph]",
+      "expect": "both component graphs, zero whole-step captures"
+    }
+  ],
+  "sanitizers": [
+    "memcheck",
+    "racecheck",
+    "synccheck",
+    "initcheck"
+  ]
+}

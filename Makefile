@@ -1,0 +1,56 @@
+PYTHON ?= python3
+BUILD ?= build
+MODEL ?= uma-s-1p2p1
+OUT ?= $(BUILD)/validation/$(MODEL)
+MANIFEST ?= $(BUILD)/$(MODEL)/manifest.json
+BACKEND ?= custom
+RESULTS ?= $(BUILD)/benchmark/$(MODEL)/$(BACKEND)
+CUPO_SOURCE ?= ../cuPotential
+.PHONY: build-cpu build-offline build-cupo test-cpu test-reference gpu-plan test-gpu bench-gpu profile-gpu report
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD := 1
+
+build-cpu:
+	@$(PYTHON) -c 'import sys; assert sys.prefix != sys.base_prefix or "conda" in sys.prefix, "Use a dedicated virtual environment"'
+	mkdir -p $(BUILD)/empty $(BUILD)/wheel
+	cmake -S . -B $(BUILD)/core -DNETERO_OPENMM=OFF -DNETERO_CUDA=OFF -DNETERO_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+	cmake --build $(BUILD)/core --parallel 2
+	OPENMM_PLUGIN_DIR="$(abspath $(BUILD)/empty)" CMAKE_ARGS=-DNETERO_CUDA=OFF $(PYTHON) -m pip wheel --no-build-isolation --no-deps --no-index . -w $(BUILD)/wheel
+	$(PYTHON) -m pip install --no-index --no-deps --force-reinstall $(BUILD)/wheel/openmm_uma-*.whl
+
+build-offline:
+	bash tools/offline.sh
+
+build-cupo:
+	$(PYTHON) tools/cupo/build.py --source "$(CUPO_SOURCE)" --output $(BUILD)/cupo
+
+test-cpu: export OPENMM_PLUGIN_DIR := $(abspath $(BUILD)/empty)
+test-cpu: export NETERO_EVAL := $(abspath $(BUILD)/core/tests/native/uma_eval)
+test-cpu:
+	mkdir -p $(BUILD)/empty
+	$(PYTHON) scripts/check_progress_size.py
+	$(PYTHON) -m unittest discover -s tests -v
+	$(PYTHON) -m unittest discover -s tests/uma -v
+	$(PYTHON) -m unittest discover -s tests/native -v
+	set -e; for family in uma-s-1p2p1 uma-m-1p1; do \
+	  export NETERO_TEST_MODEL="$(abspath $(BUILD))/$$family.numa"; \
+	  $(PYTHON) -m tools.uma.fixture --tiny --model $$family --z 8,1,1,8,1,1 --out "$$NETERO_TEST_MODEL"; \
+	  $(PYTHON) -m unittest discover -s tests/openmm -v; \
+	  $(PYTHON) examples/simulation.py "$$NETERO_TEST_MODEL" --mode full; \
+	  $(PYTHON) examples/simulation.py "$$NETERO_TEST_MODEL" --mode mixed; \
+	done
+	$(PYTHON) -m benchmarks.validation plan > $(BUILD)/gpu-plan.json
+
+test-reference:
+	bash tests/uma/official.sh $(MODEL) full $(BUILD)/$(MODEL)/reference
+
+gpu-plan:
+	@$(PYTHON) -m benchmarks.validation plan
+
+test-gpu:
+	$(PYTHON) -m benchmarks.validation test --out "$(OUT)"
+
+bench-gpu profile-gpu:
+	$(PYTHON) -m benchmarks.runner --manifest "$(MANIFEST)" --qualification "$(OUT)/qualified.json" --backend "$(BACKEND)" --out "$(RESULTS)" $(if $(filter profile-gpu,$@),--profile $(PROFILE))
+
+report:
+	$(PYTHON) -m benchmarks.report "$(RESULTS)"
