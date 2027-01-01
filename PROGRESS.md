@@ -8,13 +8,12 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-[PR 2 review revisions](docs/plans/2027-01-01-uma-review.md) are ready for owner
-review. FP32 accuracy is mandatory. The 100x target is an aspiration. TF32 is
+[Round two](docs/plans/2027-01-01-uma-recovery.md) is in progress. FP32 accuracy is mandatory. The 100x target is an aspiration. TF32 is
 for separate measurements only. NETUMA02 requires reconversion from the original
 checkpoint and recreation of System XML. The installed package no longer needs
 a development checkout.
 
-The local CPU suite passed 124 tests without skips. Both full-width synthetic
+For the previous revision 077c46a the local CPU suite passed 124 tests without skips. Both full-width synthetic
 models ran full and mixed Reference MD. The [official CPU comparison](tests/uma/cpu-results.json)
 covered 18 comparisons and two repeatability checks. Both SM120 wheels linked
 without a GPU. The [static report](docs/sm120-resources.tsv) covers 47 kernels.
@@ -26,6 +25,11 @@ No GPU activity, including discovery, until the owner explicitly approves
 the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Start the second PR 2 revision
+
+[Plan](docs/plans/2027-01-01-uma-recovery.md) for recoverable CUDA errors,
+bias fallback, reporting and bounded multi-chunk geometry reuse.
 
 ### 2027-01-01 — Submit the revised UMA implementation
 
