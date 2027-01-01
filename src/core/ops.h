@@ -289,11 +289,13 @@ struct FeatureGrad {
     const float *x,*dx;
     template<class Team> UMA_HD void operator()(int r,Team t) const {
         if (r>=b.window->count) return;
-        float s=0,step=6.f/(basis-1);
+        float s=0,step=6.f/(basis-1),inv2=-.125f/(step*step);
+        float d=b.edge(r).d;
         for (int j=t.rank;j<basis;j+=t.size) {
             int i=r*(basis+2*b.c)+j;
-            float dr=b.edge(r).d-(j<basis/2?j*step:6.f-(basis-1-j)*step);
-            s+=dx[i]*x[i]*dr;
+            float dr=d-(j<basis/2?j*step:6.f-(basis-1-j)*step);
+            float fx=x?x[i]:expf(inv2*dr*dr);
+            s+=dx[i]*fx*dr;
         }
         s=-.25f*t.sum(s)/(step*step);
         if (!t.rank) b.derivative[r]=b.derivative[r]+s*b.edge(r).u;

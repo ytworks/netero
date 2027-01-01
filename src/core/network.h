@@ -61,6 +61,23 @@ struct Chunk : Scratch {
         df=take(rows,p.B+2*c);
     }
 };
+// Minimal per-layer forward intermediates saved for single-chunk force passes
+// so backward avoids replaying the entire edge forward graph.
+struct SavedEdge : Scratch {
+    float *a,*b,*radial,*first,*last;
+    SavedEdge(const Parameters& p,int rows,bool initial,float* memory):Scratch{0,memory} {
+        int c=p.C;
+        a=take(rows,c); b=take(rows,c);
+        if (initial) {
+            radial=take(rows,(p.L+1)*c);
+            first=nullptr; last=nullptr;
+        } else {
+            radial=take(rows,6*p.L*c);
+            first=take(rows,(p.M+p.L)*c);
+            last=take(rows,p.M*c);
+        }
+    }
+};
 
 // Backends supply bulk primitives (GEMM, grouped SO3, team reductions, CSR windows).
 // There is no opcode dispatch or per-edge tensor program. GPU capture records this
@@ -81,7 +98,7 @@ template<class Backend> class Network {
               const float* csd=nullptr, bool add=false, bool ln=false) {
         run.team(rows,Normalize{c,ln?0:L,weights,x,dy,csd,y,add});
     }
-    void radialMLP(const Radial& m,Chunk& e,int rows,Batch b,bool back) {
+    void radialMLP(const Radial& m,Chunk& e,int rows,Batch b,bool back,bool recomputeBasis=false) {
         if (!back) {
             run.map(rows,p.B+2*c,Features{b,p.B,p.z,p.source,p.target,e.features});
             linear(rows,m.first,e.features,e.a);
@@ -95,7 +112,7 @@ template<class Backend> class Network {
             linear(rows,m.second,e.v,e.u,true);
             norm(rows,m.norm[0],e.a,e.u,e.u,nullptr,false,true);
             linear(rows,m.first,e.u,e.df,true);
-            run.team(rows,FeatureGrad{b,p.B,e.features,e.df});
+            run.team(rows,FeatureGrad{b,p.B,recomputeBasis?nullptr:e.features,e.df});
         }
     }
     void so2(const Convolution& conv, Planes in, Planes out, bool back) {
@@ -110,21 +127,29 @@ template<class Backend> class Network {
                 run.so2Pair(rows,conv.positive[m-1],in.pair(m),out.pair(m),back);
         }
     }
-    void edges(const Layer* layer,float* output,bool reverse) {
+    void edges(const Layer* layer,int layerIndex,float* output,bool reverse,bool useCache) {
         if (reverse && layer) run.zero(a.delta,a.stride);
+        float* savedBuf=useCache?run.edgeCache(layerIndex):nullptr;
         run.chunks(!layer && !reverse,[&](Batch b) {
             const bool initial=layer==nullptr;
             const auto& m=initial?p.initial:layer->radial;
             int rows=b.rows;
             Chunk e(p,rows,scratch);
+            if (savedBuf) {
+                SavedEdge sv(p,rows,initial,savedBuf);
+                e.a=sv.a; e.b=sv.b; e.radial=sv.radial;
+                if (!initial) {e.first=sv.first; e.last=sv.last;}
+            }
             Planes x{e.gathered,L,2*c,rows,0}, y{e.first,L,c,rows,L};
             Planes z{e.hidden,L,c,rows,0}, last{initial?e.radial:e.last,L,c,rows,0};
-            radialMLP(m,e,rows,b,false);
-            if (!initial) {
-                run.map(rows,p.M*2*c,GatherRadial{b,a.x,e.radial,x});
-                so2(layer->conv[0],x,y,false);
-                run.map(rows,c,Gate{y,z,nullptr,nullptr,false});
-                so2(layer->conv[1],z,last,false);
+            if (!reverse || !savedBuf) {
+                radialMLP(m,e,rows,b,false);
+                if (!initial) {
+                    run.map(rows,p.M*2*c,GatherRadial{b,a.x,e.radial,x});
+                    so2(layer->conv[0],x,y,false);
+                    run.map(rows,c,Gate{y,z,nullptr,nullptr,false});
+                    so2(layer->conv[1],z,last,false);
+                }
             }
             if (!reverse) {
                 run.map(n,w,Segments{b,last,nullptr,output,6.f,initial});
@@ -141,7 +166,7 @@ template<class Backend> class Network {
                 run.team(rows,GatherGrad{b,a.x,e.radial,e.dr,x});
                 run.map(n,w,Segments{b,x,e.radial,a.delta,6.f,false});
             }
-            radialMLP(m,e,rows,b,true);
+            radialMLP(m,e,rows,b,true,savedBuf!=nullptr);
             run.map(n,1,PairForce{b,force});
         });
     }
@@ -193,7 +218,7 @@ public:
         n(p.N),c(p.C),L(p.L),w(c*p.H) {}
     void evaluate(bool forces,bool energy) {
         run.map(n,w,Embed{p.z,p.sphere,p.csd,a.saved,w,c});
-        edges(nullptr,a.saved,false);
+        edges(nullptr,0,a.saved,false,forces);
         run.trace("edge_degree_embedding",a.saved,a.stride);
         float* x=a.saved;
         for (size_t i=0;i<p.layers.size();i++,x+=2*a.stride) {
@@ -201,7 +226,7 @@ public:
             float* residual=x+a.stride;
             norm(n,block.preEdge,x,a.x,nullptr,p.csd);
             run.copy(residual,x,a.stride);
-            edges(&block,residual,false);
+            edges(&block,int(i)+1,residual,false,forces);
             float* output=residual+a.stride;
             spectral(block,residual,output,false);
             run.trace("blocks."+std::to_string(i),output,a.stride);
@@ -215,10 +240,10 @@ public:
             if (L==2) run.team(3,Balance{n,w,a.grad,0});
             spectral(block,x+a.stride,nullptr,true);
             norm(n,block.preEdge,x,a.x,nullptr,p.csd);
-            edges(&block,nullptr,true);
+            edges(&block,i+1,nullptr,true,true);
             norm(n,block.preEdge,x,a.grad,a.delta,nullptr,true);
         }
-        edges(nullptr,nullptr,true);
+        edges(nullptr,0,nullptr,true,true);
     }
 };
 }

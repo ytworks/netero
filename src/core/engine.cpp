@@ -179,6 +179,7 @@ struct Engine::Impl {
             gemm(1,m,x+offset,y+offset,back,1,false);
         }
     }
+    float* edgeCache(int) {return nullptr;}
     void zero(float* x,size_t n) {std::fill_n(x,n,0.f);}
     void copy(float* y,const float* x,size_t n) {std::copy_n(x,n,y);}
     void energy(const float* e,int n) {

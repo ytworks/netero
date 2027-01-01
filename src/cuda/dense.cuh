@@ -19,6 +19,17 @@ inline bool supported(cublasStatus_t status) {
     checkBlas(status);
     return true;
 }
+inline void checkCudaLt(cudaError_t s) {
+    if (s!=cudaSuccess)
+        throw std::runtime_error(std::string("CUDA error in dense tuning: ")+cudaGetErrorString(s));
+}
+struct LtEvent {
+    cudaEvent_t handle=nullptr;
+    LtEvent() { checkCudaLt(cudaEventCreate(&handle)); }
+    ~LtEvent() { if (handle) cudaEventDestroy(handle); }
+    LtEvent(const LtEvent&)=delete;
+    LtEvent& operator=(const LtEvent&)=delete;
+};
 constexpr size_t workspaceBytes=32u<<20;
 
 // X W^T is W X^T in column-major notation. In the adjoint the first
@@ -29,8 +40,8 @@ struct LtPlan {
     cublasLtMatmulPreference_t pref{};
     cublasLtMatmulHeuristicResult_t result{};
     bool separateBias=false;
-    bool prepare(cublasLtHandle_t h,int m,int n,int k,bool back,const float* bias,bool tf32) {
-        auto compute=tf32?CUBLAS_COMPUTE_32F_FAST_TF32:CUBLAS_COMPUTE_32F_PEDANTIC;
+    bool create(int m,int n,int k,bool back,const float* bias,bool tf32) {
+        auto compute=tf32?CUBLAS_COMPUTE_32F_FAST_TF32:CUBLAS_COMPUTE_32F;
         checkBlas(cublasLtMatmulDescCreate(&op,compute,CUDA_R_32F));
         cublasOperation_t t=back?CUBLAS_OP_N:CUBLAS_OP_T;
         checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSA,&t,sizeof(t)));
@@ -45,10 +56,13 @@ struct LtPlan {
         checkBlas(cublasLtMatmulPreferenceCreate(&pref));
         checkBlas(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                        &workspaceBytes,sizeof(workspaceBytes)));
+        return true;
+    }
+    int heuristics(cublasLtHandle_t h,cublasLtMatmulHeuristicResult_t* out,int maxCount) const {
         int count=0;
-        auto status=cublasLtMatmulAlgoGetHeuristic(h,op,w,x,y,y,pref,1,&result,&count);
-        return supported(status) && count>0 && supported(result.state)
-               && result.workspaceSize<=workspaceBytes;
+        auto status=cublasLtMatmulAlgoGetHeuristic(h,op,w,x,y,y,pref,maxCount,out,&count);
+        if (!supported(status)) return 0;
+        return count;
     }
     ~LtPlan() {
         if (pref) cublasLtMatmulPreferenceDestroy(pref);
@@ -121,7 +135,9 @@ __global__ void addBias(float* out,const float* bias,size_t count,int n) {
 struct Dense {
     cublasLtHandle_t handle{};
     using Key=std::tuple<int,int,int,bool,const float*>;
+    using AlgoKey=std::tuple<int,int,int,bool,bool>;
     std::map<Key,std::unique_ptr<LtPlan>> plans;
+    std::map<AlgoKey,cublasLtMatmulAlgo_t> tunedAlgos;
     std::string mode;
     bool tf32,forceSeparate=false;
     void* workspace=nullptr;
@@ -147,17 +163,62 @@ struct Dense {
         if (mode=="cublaslt") {
             auto key=Key{m,n,k,Back,bias};
             auto it=plans.find(key);
-            auto multiply=[&](const LtPlan& p) {
+            auto multiplyAlgo=[&](const LtPlan& p,const cublasLtMatmulAlgo_t& algo) {
                 return cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
-                                     dest,p.y,dest,p.y,&p.result.algo,workspace,workspaceBytes,stream);
+                                     dest,p.y,dest,p.y,&algo,workspace,workspaceBytes,stream);
+            };
+            auto multiply=[&](const LtPlan& p) {
+                return multiplyAlgo(p,p.result.algo);
             };
             if (it==plans.end()) {
                 if (!warm) throw std::logic_error("unexpected UMA matrix shape during execution");
                 std::unique_ptr<LtPlan> plan;
                 auto attempt=[&](bool fused) {
                     auto candidate=std::make_unique<LtPlan>();
-                    if (!candidate->prepare(handle,m,n,k,Back,fused?bias:nullptr,tf32) ||
-                        !supported(multiply(*candidate))) return false;
+                    if (!candidate->create(m,n,k,Back,fused?bias:nullptr,tf32)) return false;
+                    auto algoKey=AlgoKey{m,n,k,Back,fused && bias!=nullptr};
+                    auto ait=tunedAlgos.find(algoKey);
+                    if (ait!=tunedAlgos.end()) {
+                        candidate->result.algo=ait->second;
+                        candidate->result.state=CUBLAS_STATUS_SUCCESS;
+                        candidate->result.workspaceSize=workspaceBytes;
+                        if (supported(multiply(*candidate))) {
+                            plan=std::move(candidate);
+                            return true;
+                        }
+                    }
+                    cublasLtMatmulHeuristicResult_t results[16];
+                    int count=candidate->heuristics(handle,results,16);
+                    if (count<=0) return false;
+                    bool shouldTime=size_t(m)*n*k>=1000000ull && count>1;
+                    int tested=0,bestIdx=-1;
+                    float bestMs=1e30f;
+                    std::unique_ptr<LtEvent> ev0,ev1;
+                    if (shouldTime) {
+                        ev0=std::make_unique<LtEvent>();
+                        ev1=std::make_unique<LtEvent>();
+                    }
+                    for (int i=0;i<count && tested<10;i++) {
+                        if (results[i].state!=CUBLAS_STATUS_SUCCESS ||
+                            results[i].workspaceSize>workspaceBytes) continue;
+                        if (!supported(multiplyAlgo(*candidate,results[i].algo))) continue;
+                        ++tested;
+                        if (!shouldTime) {
+                            bestIdx=i;
+                            break;
+                        }
+                        checkCudaLt(cudaEventRecord(ev0->handle,stream));
+                        for (int rep=0;rep<2;rep++)
+                            checkBlas(multiplyAlgo(*candidate,results[i].algo));
+                        checkCudaLt(cudaEventRecord(ev1->handle,stream));
+                        checkCudaLt(cudaEventSynchronize(ev1->handle));
+                        float ms=0;
+                        checkCudaLt(cudaEventElapsedTime(&ms,ev0->handle,ev1->handle));
+                        if (ms<bestMs) {bestMs=ms; bestIdx=i;}
+                    }
+                    if (bestIdx<0) return false;
+                    candidate->result=results[bestIdx];
+                    tunedAlgos[algoKey]=candidate->result.algo;
                     plan=std::move(candidate);
                     return true;
                 };

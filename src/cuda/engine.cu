@@ -52,8 +52,9 @@ struct Storage {
     Device<Jet> rotation;
     Device<Vec> derivative;
     Device<int> key,sorted,index,order;
-    Device<float> arena;
-    Storage(const Parameters& p,int degree,int chunk,cudaStream_t stream)
+    Device<float> arena,actArena;
+    std::vector<float*> actLayers;
+    Storage(const Parameters& p,int degree,int chunk,bool cacheAct,cudaStream_t stream)
         :stride(degree),capacity(degree*p.N),rows(int(std::min(size_t(chunk),(size_t(capacity)+15)/16*16))) {
         candidates.allocate(capacity); edges.allocate(capacity);
         rotation.allocate(size_t(rows)*rotationSize(p.L)); derivative.allocate(rows);
@@ -61,6 +62,23 @@ struct Storage {
         size_t size=Nodes(p,nullptr).total+Chunk(p,rows,nullptr).total;
         arena.allocate(size);
         check(cudaMemsetAsync(arena.p,0,size*sizeof(float),stream));
+        if (cacheAct && capacity<=chunk) {
+            size_t initSz=SavedEdge(p,rows,true,nullptr).total;
+            size_t blkSz=SavedEdge(p,rows,false,nullptr).total;
+            size_t total=initSz+p.layers.size()*blkSz;
+            if (total<=((size_t(1536)<<20)/sizeof(float))) {
+                try {
+                    actArena.allocate(total);
+                    check(cudaMemsetAsync(actArena.p,0,total*sizeof(float),stream));
+                    actLayers.resize(p.layers.size()+1);
+                    actLayers[0]=actArena.p;
+                    for (size_t i=0;i<p.layers.size();++i)
+                        actLayers[i+1]=actArena.p+initSz+i*blkSz;
+                } catch (const DeviceOutOfMemory&) {
+                    actLayers.clear();
+                }
+            }
+        }
     }
 };
 }
@@ -204,7 +222,7 @@ struct GpuEngine::Impl {
         if (degree>INT_MAX/m.n) throw std::overflow_error("UMA candidate count exceeds 32-bit indices");
         if (storage && degree<=storage->stride) return;
         auto next=growWorkspace(cache.p!=nullptr,
-            [&]{return std::make_unique<Storage>(*params,degree,chunk,queue);},
+            [&]{return std::make_unique<Storage>(*params,degree,chunk,reuse,queue);},
             [&]{
                 for (auto& g:graphs) g.reset();
                 releaseCache();
@@ -273,6 +291,10 @@ struct GpuEngine::Impl {
     }
     template<class F> void team(int n,F f) {
         if (!warm) perRow<<<n,Team::size,0,launch>>>(f);
+    }
+    float* edgeCache(int layerIdx) {
+        return layerIdx>=0 && layerIdx<int(storage->actLayers.size())
+            ? storage->actLayers[layerIdx] : nullptr;
     }
     void zero(float* p,size_t n) {
         if (!warm) check(cudaMemsetAsync(p,0,n*sizeof(float),launch));
