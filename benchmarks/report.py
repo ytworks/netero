@@ -210,11 +210,14 @@ def write(folder):
             "mm": "置換可能な項を確認",
             "integration": "拘束と再生回数を確認",
             "transfer": "同期と転送を確認",
-            "cpu": "ホスト待機を確認",
+            "gap": "GPU 活動の空白。CPU 待機と発行間隔をタイムラインで確認",
+            "overlap": "並行区間の依存関係を確認",
+            "other_uma": "正規化、ゲートと集約を確認",
+            "unknown": "カーネルの所属を確認",
         }
         for k, val in sorted(stages.items(), key=lambda item: -item[1]):
             text.append(
-                f"- {k} {result['reduction_us'] * val / total:.3f} µs。{actions.get(k, '個別に計測')}"
+                f"- {k} は実測 {val:.3f} µs、削減目標 {result['reduction_us'] * val / total:.3f} µs。{actions.get(k, '個別に計測')}"
             )
     (folder / "report.md").write_text("\n".join(text) + "\n")
     return result

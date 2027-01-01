@@ -404,9 +404,7 @@ def main():
                         "profile",
                         "-t",
                         "cuda,nvtx,osrt",
-                        "--capture-range=nvtx",
-                        "--nvtx-capture=steady",
-                        "--capture-range-end=stop",
+                        "--cuda-graph-trace=node",
                     ]
                     if args.profile == "nsys"
                     else [
@@ -422,6 +420,19 @@ def main():
                 )
                 cmd = prefix + ["-o", str(args.out / case)] + cmd
             subprocess.run(cmd, check=True)
+            if args.profile == "nsys":
+                subprocess.run(
+                    [
+                        "nsys",
+                        "export",
+                        "--type",
+                        "sqlite",
+                        "--output",
+                        str(args.out / f"{case}.sqlite"),
+                        str(args.out / f"{case}.nsys-rep"),
+                    ],
+                    check=True,
+                )
             row = json.loads((args.out / f"{case}-{i}.json").read_text())
             if row["conditions"] != record["conditions"] or row["gpu_uuid"] != hw["uuid"]:
                 raise RuntimeError("Environment changed")
