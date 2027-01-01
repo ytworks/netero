@@ -53,8 +53,6 @@ struct Storage {
     Device<Vec> derivative;
     Device<int> key,sorted,index,order;
     Device<float> arena;
-    Device<unsigned char> sort;
-    size_t sortBytes=0;
     Storage(const Parameters& p,int degree,int chunk,cudaStream_t stream)
         :stride(degree),capacity(degree*p.N),rows(int(std::min(size_t(chunk),(size_t(capacity)+15)/16*16))) {
         candidates.allocate(capacity); edges.allocate(capacity);
@@ -63,8 +61,6 @@ struct Storage {
         size_t size=Nodes(p,nullptr).total+Chunk(p,rows,nullptr).total;
         arena.allocate(size);
         check(cudaMemsetAsync(arena.p,0,size*sizeof(float),stream));
-        check(cub::DeviceRadixSort::SortPairs(nullptr,sortBytes,key.p,sorted.p,index.p,order.p,rows,0,32,stream));
-        sort.allocate(sortBytes);
     }
 };
 }
@@ -240,15 +236,9 @@ struct GpuEngine::Impl {
                  indices.p+3*n,base.p,shift.p,storage->candidates.p,storage->edges.p,limits.p,indices.p+4*n};
         checkBox<<<1,1,0,launch>>>(g,box);
         checkMove<<<blocks,128,0,launch>>>(g,xyz);
-        auto rebuild=[&](cudaStream_t s) {
-            clearGrid<<<blocks,128,0,s>>>(g);
-            binAtoms<<<blocks,128,0,s>>>(g,xyz);
-            buildCandidates<<<blocks,128,0,s>>>(g,xyz);
-        };
-        if (graph) conditional(launch,body.stream,cudaGraphCondTypeIf,
-            [&](auto h){setRebuild<<<1,1,0,launch>>>(flags.p,h);},
-            [&](auto){rebuild(body.stream);});
-        else rebuild(launch);
+        clearGrid<<<blocks,128,0,launch>>>(g);
+        binAtoms<<<blocks,128,0,launch>>>(g,xyz);
+        buildCandidates<<<blocks,128,0,launch>>>(g,xyz);
         selectLimits<<<n,256,0,launch>>>(g,xyz);
         compact<false><<<blocks,128,0,launch>>>(g,xyz);
         check(cub::DeviceScan::ExclusiveSum(scan.p,scanBytes,g.activeCounts,g.offset,n,launch));
@@ -290,30 +280,34 @@ struct GpuEngine::Impl {
         plan.extra=cache.p;
         plan.scratch={s.rotation.p,s.order.p,src.p,dst.p};
         auto prepare=[&](cudaStream_t stream) {
-            rotations<<<rows,32,0,stream>>>(b,basis.p,s.key.p,s.index.p,flags.p);
-            check(cub::DeviceRadixSort::SortPairs(s.sort.p,s.sortBytes,s.key.p,s.sorted.p,
-                                                   s.index.p,s.order.p,rows,0,32,stream));
+            rotations<<<rows,32,0,stream>>>(b,basis.p,flags.p);
+            sortEdges<<<1,256,0,stream>>>(b,m.n,s.key.p,s.sorted.p,s.index.p,s.order.p);
             int blocks=(std::max(rows,m.n+1)+127)/128;
             boundaries<<<blocks,128,0,stream>>>(b,m.n,s.sorted.p,s.order.p);
         };
         if (graph) {
             auto parent=launch;
-            conditional(parent,body.stream,cudaGraphCondTypeWhile,
-                [&](auto h){setWindow<<<1,1,0,parent>>>(window.p,flags.p,plan,h,true,first);},
-                [&](auto h){
-                    launch=body.stream;
-                    if (first || !reuse) prepare(launch);
-                    else if (plan.chunks(s.capacity)>plan.slots+1) {
-                        // The reserve can span more tiles than the active
-                        // frame. Decide on device for this exact window.
-                        conditional(launch,geometryStream.stream,cudaGraphCondTypeIf,
-                            [&](auto gate){setPrepare<<<1,1,0,launch>>>(window.p,gate);},
-                            [&](auto){prepare(geometryStream.stream);});
-                    }
+            int maxChunks=plan.chunks(s.capacity);
+            if (maxChunks<=16) {
+                for (int idx=0;idx<maxChunks;idx++) {
+                    int start=idx*rows;
+                    setSlot<<<1,1,0,launch>>>(window.p,flags.p,plan,start,first);
+                    bool needPrep=first || !reuse || idx>plan.slots
+                                  || (idx==plan.slots && maxChunks>plan.slots+1);
+                    if (needPrep) prepare(launch);
                     fn(b);
-                    setWindow<<<1,1,0,launch>>>(window.p,flags.p,plan,h,false,first);
-                    launch=parent;
-                });
+                }
+            } else {
+                conditional(parent,body.stream,cudaGraphCondTypeWhile,
+                    [&](auto h){setWindow<<<1,1,0,parent>>>(window.p,flags.p,plan,h,true,first);},
+                    [&](auto h){
+                        launch=body.stream;
+                        if (first || !reuse || maxChunks>plan.slots+1) prepare(launch);
+                        fn(b);
+                        setWindow<<<1,1,0,launch>>>(window.p,flags.p,plan,h,false,first);
+                        launch=parent;
+                    });
+            }
         } else for (int i=0;i<eagerCount;) {
             auto current=plan.select(i,eagerCount,first);
             eagerWindow<<<1,1,0,launch>>>(window.p,current,flags.p,plan.retained(eagerCount));

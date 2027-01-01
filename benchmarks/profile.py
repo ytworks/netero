@@ -28,12 +28,12 @@ def stage(name):
         if kernel in ("checkbox", "checkmove", "cleargrid", "binatoms", "buildcandidates",
                       "resetstate", "selectlimits", "compact", "finishsearch"):
             return "neighbors"
-        if kernel in ("setwindow", "eagerwindow", "setrebuild"):
+        if kernel in ("setwindow", "setslot", "eagerwindow", "setrebuild"):
             return "control"
         if kernel == "tiled":
             return "backward" if param and param.strip() == "true" else "gemm"
         return {"rotations": "rotation", "boundaries": "edge_sort",
-                "addbias": "gemm"}.get(kernel, "other_uma")
+                "sortedges": "edge_sort", "addbias": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"

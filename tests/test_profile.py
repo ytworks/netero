@@ -21,8 +21,8 @@ class ProfileTests(unittest.TestCase):
     def test_names_from_chunked_cuda_execution(self):
         for label, names in {
             "neighbors": ("selectLimits", "compact<false>", "finishSearch", "buildCandidates"),
-            "control": ("setRebuild", "setWindow", "eagerWindow"),
-            "edge_sort": ("boundaries",),
+            "control": ("setRebuild", "setWindow", "setSlot", "eagerWindow"),
+            "edge_sort": ("boundaries", "sortEdges"),
             "rotation": ("rotations", "bulk<struct netero::GatherRadial>"),
             "features": ("bulk<netero::Features>",),
             "aggregation": ("bulk<netero::Segments>",),

@@ -1,9 +1,9 @@
 #pragma once
 #include "neighbors.cuh"
 #include "network.h"
-#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <climits>
+#include <cstdint>
 
 namespace netero::cuda_native {
 struct Team {
@@ -79,19 +79,17 @@ __global__ void setWindow(Window* w,GridState* g,GeometryPlan plan,
     useWindow(w,plan.select(start,g->total,first),g,plan.retained(g->total));
     cudaGraphSetConditional(handle,w->count!=0);
 }
-__global__ void setPrepare(const Window* w,cudaGraphConditionalHandle handle) {
-    cudaGraphSetConditional(handle,w->build);
+__global__ void setSlot(Window* w,GridState* g,GeometryPlan plan,int start,bool first) {
+    Window current=start<g->total?plan.select(start,g->total,first):Window{start,0};
+    useWindow(w,current,g,plan.retained(g->total));
 }
 __global__ void eagerWindow(Window* w,Window value,GridState* g,int retained) {
     useWindow(w,value,g,retained);
 }
-__global__ void rotations(Batch batch,const Basis* basis,int* key,int* order,GridState* g) {
+__global__ void rotations(Batch batch,const Basis* basis,GridState* g) {
+    if (!batch.window->count || !batch.window->build) return;
     int row=threadIdx.x,i=blockIdx.x,L=batch.L;
-    if (!row) {
-        if (!i) ++g->stats.builds;
-        order[i]=i;
-        key[i]=i<batch.window->count?batch.edge(i).src:INT_MAX;
-    }
+    if (!row && !i) ++g->stats.builds;
     if (i>=batch.window->count || row>=5*L-1) return;
     for (int l=0;l<=L;l++) {
         int m=l<2?l:2;
@@ -103,9 +101,88 @@ __global__ void rotations(Batch batch,const Basis* basis,int* key,int* order,Gri
         row-=2*m+1;
     }
 }
+// Stable 4-bit radix sort over one edge chunk (count <= 4096) in a single
+// 256-thread block. Uses only ceil(bit_width(n)/4) passes and no CUB sort
+// workspace. Output always lands in (kBuf1, vBuf1) == (sorted, order).
+__global__ void sortEdges(Batch b,int n,int* kBuf0,int* kBuf1,int* vBuf0,int* vBuf1) {
+    if (!b.window->count || !b.window->build) return;
+    const int tid=threadIdx.x;
+    const int count=b.window->count;
+    int passes=0;
+    unsigned maxKey=unsigned(n>0?n-1:0);
+    do {++passes; maxKey>>=4;} while (maxKey);
+    const int per=(count+255)>>8;
+    const int lo=tid*per;
+    const int hi=lo+per<count?lo+per:count;
+    __shared__ uint16_t hist[16][257];
+    __shared__ uint16_t bucketBase[16];
+    for (int p=0;p<passes;++p) {
+        const int shift=p*4;
+        const bool to1=((passes-1-p)&1)==0;
+        int* dstK=to1?kBuf1:kBuf0;
+        int* dstV=to1?vBuf1:vBuf0;
+        const int* srcK=to1?kBuf0:kBuf1;
+        const int* srcV=to1?vBuf0:vBuf1;
+        uint16_t local[16];
+        #pragma unroll
+        for (int d=0;d<16;++d) local[d]=0;
+        for (int i=lo;i<hi;++i) {
+            int key=p==0?b.edge(i).src:srcK[i];
+            ++local[(key>>shift)&15];
+        }
+        #pragma unroll
+        for (int d=0;d<16;++d) hist[d][tid]=local[d];
+        __syncthreads();
+        {
+            const int d=tid>>4;
+            const int chunk=tid&15;
+            const int base=chunk<<4;
+            uint16_t s=0;
+            #pragma unroll
+            for (int j=0;j<16;++j) {
+                uint16_t v=hist[d][base+j];
+                hist[d][base+j]=s;
+                s+=v;
+            }
+            uint16_t sum=s;
+            #pragma unroll
+            for (int off=1;off<16;off<<=1) {
+                uint16_t up=__shfl_up_sync(0xffffffffu,sum,off,16);
+                if (chunk>=off) sum+=up;
+            }
+            uint16_t chunkOff=sum-s;
+            if (chunk==15) bucketBase[d]=sum;
+            #pragma unroll
+            for (int j=0;j<16;++j) hist[d][base+j]+=chunkOff;
+        }
+        __syncthreads();
+        if (tid<32) {
+            uint16_t v=tid<16?bucketBase[tid]:0;
+            uint16_t sum=v;
+            #pragma unroll
+            for (int off=1;off<16;off<<=1) {
+                uint16_t up=__shfl_up_sync(0xffffffffu,sum,off,16);
+                if ((tid&15)>=off) sum+=up;
+            }
+            if (tid<16) bucketBase[tid]=sum-v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int d=0;d<16;++d) local[d]=bucketBase[d]+hist[d][tid];
+        for (int i=lo;i<hi;++i) {
+            int key=p==0?b.edge(i).src:srcK[i];
+            int val=p==0?i:srcV[i];
+            int pos=local[(key>>shift)&15]++;
+            dstK[pos]=key;
+            dstV[pos]=val;
+        }
+        __syncthreads();
+    }
+}
 // The active edge list is already ordered by dst. A stable radix permutation
 // gives the opposite direction without nondeterministic scatter-adds.
 __global__ void boundaries(Batch b,int n,const int* sorted,const int* order) {
+    if (!b.window->count || !b.window->build) return;
     int atom=blockIdx.x*blockDim.x+threadIdx.x;
     auto g=b.window->geometry;
     // The radix sort writes to a fixed address in the graph. Preserve its

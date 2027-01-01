@@ -8,40 +8,34 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-The owner approved GPU validation of `dec5e3f`. Its official dimer
-comparisons passed on one RTX PRO 6000 Blackwell for both synthetic
-models. The original conversion failed the automatic LJPME comparison.
-The [repair](docs/plans/2027-01-01-device-ljpme.md) keeps the OpenMM dispersion
-mesh and transfers electrostatics to ytworks. It awaits owner review and
-fresh device qualification. The [device results](benchmarks/results/sm120-dec5e3f.json)
-describe only the original revision.
+[Blackwell verification and speedup](docs/plans/2027-01-01-sm120-speedup.md) is
+active on one dedicated RTX PRO 6000 Blackwell (SM120, CUDA 13.4.3). Replacing
+CUDA Graph conditional nodes (`maxChunks <= 16`) with a static chunk schedule
+and a custom single-block 4-bit `sortEdges` kernel passed all 45 GPU tests on
+UMA-S (604 s) and all 45 GPU tests on UMA-M (4368 s). Targeted Compute Sanitizer
+checks passed with zero errors in `memcheck` and `synccheck`, zero netero errors
+in `initcheck` (remaining uninitialized `cudaMemcpyAsync` reports originate in
+external `libcupo.so.0.3` `KSpace::tune_convolution`), and zero hazards across
+netero kernels in `racecheck` (`cuBLASLt` GEMM volume currently drives high
+`racecheck` host RAM on multi-chunk frames).
 
-[Solvated examples](docs/solvated.md) use the same 27-atom 8W9 ligand in
-water (723 atoms) and bound to 5YJ8 (8,959 atoms). Benchmark preparation
-accepts paired checkpoints, optional reference tables and a timestep. New conversion
-metadata identifies the role of each table. All four full-width synthetic
-comparisons passed the snapshot limits again. Native Reference took
-6.64 to 18.79 times as long per step as FAIR-Chem with ASE on the same core.
-See the [latest measurements](benchmarks/results/solvated-review.csv).
+Next: capture baseline A–D timings and `nsys` profiles on solvated `ligand`
+(723 atoms, 27 ML) and `complex` (8,959 atoms, 27 ML) for UMA-S and UMA-M, then
+optimize the dominant CUDA kernels while preserving strict FP32 `acceptance.json`
+compliance.
 
-[Round two](docs/plans/2027-01-01-uma-recovery.md) is implemented in
-[Draft PR #2](https://github.com/ytworks/netero/pull/2).
-FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
-XML v2 remain compatible with the previous revision. Each Force can reserve
-up to 256 MiB of extra geometry by default in each Context.
-
-All 203 CPU checks passed without skips. Both full-width synthetic models
-ran full and mixed Reference MD. The [FAIR-Chem CPU comparisons](tests/uma/cpu-results.json)
-covered 18 cases and two repeatability checks. Both SM120 wheels linked
-offline. See the [kernel resource report](docs/sm120-resources.tsv).
-Licensed checkpoints, production systems and current execution logs are
-unavailable. Neither model is qualified for GPU timing.
-
-Any revised commit requires fresh approval in chat before a GPU run.
-See [OWNER_REVIEW.md](OWNER_REVIEW.md).
+All 80 stdlib unit tests pass. Licensed checkpoints and production systems remain
+unavailable; all timings use synthetic full-width checkpoints.
 
 ## Change Log
 
+### 2027-01-01 — Pass all 45 GPU tests on UMA-S and UMA-M with static graphs
+
+Replaced conditional graph subgraphs (`maxChunks <= 16`) and CUB radix sort
+with a static chunk schedule and a 1-block 4-bit `sortEdges` kernel in
+[the SM120 speedup plan](docs/plans/2027-01-01-sm120-speedup.md). Both UMA-S
+and UMA-M passed all 45 GPU tests on RTX PRO 6000 Blackwell with zero
+`memcheck`/`synccheck` errors and zero netero `racecheck`/`initcheck` findings.
 ### 2027-01-01 — Preserve stock LJPME dispersion
 
 Completed the [repair](docs/plans/2027-01-01-device-ljpme.md) and checked

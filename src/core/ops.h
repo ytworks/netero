@@ -410,6 +410,7 @@ struct Segments {
     float cutoff;
     bool initial;
     UMA_HD void operator()(int atom,int j) const {
+        if (!b.window->count) return;
         const auto& g=b.window->geometry;
         if (g.empty(atom,radial!=nullptr)) return;
         int c=b.c,l=degree(j/c),k=j/c-l*l,lim=initial?0:l<2?l:2;
@@ -435,6 +436,7 @@ struct PairForce {
     Batch b;
     Vec* force;
     UMA_HD void operator()(int atom,int) const {
+        if (!b.window->count) return;
         const auto& g=b.window->geometry;
         if (g.empty(atom,true)) return;
         Vec v=force[atom];
