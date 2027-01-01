@@ -262,6 +262,10 @@ struct Batch {
     const Jet* rotations;
     const int *bySrc,*srcOffsets,*dstOffsets;
     Vec* derivative;
+    UMA_HD bool empty(int atom,bool both) const {
+        return dstOffsets[atom]==dstOffsets[atom+1] &&
+               (!both || srcOffsets[atom]==srcOffsets[atom+1]);
+    }
     UMA_HD const Edge& edge(int r) const {return edges[window->start+r];}
     UMA_HD const Jet* rot(int r,int l,int m) const {
         return rotations+size_t(r)*rotationSize(L)+blocks(l)+(m+(l<2?l:2))*(2*l+1);
@@ -419,6 +423,7 @@ struct Segments {
     float cutoff;
     bool initial;
     UMA_HD void operator()(int atom,int j) const {
+        if (b.empty(atom,radial!=nullptr)) return;
         int c=b.c,l=degree(j/c),k=j/c-l*l,lim=initial?0:l<2?l:2;
         float value=0;
         for (int side=0;side<=(radial!=nullptr);side++) {
@@ -442,6 +447,7 @@ struct PairForce {
     Batch b;
     Vec* force;
     UMA_HD void operator()(int atom,int) const {
+        if (b.empty(atom,true)) return;
         Vec v=force[atom];
         for(int p=b.dstOffsets[atom];p<b.dstOffsets[atom+1];p++) v=v+b.derivative[p];
         for(int p=b.srcOffsets[atom];p<b.srcOffsets[atom+1];p++) v=v-b.derivative[b.bySrc[p]];
