@@ -1,9 +1,17 @@
 #pragma once
 #include "ops.h"
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 
 namespace netero {
+
+inline bool reuseGeometry() {
+    auto option=std::getenv("NETERO_RECOMPUTE");
+    if (!option || std::string(option)=="0") return true;
+    if (std::string(option)=="1") return false;
+    throw std::invalid_argument("NETERO_RECOMPUTE must be 0 or 1");
+}
 
 inline int chunkLimit(int n) {
     if(n!=512 && n!=1024 && n!=2048 && n!=4096)
@@ -106,7 +114,7 @@ template<class Backend> class Network {
     }
     void edges(const Layer* layer,float* output,bool reverse) {
         if (reverse && layer) run.zero(a.delta,a.stride);
-        run.chunks([&](Batch b) {
+        run.chunks(!layer && !reverse,[&](Batch b) {
             const bool initial=layer==nullptr;
             const auto& m=initial?p.initial:layer->radial;
             int rows=b.rows;

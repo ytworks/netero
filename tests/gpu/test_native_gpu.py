@@ -159,10 +159,11 @@ def test_official_ef(record_property):
         "directional_ev_A": derivatives}))
 
 
-def test_backend_graph(precision, backend, record_property):
+def test_backend_graph(precision, backend, record_property, monkeypatch):
     env = _approved()
     records = []
-    for graph in (False, True):
+    for graph, recompute in ((False, "0"), (True, "0"), (True, "1")):
+        monkeypatch.setenv("NETERO_RECOMPUTE", recompute)
         case = _build(env, graph=graph, backend=backend)
         cpu = _context(env, case, reference=True)
         ctx = _context(env, case, precision)
@@ -182,7 +183,7 @@ def test_backend_graph(precision, backend, record_property):
         assert (counts["captures"] > 0) == graph
         assert (counts["replays"] > 0) == graph
         assert counts["math_mode"] == "fp32" and counts["chunk_size"] == 4096
-        records.append(dict(counts, graph=graph))
+        records.append(dict(counts, graph=graph, recompute=recompute))
         del cpu, ctx
     record_property("graphs", json.dumps(records))
 

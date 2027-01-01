@@ -53,6 +53,7 @@ struct GpuEngine::Impl {
     Model m;
     Dense dense;
     bool graph,grid,warm=false;
+    const bool reuse=reuseGeometry();
     int chunk,eagerCount=0;
     long long captures=0,replays=0,recaptures=0,syncs=0;
     Device<float> weights,csd,limits;
@@ -204,12 +205,16 @@ struct GpuEngine::Impl {
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
         if (!warm) tiles(n,a,x,y,back,H,1,false,launch);
     }
-    template<class F> void chunks(F fn) {
+    template<class F> void chunks(bool first,F fn) {
         auto& s=*storage;
         int rows=s.rows;
         Batch b{m.l,m.c,rows,window.p,s.edges.p,s.rotation.p,s.order.p,src.p,dst.p,s.derivative.p};
         if (warm) {fn(b); return;}
         auto step=[&] {
+            // For a single physical tile the initial radial pass has
+            // already built both CSR directions and all Wigner jets.
+            // Never reuse across frames, or across different edge tiles.
+            if (!first && reuse && s.capacity<=rows) {fn(b); return;}
             rotations<<<rows,32,0,launch>>>(b,basis.p,s.key.p,s.index.p);
             check(cub::DeviceRadixSort::SortPairs(s.sort.p,s.sortBytes,s.key.p,s.sorted.p,
                                                    s.index.p,s.order.p,rows,0,32,launch));

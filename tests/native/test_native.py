@@ -17,11 +17,13 @@ XYZ = np.array([[0., 0., 0.], [1., .05, -.06], [.1, .9, -.2]])
 CLI = os.environ.get("NETERO_EVAL", "build/core/tests/native/uma_eval")
 
 
-def evaluate(model, frames, search="pairs", z="8,1,1", chunk=4096, task="omol", charge=0, spin=1):
+def evaluate(model, frames, search="pairs", z="8,1,1", chunk=4096, task="omol", charge=0, spin=1,
+             recompute=False):
     lines = [" ".join(map(str, frame.flatten())) for frame in frames]
     p = subprocess.run([CLI, model, z, task,str(charge),str(spin)], input="\n".join(lines),
                        text=True, capture_output=True,
-                       env=dict(os.environ, NETERO_CHECK_ENERGY="1", NETERO_SEARCH=search, NETERO_TEST_CHUNK=str(chunk)))
+                       env=dict(os.environ, NETERO_CHECK_ENERGY="1", NETERO_SEARCH=search,
+                                NETERO_RECOMPUTE=str(int(recompute)), NETERO_TEST_CHUNK=str(chunk)))
     if p.returncode:
         raise ValueError(p.stderr)
     rows = [json.loads(line) for line in p.stdout.splitlines()]
@@ -89,6 +91,15 @@ class NativeTests(unittest.TestCase):
                 base, plus, minus = evaluate(model, [XYZ, XYZ+h*direction, XYZ-h*direction])
                 fd = (minus["energy"]-plus["energy"])/(2*h)
                 self.assertAlmostEqual(fd, np.dot(base["forces"], direction.ravel()), delta=0.0004)
+
+    def test_geometry_reuse_lasts_one_evaluation(self):
+        frames = [XYZ, XYZ*1.08, XYZ*10, XYZ[:,::-1], XYZ]
+        for model in self.models:
+            cached = evaluate(model,frames)
+            fresh = evaluate(model,frames,recompute=True)
+            self.assertEqual(cached,fresh)
+            self.assertNotEqual(cached[0]["forces"],cached[1]["forces"])
+            self.assertEqual(cached[0]["forces"],cached[-1]["forces"])
 
     def test_symmetries(self):
         q, _ = np.linalg.qr(np.random.default_rng(7).normal(size=(3, 3)))

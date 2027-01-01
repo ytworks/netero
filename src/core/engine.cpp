@@ -97,6 +97,7 @@ struct Engine::Impl {
     Model model;
     Parameters params;
     int chunk;
+    const bool reuse=reuseGeometry();
     Basis basis;
     Neighbors neighbors;
     std::vector<Vec> xyz,force,derivative;
@@ -160,7 +161,13 @@ struct Engine::Impl {
         out.write(reinterpret_cast<const char*>(x),count*sizeof(float));
         if (!out) throw std::runtime_error("cannot write layer trace");
     }
-    template<class F> void chunks(F fn) {
+    template<class F> void chunks(bool first,F fn) {
+        if (!first && reuse && !pairs.empty() && pairs.size()<=size_t(chunk)) {
+            Window window{0,int(pairs.size())};
+            fn(Batch{model.l,model.c,window.count,&window,pairs.data(),rotations.data(),order.data(),
+                     src.data(),dst.data(),derivative.data()});
+            return;
+        }
         for (int i=0;i<int(pairs.size());) {
             Window window=Window::cover(i,int(pairs.size()),chunk);
             int rows=window.count;
