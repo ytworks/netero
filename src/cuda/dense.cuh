@@ -1,8 +1,10 @@
 #pragma once
+#include "dense_plan.h"
 #include "ops.h"
 #include <cublasLt.h>
 #include <cutlass/gemm/device/gemm.h>
 #include <memory>
+#include <cstdlib>
 #include <stdexcept>
 #include <tuple>
 #include <map>
@@ -11,6 +13,11 @@ namespace netero::cuda_native {
 inline void checkBlas(cublasStatus_t s) {
     if (s!=CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLASLt failure "+std::to_string(int(s)));
+}
+inline bool supported(cublasStatus_t status) {
+    if (status==CUBLAS_STATUS_NOT_SUPPORTED) return false;
+    checkBlas(status);
+    return true;
 }
 constexpr size_t workspaceBytes=32u<<20;
 
@@ -21,17 +28,17 @@ struct LtPlan {
     cublasLtMatrixLayout_t w{},x{},y{};
     cublasLtMatmulPreference_t pref{};
     cublasLtMatmulHeuristicResult_t result{};
-    bool usable=false;
-    void prepare(cublasLtHandle_t h,int m,int n,int k,bool back,const float* bias,bool tf32) {
+    bool separateBias=false;
+    bool prepare(cublasLtHandle_t h,int m,int n,int k,bool back,const float* bias,bool tf32) {
         auto compute=tf32?CUBLAS_COMPUTE_32F_FAST_TF32:CUBLAS_COMPUTE_32F_PEDANTIC;
         checkBlas(cublasLtMatmulDescCreate(&op,compute,CUDA_R_32F));
         cublasOperation_t t=back?CUBLAS_OP_N:CUBLAS_OP_T;
         checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSA,&t,sizeof(t)));
-        if (bias) {
-            auto ep=CUBLASLT_EPILOGUE_BIAS;
-            checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_EPILOGUE,&ep,sizeof(ep)));
-            checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_BIAS_POINTER,&bias,sizeof(bias)));
-        }
+        auto ep=bias?CUBLASLT_EPILOGUE_BIAS:CUBLASLT_EPILOGUE_DEFAULT;
+        if (!supported(cublasLtMatmulDescSetAttribute(
+                op,CUBLASLT_MATMUL_DESC_EPILOGUE,&ep,sizeof(ep)))) return false;
+        if (bias && !supported(cublasLtMatmulDescSetAttribute(
+                op,CUBLASLT_MATMUL_DESC_BIAS_POINTER,&bias,sizeof(bias)))) return false;
         checkBlas(cublasLtMatrixLayoutCreate(&w,CUDA_R_32F,back?n:k,back?k:n,back?n:k));
         checkBlas(cublasLtMatrixLayoutCreate(&x,CUDA_R_32F,k,m,k));
         checkBlas(cublasLtMatrixLayoutCreate(&y,CUDA_R_32F,n,m,n));
@@ -40,9 +47,8 @@ struct LtPlan {
                                                        &workspaceBytes,sizeof(workspaceBytes)));
         int count=0;
         auto status=cublasLtMatmulAlgoGetHeuristic(h,op,w,x,y,y,pref,1,&result,&count);
-        if (status==CUBLAS_STATUS_NOT_SUPPORTED) return;
-        checkBlas(status);
-        usable=count && result.state==CUBLAS_STATUS_SUCCESS && result.workspaceSize<=workspaceBytes;
+        return supported(status) && count>0 && supported(result.state)
+               && result.workspaceSize<=workspaceBytes;
     }
     ~LtPlan() {
         if (pref) cublasLtMatmulPreferenceDestroy(pref);
@@ -117,12 +123,18 @@ struct Dense {
     using Key=std::tuple<int,int,int,bool,const float*>;
     std::map<Key,std::unique_ptr<LtPlan>> plans;
     std::string mode;
-    bool tf32;
+    bool tf32,forceSeparate=false;
     void* workspace=nullptr;
-    long long fallbacks=0;
+    // Count distinct plans (including the bias address), not graph launches.
+    long long fallbacks=0,separateBiasPlans=0;
     Dense(const std::string& backend,const std::string& math):mode(backend),tf32(math=="tf32") {
         if (math!="fp32" && !(tf32 && mode=="cublaslt"))
             throw std::invalid_argument("UMA TF32 requires explicit cuBLASLt selection");
+        if (auto option=std::getenv("NETERO_SEPARATE_BIAS")) {
+            forceSeparate=std::string(option)=="1";
+            if (!forceSeparate && std::string(option)!="0")
+                throw std::invalid_argument("NETERO_SEPARATE_BIAS must be 0 or 1");
+        }
         if (mode=="cublaslt") checkBlas(cublasLtCreate(&handle));
         else if (mode!="cutlass" && mode!="custom") throw std::invalid_argument("unknown UMA GEMM backend");
     }
@@ -135,18 +147,39 @@ struct Dense {
         if (mode=="cublaslt") {
             auto key=Key{m,n,k,Back,bias};
             auto it=plans.find(key);
+            auto multiply=[&](const LtPlan& p) {
+                return cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
+                                     dest,p.y,dest,p.y,&p.result.algo,workspace,workspaceBytes,stream);
+            };
             if (it==plans.end()) {
                 if (!warm) throw std::logic_error("unexpected UMA matrix shape during execution");
-                auto plan=std::make_unique<LtPlan>();
-                plan->prepare(handle,m,n,k,Back,bias,tf32);
-                if (!plan->usable && tf32) throw std::runtime_error("no cuBLASLt TF32 algorithm for shape");
+                std::unique_ptr<LtPlan> plan;
+                auto attempt=[&](bool fused) {
+                    auto candidate=std::make_unique<LtPlan>();
+                    if (!candidate->prepare(handle,m,n,k,Back,fused?bias:nullptr,tf32) ||
+                        !supported(multiply(*candidate))) return false;
+                    plan=std::move(candidate);
+                    return true;
+                };
+                LtRoute route;
+                try {
+                    route=selectLtPlan(bias!=nullptr,forceSeparate,tf32,attempt);
+                } catch (const std::runtime_error& error) {
+                    throw std::runtime_error(std::string(error.what())+" (m="+std::to_string(m)+
+                        ", n="+std::to_string(n)+", k="+std::to_string(k)+
+                        (Back?", adjoint":", forward")+(tf32?", tf32)":", fp32)"));
+                }
+                if (plan) plan->separateBias=route==LtRoute::SeparateBias;
                 it=plans.emplace(key,std::move(plan)).first;
-                if (!it->second->usable) ++fallbacks;
+                if (route==LtRoute::Tiles) ++fallbacks;
+                if (route==LtRoute::SeparateBias) ++separateBiasPlans;
             } else if (warm) return;
-            const auto& p=*it->second;
-            if (p.usable) {
-                checkBlas(cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
-                                         dest,p.y,dest,p.y,&p.result.algo,workspace,workspaceBytes,stream));
+            if (it->second) {
+                // A successful warm-up attempt has already launched the GEMM.
+                const auto& p=*it->second;
+                if (!warm) checkBlas(multiply(p));
+                if (p.separateBias)
+                    addBias<<<(size_t(m)*n+255)/256,256,0,stream>>>(dest,bias,size_t(m)*n,n);
                 return;
             }
         } else if (mode=="cutlass") {
