@@ -14,6 +14,7 @@ public:
     double evaluate(const float* xyz, const float* box, float* forces, void* stream, bool energy);
     long long captures() const;
     long long replays() const;
+    long long recaptures() const;
     long long edges() const;
 };
 }

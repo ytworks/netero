@@ -36,6 +36,34 @@ __global__ void addBias(float* out,const float* bias,size_t count,int n) {
     if (j<count) out[j]+=bias[j%n];
 }
 
+// Tile X and W separately. Each warp reuses the loaded tile, and the
+// transpose stride includes one pad element to avoid shared bank conflicts.
+template<bool Back> __global__ void customGemm(Step s,const GridState* state) {
+    __shared__ float x[16][17],w[16][17];
+    int r=s.op.p?s.op.p:1;
+    int rows=(s.op.edge?state->total:s.spec.n)*r;
+    int n=(Back?s.aw:s.op.width)/r,k=(Back?s.op.width:s.aw)/r;
+    int tx=threadIdx.x,ty=threadIdx.y,col=blockIdx.x*16+tx;
+    size_t row=(size_t(blockIdx.z)*gridDim.y+blockIdx.y)*16+ty;
+    if (row-ty>=size_t(rows)) return;
+    const float* input=Back?s.grad:s.a;
+    float value=0;
+    for (int t=0;t<k;t+=16) {
+        x[ty][tx]=(row<size_t(rows) && t+tx<k)?input[row*k+t+tx]:0;
+        int j=blockIdx.x*16+ty;
+        if (Back) w[ty][tx]=(col<n && t+ty<k)?s.weights[size_t(t+ty)*n+col]:0;
+        else w[tx][ty]=(j<n && t+tx<k)?s.weights[size_t(j)*k+t+tx]:0;
+        __syncthreads();
+        #pragma unroll
+        for (int z=0;z<16;z++) value+=x[ty][z]*w[z][tx];
+        __syncthreads();
+    }
+    if (row<size_t(rows) && col<n) {
+        if (Back) s.da[row*n+col]+=value;
+        else s.out[row*n+col]=value+s.weights[size_t(k)*n+col];
+    }
+}
+
 struct Dense {
     cublasLtHandle_t handle{};
     std::map<std::tuple<int,int,int,bool>,std::unique_ptr<LtPlan>> plans;

@@ -52,6 +52,7 @@ public:
 
     long long captures() const override { return 0; }
     long long replays() const override { return 0; }
+    long long recaptures() const override { return 0; }
     long long edges() const override { return static_cast<long long>(engine->edges()); }
     int reordered(const UmaForce&) const override { return 0; }
 

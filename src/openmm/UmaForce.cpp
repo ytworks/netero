@@ -69,6 +69,10 @@ public:
     std::map<std::string, double> getDefaultParameters() override { return {}; }
     std::vector<std::string> getKernelNames() override { return {UmaKernel::Name()}; }
     void initialize(ContextImpl& context) override {
+        // CUDA may wrap molecules independently when sorting a periodic
+        // system. The raw positions would then be wrong for nonperiodic UMA.
+        if (!owner.usesPeriodicBoundaryConditions() && context.getSystem().usesPeriodicBoundaryConditions())
+            throw OpenMMException("Periodic MM cannot be combined with nonperiodic UMA");
         for (int i = 0; i < owner.getNumParticles(); ++i)
             if (owner.getParticle(i) >= context.getSystem().getNumParticles())
                 throw OpenMMException("UMA particle is outside the System");
@@ -163,6 +167,10 @@ long long UmaForce::getGraphCaptures(Context& context) const {
 
 long long UmaForce::getGraphReplays(Context& context) const {
     return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().replays();
+}
+
+long long UmaForce::getGraphRecaptures(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().recaptures();
 }
 
 long long UmaForce::getEdgeCount(Context& context) const {

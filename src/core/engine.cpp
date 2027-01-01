@@ -148,6 +148,12 @@ struct Engine::Impl {
         if (f) {
             std::fill(force.begin(),force.end(),Vec{});
             for (int i=count-1;i>=0;i--) {
+                if (layout.recompute[i]>=0) {
+                    for (int t=layout.recompute[i];t<i;t++) {
+                        Step tmp=step(t);
+                        for (size_t j=0,end=tmp.threads(E,false);j<end;j++) tmp.run<false>(j);
+                    }
+                }
                 for (int ix:layout.clear[i])
                     std::fill_n(arena.data()+layout.grad[ix],elements(ix),ix==count-1?float(model.scale):0.f);
                 Step s=step(i);

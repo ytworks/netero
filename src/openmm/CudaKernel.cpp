@@ -122,6 +122,7 @@ public:
     }
     long long captures() const override { return data->engine->captures(); }
     long long replays() const override { return data->engine->replays(); }
+    long long recaptures() const override { return data->engine->recaptures(); }
     long long edges() const override {
         ContextSelector selector(cu);
         return data->engine->edges();

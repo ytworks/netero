@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -39,6 +40,14 @@ class NativeTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
+
+    def test_checkpointed_adjoint(self):
+        for m in self.models:
+            frames = [XYZ, XYZ*1.4, XYZ*9]
+            with patch.dict(os.environ, NETERO_RECOMPUTE="0"):
+                stored = evaluate(m, frames)
+            with patch.dict(os.environ, NETERO_RECOMPUTE="1"):
+                self.assertEqual(evaluate(m, frames), stored)
 
     def test_directional_derivative(self):
         direction = np.random.default_rng(19).normal(size=(3, 3))
@@ -79,6 +88,27 @@ class NativeTests(unittest.TestCase):
             self.assertEqual([v["edges"] for v in values], [0, 2, 0])
             self.assertEqual([v["rebuilds"] for v in values], [1, 1, 1])
             self.assertEqual(values[0]["forces"], [0]*9)
+
+    def test_isolated_energy_and_periodic_images(self):
+        m = Path(self.temp.name) / "single"
+        fixture(m, MEDIUM, System((8,), "omol", 0, 1), tiny=True)
+        isolated, periodic, restored = evaluate(m, [
+            np.zeros(3), np.r_[np.zeros(3), 5.*np.eye(3).ravel()], np.zeros(3)], z="8")
+        self.assertAlmostEqual(isolated["energy"], 0.8)
+        self.assertEqual(isolated["forces"], [0]*3)
+        self.assertEqual(periodic["edges"], 6)
+        self.assertEqual(restored["edges"], 0)
+
+    def test_degenerate_shell_is_not_truncated(self):
+        # A single-atom cubic crystal has degenerate high coordination shells.
+        m = Path(self.temp.name) / "shell"
+        fixture(m, SMALL, System((6,), "omol", 0, 1), tiny=True)
+        row, = evaluate(m, [np.r_[np.zeros(3), 1.1*np.eye(3).ravel()]], z="6")
+        d2 = np.sum((np.indices((13,13,13))-6)**2,axis=0).ravel()
+        d2 = sorted(d for d in d2 if d and d*1.21<=36)
+        expected = sum(d<=d2[300] for d in d2)
+        self.assertGreater(expected,300)
+        self.assertEqual(row["edges"],expected)
 
     def test_invalid_inputs(self):
         m = self.models[0]

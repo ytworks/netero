@@ -28,6 +28,7 @@ struct Layout {
     // immediately after their last read when computing a forward pass.
     std::vector<size_t> value, grad;
     std::vector<std::vector<int>> clear;
+    std::vector<int> recompute;
     size_t size;
     Layout(const Model&, size_t capacity, bool forces);
 };

@@ -30,6 +30,7 @@ public:
 
     long long getGraphCaptures(OpenMM::Context& context) const;
     long long getGraphReplays(OpenMM::Context& context) const;
+    long long getGraphRecaptures(OpenMM::Context& context) const;
     long long getEdgeCount(OpenMM::Context& context) const;
     int getReorderedParticleCount(OpenMM::Context& context) const;
 protected:

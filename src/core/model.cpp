@@ -4,6 +4,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <map>
+#include <cstdlib>
 
 namespace netero {
 namespace {
@@ -111,6 +112,44 @@ Layout::Layout(const Model& m, size_t capacity, bool forces):size(0) {
         input(o.a);
         if (o.code==Add || o.code==Multiply || o.code==Concat || o.code==Gate) input(o.b);
     }
+    // Optionally checkpoint each edge block. Its only externally visible
+    // result is the aggregated node tensor. Save the block inputs, then
+    // regenerate the entire edge block into shared scratch before its VJP.
+    recompute.assign(n,-1);
+    std::vector<bool> scratch(n,false);
+    size_t scratchSize=0;
+    const char* option=std::getenv("NETERO_RECOMPUTE");
+    if (forces && option && std::string(option)=="1") {
+        int begin=-1;
+        for (int i=0;i<n;i++) {
+            const auto& op=m.ops[i];
+            if (op.code==Gather) begin=i;
+            if (op.code!=Scatter || begin<0) continue;
+            size_t offset=0;
+            for (int j=begin;j<i;j++) {
+                const auto& part=m.ops[j];
+                check(part.edge && part.code>EdgeFeatures,"invalid edge block");
+                auto preserve=[&](unsigned ix) {
+                    if (int(ix)<begin) last[ix]=std::max(last[ix],2*n-1-i);
+                };
+                preserve(part.a);
+                if (part.code==Add || part.code==Multiply || part.code==Gate || part.code==Concat)
+                    preserve(part.b);
+                scratch[j]=true;
+                value[j]=offset;
+                offset+=(capacity*part.width+63)/64*64;
+            }
+            for (int j=i+1;j<n;j++) {
+                const auto& after=m.ops[j];
+                auto external=[&](unsigned ix){return int(ix)<begin || int(ix)>=i;};
+                check(external(after.a) && external(after.b),"edge block escapes checkpoint");
+            }
+            scratchSize=std::max(scratchSize,offset);
+            recompute[i]=begin;
+            begin=-1;
+        }
+    }
+    size=scratchSize;
     last.back()=n;
     clear.resize(n);
     std::vector<std::vector<int>> start(2*n);
@@ -130,7 +169,7 @@ Layout::Layout(const Model& m, size_t capacity, bool forces):size(0) {
             release[end+1].emplace_back(count,offset);
             return offset;
         };
-        if (time<n) value[time]=allocate(time,last[time]);
+        if (time<n && !scratch[time]) value[time]=allocate(time,last[time]);
         for (int i:start[time]) grad[i]=allocate(i,2*n-1-i);
     }
 }

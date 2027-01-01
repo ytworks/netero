@@ -49,8 +49,7 @@ template<bool Back,int Kind> __global__ void compute(Step step,const GridState* 
     if constexpr (Kind==Gather || Kind==Scatter) {
         step.op.code=Kind;
         step.rotate<Back>(i);
-    } else if constexpr (Kind==Linear) step.linear<Back>(i);
-    else step.run<Back>(i);
+    } else step.run<Back>(i);
 }
 __global__ void seed(float* values,int n,float scale) {
     int j=blockIdx.x*blockDim.x+threadIdx.x;
@@ -72,6 +71,7 @@ __global__ void reduceEnergy(const float* input,double* output,int n,double scal
 
 struct Capture {
     cudaGraphExec_t instance=nullptr;
+    bool recorded=false;
     void reset() {if (instance) cudaGraphExecDestroy(instance); instance=nullptr;}
     ~Capture(){reset();}
 };
@@ -82,7 +82,7 @@ struct GpuEngine::Impl {
     Dense dense;
     bool graph,grid;
     int stride=0,capacity=0;
-    long long captures=0,replays=0;
+    long long captures=0,replays=0,recaptures=0;
     std::vector<size_t> woffset;
     Device<float> weights,arena;
     Device<double> sum;
@@ -167,8 +167,8 @@ struct GpuEngine::Impl {
             prefix<<<1,1,0,queue>>>(g);
             compact<true><<<blocks,128,0,queue>>>(g,xyz);
             check(cudaPeekAtLastError());
-            if (!box && stride>=n-1 && capacity>=int64_t(n)*(n-1)) break;
-            // For unbounded image counts, check only the size metadata, never coordinates.
+            // Confirm capacity and invalid-input flags before entering the
+            // fixed-size graph. Only neighbor metadata is copied to the host.
             auto info=status();
             if (info.degree<=stride && info.total<=capacity) break;
             grow(info.degree>stride?info.degree+info.degree/4:stride,
@@ -177,14 +177,18 @@ struct GpuEngine::Impl {
     }
     template<bool Back> void launch(Step s,cudaStream_t stream) {
         int rows=s.op.edge?capacity:m.n;
-        if (s.op.code==Linear && dense.mode!="custom") {
-            dense.run<Back>(s,rows,stream);
+        if (s.op.code==Linear) {
+            if (dense.mode=="custom") {
+                const int r=s.op.p?s.op.p:1,cols=(Back?s.aw:s.op.width)/r;
+                const int tiles=(rows*r+15)/16,y=std::min(65535,tiles);
+                dim3 dim((cols+15)/16,y,(tiles+y-1)/y);
+                customGemm<Back><<<dim,dim3(16,16),0,stream>>>(s,flags.p);
+            } else dense.run<Back>(s,rows,stream);
             return;
         }
         unsigned blocks=(s.threads(capacity,Back)+255)/256;
         if (s.op.code==Gather) compute<Back,Gather><<<blocks,256,0,stream>>>(s,flags.p);
         else if (s.op.code==Scatter) compute<Back,Scatter><<<blocks,256,0,stream>>>(s,flags.p);
-        else if (s.op.code==Linear) compute<Back,Linear><<<blocks,256,0,stream>>>(s,flags.p);
         else compute<Back,-1><<<blocks,256,0,stream>>>(s,flags.p);
     }
     void network(cudaStream_t stream,bool forces,bool energy) {
@@ -207,6 +211,13 @@ struct GpuEngine::Impl {
         if (forces) {
             check(cudaMemsetAsync(force.p,0,sizeof(Vec)*m.n,stream));
             for (int i=count-1;i>=0;--i) {
+                if (plan.recompute[i]>=0) {
+                    for (int t=plan.recompute[i];t<i;t++) {
+                        auto tmp=step(t);
+                        if (dense.mode!="custom") clear(tmp.out,t);
+                        launch<false>(tmp,stream);
+                    }
+                }
                 for (int j:plan.clear[i]) {
                     if (j==count-1)
                         seed<<<(m.n+255)/256,256,0,stream>>>(arena.p+plan.grad[j],m.n,float(m.scale));
@@ -244,9 +255,14 @@ struct GpuEngine::Impl {
                 auto result=cudaGraphInstantiate(&slot.instance,recording,0);
                 cudaGraphDestroy(recording);
                 check(result);
+                if (slot.recorded) ++recaptures;
+                slot.recorded=true;
                 ++captures;
-            } else ++replays;
-            check(cudaGraphLaunch(slot.instance,queue));
+                check(cudaGraphLaunch(slot.instance,queue));
+            } else {
+                check(cudaGraphLaunch(slot.instance,queue));
+                ++replays;
+            }
         }
         if (f) check(cudaMemcpyAsync(f,force.p,m.n*sizeof(Vec),cudaMemcpyDeviceToDevice,queue));
         double result=0;
@@ -264,6 +280,7 @@ GpuEngine::GpuEngine(const std::string& path,const std::vector<int>& atoms,const
 GpuEngine::~GpuEngine()=default;
 long long GpuEngine::captures() const {return state->captures;}
 long long GpuEngine::replays() const {return state->replays;}
+long long GpuEngine::recaptures() const {return state->recaptures;}
 long long GpuEngine::edges() const {return state->status().total;}
 double GpuEngine::evaluate(const float* x,const float* box,float* f,void* stream,bool energy) {
     return state->evaluate(x,box,f,stream,energy);

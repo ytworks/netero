@@ -101,6 +101,7 @@ def _check(env, expected, actual, atoms=6, indices=None):
 def _diagnostics(force, ctx):
     return {"model_sha256": force.getModelSha256(), "backend": force.getBackend(),
             "edges": force.getEdgeCount(ctx), "captures": force.getGraphCaptures(ctx),
+            "recaptures": force.getGraphRecaptures(ctx),
             "replays": force.getGraphReplays(ctx), "remapped": force.getReorderedParticleCount(ctx)}
 
 
@@ -149,10 +150,11 @@ def test_official_ef(record_property):
         "directional_ev_A": derivatives}))
 
 
-def test_backend_graph(precision, backend, record_property):
+def test_backend_graph(precision, backend, record_property, monkeypatch):
     env = _approved()
     records = []
     for graph in (False, True):
+        monkeypatch.setenv("NETERO_RECOMPUTE", str(int(graph)))
         case = _build(env, graph=graph, backend=backend)
         cpu = _context(env, case, reference=True)
         ctx = _context(env, case, precision)
@@ -228,6 +230,7 @@ def test_capacity_and_neighbors(monkeypatch, search, record_property):
     assert records[1]["edges"] == records[2]["edges"] > 30
     assert records[1]["captures"] > records[0]["captures"] > 0
     assert records[-1]["replays"] > 0
+    assert records[1]["recaptures"] > 0
     record_property("growth", json.dumps(records))
 
 

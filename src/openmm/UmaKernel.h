@@ -20,6 +20,7 @@ public:
     virtual double execute(OpenMM::ContextImpl& context, bool forces, bool energy) = 0;
     virtual long long captures() const = 0;
     virtual long long replays() const = 0;
+    virtual long long recaptures() const = 0;
     virtual long long edges() const = 0;
     virtual int reordered(const UmaForce& force) const = 0;
 };
