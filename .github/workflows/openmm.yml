@@ -56,7 +56,7 @@ jobs:
           python -m unittest discover -s tests/native -v
           for model in uma-s-1p2p1 uma-m-1p1; do
             export NETERO_TEST_MODEL="$RUNNER_TEMP/$model.numa"
-            python -m tools.uma.fixture --tiny --model "$model" --z 8,1,1,8,1,1 --out "$NETERO_TEST_MODEL"
+            python -m tools.uma.fixture --tiny --model "$model" --out "$NETERO_TEST_MODEL"
             python -m unittest discover -s tests/openmm -v
             python examples/simulation.py "$NETERO_TEST_MODEL" --mode full
             python examples/simulation.py "$NETERO_TEST_MODEL" --mode mixed

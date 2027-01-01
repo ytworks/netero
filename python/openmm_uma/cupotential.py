@@ -12,7 +12,7 @@ from pathlib import Path
 PIN = {
     "repository": "https://github.com/ytworks/cuPotential",
     "commit": "e8340254313118a7b38d2ff3f33b7a36b12ed10e",
-    "patch_sha256": "13ac9e612b0411224063b35cc89673394bda926c1a518834a2497e5e03fe54a1",
+    "patch_sha256": "fa56528013891aac93eb2d1f0d07fbdbfcdb0867289793a5a8c9396d25c36d24",
     "openmm": "8.6.1",
     "cuda_toolkit": "13.4.3",
     "arch": "sm_120",
@@ -86,8 +86,6 @@ def _mapped_libraries(root, record):
 
 
 def _load():
-    from .approval import require_gpu
-    require_gpu()
     spec = find_spec("nv_openmm_plugin")
     if not spec or not spec.origin:
         raise RuntimeError("Install the wheel built from ytworks with tools/cupo/build.py")

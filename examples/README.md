@@ -10,7 +10,7 @@
 ```sh
 mkdir -p build/examples
 python -m tools.uma.fixture --model uma-s-1p2p1 --tiny \
-  --z 8,1,1,8,1,1 --task omol --charge 0 --spin 1 --out build/examples/water.numa
+  --out build/examples/water.numa
 python examples/simulation.py build/examples/water.numa --mode full
 python examples/simulation.py build/examples/water.numa --mode mixed
 ```
@@ -19,7 +19,10 @@ python examples/simulation.py build/examples/water.numa --mode mixed
 ロードせず、0.1 fs で 3 ステップ進めてエネルギーを表示する。
 `--model uma-m-1p1` も同じ手順で確認できる。
 `--tiny` は小さな固定乱数モデルで、物性や性能の評価には使えない。
-実モデルは変換ツールで同じ原子順、電荷、多重度、タスクを指定する。
+実モデルはチェックポイントごとに一度だけ [NETUMA02 に変換](../docs/model.md)する。
+同じファイルを異なる原子系で共有でき、タスク・電荷・多重度と ML 原子順は
+System ごとに指定する。旧ファイルや旧 XML は読み込めない。元の重みを
+再変換して System と XML を作り直す。
 
 ## 利用コードへの組み込み
 
@@ -36,8 +39,8 @@ info = potential.createMixedSystem(
 `info["system"]` と `info["topology"]` を Simulation に渡す。
 `returnInfo=False` なら System のみを返す。共有結合の境界では
 `info["oldToNew"]` で座標を並べ、新設したリンク水素の仮想サイトに
-仮の座標を追加し、`context.computeVirtualSites()` を呼ぶ。変換時の
-原子順にもリンク水素を末尾に含める。機械的埋め込みは OpenMM-ML
+仮の座標を追加し、`context.computeVirtualSites()` を呼ぶ。追加したリンク水素は
+ML 原子リストの末尾に自動的に含まれる。機械的埋め込みは OpenMM-ML
 の規則に従う。周期系の `mlLongRange` は明示する。False は MM の
 周期像間の静電相互作用を残し、True は ML 領域の PME 寄与を差し引く。
 True とリンク原子の併用時は PME 差し引き用の内側の System にも同数の
@@ -62,13 +65,20 @@ XML を復元するプロセスでは最初に
 `from openmm_uma import UmaForce` を実行し、保存時の絶対パスに
 同じ SHA-256 のモデルを用意する。モデルは XML に埋め込まれない。
 
+`createSystem()` と `createMixedSystem()` の既定は `backend="cublaslt"`、
+`math_mode="fp32"`、`chunk_size=4096`。辺の処理単位には 512、1024、
+2048、4096 を指定できる。Reference は FP32 専用。CUDA の cuBLASLt に限り
+`math_mode="tf32"` も明示できるが、その測定は参考値で正式判定から外す。
+コマンドでは `--backend`、`--math-mode`、`--chunk-size` で指定する。
+
 ## オーナーが対象版の GPU 実行を明示承認した後のみ
 
 CUDA wheel と固定した ytworks 版を導入し、手動の承認確認を経た環境で
 次を実行する。標準の積分器と改造版積分器を別々に試し、末尾の
-レポートで実際に置換した項と実行経路を確認する。独自の実行コードでは
-承認確認後に `openmm_uma.load_cuda_plugin()` を一度呼んでから
-CUDA Context を作る。
+レポートで実際に置換した項と実行経路を確認する。このリポジトリの実行例は
+[手動検証と同じ承認確認](../docs/gpu-tests.md)を計算ライブラリの読み込み前に行う。
+配布する wheel にリポジトリの承認確認は含まれず、Git や開発用の環境変数は不要。
+CUDA 利用時には `openmm_uma.load_cuda_plugin()` を一度呼んでから Context を作る。
 
 ```sh
 python examples/simulation.py build/examples/water.numa --platform CUDA --mode cupotential

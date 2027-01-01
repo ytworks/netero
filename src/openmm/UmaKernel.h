@@ -21,6 +21,8 @@ public:
     virtual long long captures() const = 0;
     virtual long long replays() const = 0;
     virtual long long recaptures() const = 0;
+    virtual long long fallbacks() const = 0;
+    virtual long long syncs() const = 0;
     virtual long long edges() const = 0;
     virtual int reordered(const UmaForce& force) const = 0;
 };

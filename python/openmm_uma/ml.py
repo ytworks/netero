@@ -1,7 +1,5 @@
 """OpenMM-ML entry point. Do not load a native library at factory discovery."""
 
-from openmmml.mlpotential import MLPotentialImpl, MLPotentialImplFactory
-
 from .api import MLPotential
 
 
@@ -39,24 +37,28 @@ def fix_link_pme(system):
         correction.addParticle(0, 1, 0)
 
 
-class Factory(MLPotentialImplFactory):
-    def createImpl(self, name, *, checkpoint, _source=None):
-        if name != "netero-uma":
-            raise ValueError("Expected the registered name 'netero-uma'")
-        return _Impl(_source or MLPotential("uma", checkpoint=checkpoint))
+def Factory():
+    """Construct the registered factory only during OpenMM-ML discovery.
 
+    Importing openmmml at module scope re-enters this module through the
+    registry if a caller imports the standalone PME helper first.
+    """
+    from openmmml.mlpotential import MLPotentialImpl, MLPotentialImplFactory
 
-class _Impl(MLPotentialImpl):
-    def __init__(self, potential):
-        self.potential = potential
+    class UmaFactory(MLPotentialImplFactory):
+        def createImpl(self, name, *, checkpoint, _source=None):
+            if name != "netero-uma":
+                raise ValueError("Expected the registered name 'netero-uma'")
+            return UmaModel(_source or MLPotential("uma", checkpoint=checkpoint))
 
-    def getMLLongRange(self):
-        # The caller must distinguish periodic local ML from an ML potential
-        # that also supplies long-range electrostatics.
-        return None
+    class UmaModel(MLPotentialImpl):
+        def __init__(self, potential):
+            self.potential = potential
 
-    def addForces(self, topology, system, atoms, forceGroup, *, mlLongRange=None,
-                  linkAtomDistances=(), **kwargs):
-        if mlLongRange and atoms is not None and system.usesPeriodicBoundaryConditions():
-            fix_link_pme(system)
-        self.potential._add_force(topology, system, atoms, forceGroup, **kwargs)
+        def addForces(self, topology, system, atoms, forceGroup, *, mlLongRange=None,
+                      linkAtomDistances=(), **kwargs):
+            if mlLongRange and atoms is not None and system.usesPeriodicBoundaryConditions():
+                fix_link_pme(system)
+            self.potential._add_force(topology, system, atoms, forceGroup, **kwargs)
+
+    return UmaFactory()

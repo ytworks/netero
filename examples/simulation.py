@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import runpy
 from tempfile import TemporaryDirectory
 
 ML_ATOMS = [0, 1, 2, 6, 7, 8]
@@ -29,15 +30,14 @@ def water_input(mixed):
     return dimer.topology, None, dimer.positions
 
 
-def make_system(checkpoint, *, mixed=True, mm_backend="openmm", graph=True, backend="custom"):
-    if mm_backend == "cupotential":
-        from openmm_uma.approval import require_gpu
-        require_gpu()
+def make_system(checkpoint, *, mixed=True, mm_backend="openmm", graph=True, backend="cublaslt",
+                math_mode="fp32", chunk_size=4096):
     from openmm_uma import MLPotential
 
     potential = MLPotential("uma", checkpoint=checkpoint)
     topology, mm, positions = water_input(mixed)
-    options = dict(task="omol", charge=0, spin=1, graph=graph, backend=backend)
+    options = dict(task="omol", charge=0, spin=1, graph=graph, backend=backend,
+                   forceGroup=5, math_mode=math_mode, chunk_size=chunk_size)
     if mixed:
         system = potential.createMixedSystem(
             topology, mm, ML_ATOMS, mlLongRange=False, mm_backend=mm_backend, **options)
@@ -56,13 +56,20 @@ def main():
     parser.add_argument("--integrator", choices=["openmm", "cupotential"], default="openmm")
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--backend", choices=["custom", "cublaslt", "cutlass"], default="custom")
+    parser.add_argument("--backend", choices=["custom", "cublaslt", "cutlass"], default="cublaslt")
+    parser.add_argument("--chunk-size", type=int, choices=[512, 1024, 2048, 4096], default=4096)
+    parser.add_argument("--math-mode", choices=["fp32", "tf32"], default="fp32",
+                        help="TF32 is for separate CUDA cuBLASLt experiments only")
     args = parser.parse_args()
-    if args.platform == "CUDA" or args.mode == "cupotential" or args.integrator == "cupotential":
-        from openmm_uma.approval import require_gpu
-        require_gpu()
-        if args.platform != "CUDA":
-            parser.error("cuPotential requires --platform CUDA")
+    if args.math_mode == "tf32" and (args.backend != "cublaslt" or args.platform != "CUDA"):
+        parser.error("TF32 requires --platform CUDA --backend cublaslt")
+    if args.platform != "CUDA" and "cupotential" in (args.mode, args.integrator):
+        parser.error("cuPotential requires --platform CUDA")
+    if args.platform == "CUDA":
+        # The repository's example launcher is a development harness. The
+        # installed openmm_uma API has no dependency on this checkout.
+        gate = Path(__file__).resolve().parents[1] / "tools/approval.py"
+        runpy.run_path(str(gate))["require_gpu"]()
         from openmm_uma import load_cuda_plugin
         load_cuda_plugin()
     else:
@@ -81,6 +88,7 @@ def run(args):
 
     topology, system, positions = make_system(
         args.checkpoint, mixed=args.mode != "full", graph=args.graph, backend=args.backend,
+        math_mode=args.math_mode, chunk_size=args.chunk_size,
         mm_backend="cupotential" if args.mode == "cupotential" else "openmm")
     integrator = create_integrator(300 * unit.kelvin, 1 / unit.picosecond, 0.1 * unit.femtosecond,
                                    backend=args.integrator, seed=42)
@@ -90,7 +98,9 @@ def run(args):
     simulation.context.setVelocitiesToTemperature(300 * unit.kelvin, 42)
     simulation.step(args.steps)
     state = simulation.context.getState(getEnergy=True)
-    print(f"{args.mode} {args.platform} step={simulation.currentStep} E={state.getPotentialEnergy()}")
+    label = "fp32" if args.math_mode == "fp32" else "tf32 (advisory only)"
+    print(f"{args.mode} {args.platform} {label} chunk={args.chunk_size} "
+          f"step={simulation.currentStep} E={state.getPotentialEnergy()}")
     if args.mode == "cupotential":
         from openmm_uma.cupotential import runtime_report
         print(runtime_report(simulation.context))

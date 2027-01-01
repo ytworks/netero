@@ -98,7 +98,9 @@ public:
     UmaProxy() : SerializationProxy("NeteroUmaForce") {}
     void serialize(const void* object, SerializationNode& node) const override {
         auto& force = *static_cast<const UmaForce*>(object);
-        node.setIntProperty("version", 1).setStringProperty("name", force.getName())
+        node.setIntProperty("version", 2).setStringProperty("name", force.getName())
+            .setStringProperty("mathMode", force.getMathMode())
+            .setIntProperty("chunkSize", force.getChunkSize())
             .setIntProperty("forceGroup", force.getForceGroup())
             .setStringProperty("model", force.getModelPath())
             .setStringProperty("sha256", force.getModelSha256())
@@ -112,7 +114,7 @@ public:
                 .setIntProperty("z", force.getAtomicNumber(i));
     }
     void* deserialize(const SerializationNode& node) const override {
-        if (node.getIntProperty("version") != 1 || node.getStringProperty("sha256").size() != 64)
+        if (node.getIntProperty("version") != 2 || node.getStringProperty("sha256").size() != 64)
             throw OpenMMException("Invalid NeteroUmaForce XML version or model digest");
         std::vector<int> numbers, particles;
         for (const auto& atom : node.getChildNode("Selection").getChildren()) {
@@ -122,7 +124,8 @@ public:
         auto force = std::make_unique<UmaForce>(
             node.getStringProperty("model"), numbers, particles, node.getStringProperty("task"),
             node.getIntProperty("charge"), node.getIntProperty("spin"), node.getBoolProperty("periodic"),
-            node.getBoolProperty("graph"), node.getStringProperty("backend"), node.getStringProperty("sha256"));
+            node.getBoolProperty("graph"), node.getStringProperty("backend"), node.getStringProperty("sha256"),
+            node.getStringProperty("mathMode"), node.getIntProperty("chunkSize"));
         force->setForceGroup(node.getIntProperty("forceGroup"));
         force->setName(node.getStringProperty("name"));
         return force.release();
@@ -138,15 +141,22 @@ void registerUmaProxy() {
 UmaForce::UmaForce(const std::string& modelPath, const std::vector<int>& atomicNumbers,
                    const std::vector<int>& particles, const std::string& task, int charge,
                    int spin, bool periodic, bool graph, const std::string& backend,
-                   const std::string& sha256)
-    : path(modelPath), digest(sha256), task(task), backend(backend), atomicNumbers(atomicNumbers),
-      particles(particles), charge(charge), spin(spin), periodic(periodic), graph(graph) {
+                   const std::string& sha256, const std::string& mathMode, int chunkSize)
+    : path(modelPath), digest(sha256), task(task), backend(backend), mathMode(mathMode),
+      atomicNumbers(atomicNumbers), particles(particles), charge(charge), spin(spin),
+      chunkSize(chunkSize), periodic(periodic), graph(graph) {
     if (particles.empty() || particles.size() != atomicNumbers.size())
         throw OpenMMException("Provide one atomic number for each selected UMA particle");
     if (task.empty() || spin < 0 || spin > 100 || charge < -100 || charge > 100)
         throw OpenMMException("Invalid UMA task, charge or spin");
     if (backend != "custom" && backend != "cublaslt" && backend != "cutlass")
         throw OpenMMException("Unknown UMA matrix backend: " + backend);
+    if (mathMode != "fp32" && mathMode != "tf32")
+        throw OpenMMException("Expected UMA math mode fp32 or tf32");
+    if (mathMode == "tf32" && backend != "cublaslt")
+        throw OpenMMException("Explicit tf32 requires the cublaslt backend");
+    if (chunkSize != 512 && chunkSize != 1024 && chunkSize != 2048 && chunkSize != 4096)
+        throw OpenMMException("Expected UMA chunk size 512, 1024, 2048 or 4096");
     std::set<int> seen;
     for (size_t i = 0; i < particles.size(); ++i) {
         if (particles[i] < 0 || !seen.insert(particles[i]).second)
@@ -171,6 +181,14 @@ long long UmaForce::getGraphReplays(Context& context) const {
 
 long long UmaForce::getGraphRecaptures(Context& context) const {
     return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().recaptures();
+}
+
+long long UmaForce::getFallbackCount(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().fallbacks();
+}
+
+long long UmaForce::getHostSyncCount(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().syncs();
 }
 
 long long UmaForce::getEdgeCount(Context& context) const {

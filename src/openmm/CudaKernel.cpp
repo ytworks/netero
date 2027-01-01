@@ -86,7 +86,8 @@ public:
             data->box.initialize<float>(cu, 9, "umaBox");
         data->engine = std::make_unique<GpuEngine>(
             force.getModelPath(), force.getAtomicNumbers(), force.getTask(), force.getCharge(),
-            force.getSpin(), cu.getCurrentStream(), force.getUseGraph(), force.getBackend());
+            force.getSpin(), cu.getCurrentStream(), force.getUseGraph(), force.getBackend(),
+            force.getMathMode(), force.getChunkSize());
         cu.addForce(new SelectionInfo(system, force));
     }
 
@@ -113,7 +114,8 @@ public:
         gather(total, ptr<int>(cu.getAtomIndexArray()), ptr<int>(data->mlSlot), ptr<void>(cu.getPosq()),
                cu.getUseMixedPrecision() ? ptr<void>(cu.getPosqCorrection()) : nullptr,
                cu.getUseDoublePrecision(), cell, current, xyz, box, stream);
-        double value = data->engine->evaluate(xyz, box, output, stream, energy);
+        double value = data->engine->evaluate(xyz, box, output, stream, energy,
+                                               periodic ? cell.angstrom : nullptr);
         if (forces)
             scatter(count, cu.getPaddedNumAtoms(), current, output, forceScale,
                     ptr<unsigned long long>(cu.getForce()), stream);
@@ -123,6 +125,11 @@ public:
     long long captures() const override { return data->engine->captures(); }
     long long replays() const override { return data->engine->replays(); }
     long long recaptures() const override { return data->engine->recaptures(); }
+    long long fallbacks() const override {
+        ContextSelector selector(cu);
+        return data->engine->fallbacks();
+    }
+    long long syncs() const override { return data->engine->syncs(); }
     long long edges() const override {
         ContextSelector selector(cu);
         return data->engine->edges();

@@ -16,13 +16,16 @@ public:
     using UmaKernel::UmaKernel;
 
     void initialize(const System&, const UmaForce& force) override {
+        if (force.getMathMode() != "fp32")
+            throw OpenMMException("Reference supports fp32 only. Explicit tf32 requires CUDA cuBLASLt.");
         for (int i = 0; i < force.getNumParticles(); ++i)
             particles.push_back(force.getParticle(i));
         periodic = force.usesPeriodicBoundaryConditions();
         xyz.resize(3 * particles.size());
         gradients.resize(xyz.size());
         engine = std::make_unique<Engine>(force.getModelPath(), force.getAtomicNumbers(),
-                                          force.getTask(), force.getCharge(), force.getSpin());
+                                          force.getTask(), force.getCharge(), force.getSpin(),
+                                          force.getChunkSize());
     }
 
     double execute(ContextImpl& context, bool forces, bool energy) override {
@@ -53,6 +56,8 @@ public:
     long long captures() const override { return 0; }
     long long replays() const override { return 0; }
     long long recaptures() const override { return 0; }
+    long long fallbacks() const override { return 0; }
+    long long syncs() const override { return 0; }
     long long edges() const override { return static_cast<long long>(engine->edges()); }
     int reordered(const UmaForce&) const override { return 0; }
 

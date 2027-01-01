@@ -11,6 +11,9 @@ def require_gpu():
         raise RuntimeError("GPU disabled pending explicit owner review in chat")
     root = Path(os.environ.get("NETERO_REVIEWED_TREE", ".")).resolve()
 
+    if root != Path(__file__).resolve().parents[1]:
+        raise RuntimeError("GPU disabled: run the harness from the reviewed checkout")
+
     def git(*args):
         return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
 

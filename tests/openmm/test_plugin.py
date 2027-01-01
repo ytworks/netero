@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 # The host runner sets this before Python starts. Fail closed before any import
 # that would cause OpenMM to auto-load its default platform plugins.
@@ -31,13 +32,13 @@ NM = unit.nanometers
 EV = 1.0 / (ase_units.kJ / ase_units.mol)
 
 
-def native(positions, box=None):
+def native(positions, box=None, *, z="8,1,1,8,1,1", task="omol", charge=0, spin=1):
     """Cross the process boundary to avoid the plugin's gather/scatter and scaling."""
     values = np.asarray(positions.value_in_unit(unit.angstrom)).ravel().tolist()
     if box is not None:
         values.extend(np.asarray(box.value_in_unit(unit.angstrom)).ravel().tolist())
     proc = subprocess.run(
-        [EVAL, MODEL, "8,1,1,8,1,1", "omol", "0", "1"],
+        [EVAL, MODEL, z, task, str(charge), str(spin)],
         input=" ".join(map(str, values)) + "\n", capture_output=True, text=True, check=True)
     result = json.loads(proc.stdout)
     return (result["energy"] * EV, np.reshape(result["forces"], (-1, 3)) * (10 * EV),
@@ -80,6 +81,11 @@ class TestNativeForce(unittest.TestCase):
         self.assertGreater(np.abs(expected_f).max(), 0)
         self.assertAlmostEqual(energy, expected_e, places=9)
         np.testing.assert_allclose(forces, expected_f, rtol=1e-12, atol=1e-10)
+        self.assertEqual(uma(system).getBackend(), "cublaslt")
+        self.assertEqual(uma(system).getMathMode(), "fp32")
+        self.assertEqual(uma(system).getChunkSize(), 4096)
+        self.assertEqual(uma(system).getHostSyncCount(context), 0)
+        self.assertEqual(uma(system).getFallbackCount(context), 0)
         self.assertEqual(uma(system).getEdgeCount(context), edges)
         self.assertEqual(uma(system).getGraphCaptures(context), 0)
         self.assertEqual(uma(system).getGraphReplays(context), 0)
@@ -109,7 +115,7 @@ class TestNativeForce(unittest.TestCase):
             path.write_bytes(MODEL.read_bytes())
             potential = MLPotential("uma", checkpoint=path)
             system = potential.createSystem(self.top, **OPTIONS, forceGroup=17,
-                                            backend="cutlass", graph=False)
+                                            backend="cutlass", graph=False, chunk_size=1024)
             uma(system).setName("water ML")
             xml = mm.XmlSerializer.serialize(system)
             restored = mm.XmlSerializer.deserialize(xml)
@@ -119,6 +125,8 @@ class TestNativeForce(unittest.TestCase):
             self.assertEqual(uma(restored).getForceGroup(), 17)
             self.assertFalse(uma(restored).getUseGraph())
             self.assertEqual(uma(restored).getBackend(), "cutlass")
+            self.assertEqual(uma(restored).getMathMode(), "fp32")
+            self.assertEqual(uma(restored).getChunkSize(), 1024)
             self.assertEqual(evaluate(context_for(system, self.pos))[0],
                              evaluate(context_for(restored, self.pos))[0])
             path.write_bytes(b"changed")
@@ -146,36 +154,88 @@ class TestNativeForce(unittest.TestCase):
         self.assertEqual(restarted.currentStep, 4)
         np.testing.assert_array_equal(evaluate(restarted.context)[1], evaluate(first.context)[1])
 
-    def test_disallow_duplicate_particle_unknown_backend_and_mismatched_spin(self):
+    def test_old_binary_and_xml_versions_require_reconversion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "model.numa")
+            path.write_bytes(b"NETUMA01" + bytes(128))
+            with self.assertRaisesRegex(ValueError, "NETUMA02"):
+                MLPotential("uma", checkpoint=path)
+        system = self.potential.createSystem(self.top, **OPTIONS)
+        tree = ElementTree.fromstring(mm.XmlSerializer.serialize(system))
+        node = tree.find(".//Force[@type='NeteroUmaForce']")
+        self.assertEqual(node.attrib["version"], "2")
+        node.set("version", "1")
+        with self.assertRaisesRegex(Exception, "XML version"):
+            mm.XmlSerializer.deserialize(ElementTree.tostring(tree, encoding="unicode"))
+
+    def test_same_model_reused_for_different_compositions_and_conditions(self):
+        water = self.potential.createSystem(self.top, **OPTIONS)
+        ctx = context_for(water, self.pos)
+        expected = evaluate(ctx)
+        # Substitution, deletion and independent overrides must not mutate
+        # another Context's fused experts, task head or atomic offsets.
+        fragment = app.Modeller(self.top, self.pos)
+        fragment.delete([list(fragment.topology.residues())[1]])
+        list(fragment.topology.atoms())[0].element = app.element.carbon
+        for task, charge, spin in (("omol", 1, 2), ("omat", 0, 0)):
+            opts = dict(task=task, charge=charge, spin=spin)
+            system = self.potential.createSystem(fragment.topology, **opts)
+            self.assertEqual(uma(water).getModelSha256(), uma(system).getModelSha256())
+            other = context_for(system, fragment.positions)
+            e, f, _ = native(fragment.positions, z="6,1,1", **opts)
+            for _ in range(2):
+                actual = evaluate(other)
+                self.assertAlmostEqual(actual[0], e, places=9)
+                np.testing.assert_allclose(actual[1], f, rtol=1e-12, atol=1e-10)
+                restored = evaluate(ctx)
+                self.assertEqual(restored[0], expected[0])
+                np.testing.assert_array_equal(restored[1], expected[1])
+
+    def test_invalid_selection_conditions_and_precision_options(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             top, system, _ = water_input(True)
             self.potential.createMixedSystem(top, system, [0, 0], **OPTIONS)
-        with self.assertRaisesRegex(RuntimeError, "backend"):
-            self.potential.createSystem(self.top, **OPTIONS, backend="unregistered")
-        system = self.potential.createSystem(self.top, task="omol", charge=0, spin=3)
-        with self.assertRaisesRegex(Exception, "spin|condition|[Ss]ystem"):
-            context_for(system, self.pos)
+        for invalid, message in ((dict(backend="unregistered"), "backend"),
+                                 (dict(charge=-101), "charge"), (dict(spin=101), "spin"),
+                                 (dict(chunk_size=513), "chunk"), (dict(chunk_size=8192), "chunk"),
+                                 (dict(math_mode="fp16"), "math mode"),
+                                 (dict(math_mode="tf32", backend="custom"), "cublaslt"),
+                                 (dict(math_mode="tf32", backend="cutlass"), "cublaslt")):
+            with self.subTest(options=invalid), self.assertRaisesRegex(RuntimeError, message):
+                self.potential.createSystem(self.top, **dict(OPTIONS, **invalid))
 
-    def test_gpu_and_cupotential_request_denied_before_openmm_import(self):
-        env = dict(os.environ)
-        env.pop("NETERO_REVIEWED_SHA", None)
+    def test_explicit_tf32_serializes_but_cannot_fall_back_to_reference(self):
+        system = self.potential.createSystem(self.top, **OPTIONS, math_mode="tf32", chunk_size=512)
+        restored = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+        self.assertEqual(uma(restored).getMathMode(), "tf32")
+        self.assertEqual(uma(restored).getChunkSize(), 512)
+        with self.assertRaisesRegex(Exception, "tf32 requires CUDA"):
+            context_for(restored, self.pos)
+
+    def test_installed_wheel_has_no_development_checkout_dependency(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NETERO_")}
+        env["PYTHONPATH"] = str(Path(sys.modules["openmm_uma"].__file__).resolve().parents[1])
         code = """
+import importlib.util
 import sys
-import openmm_uma
-potential = openmm_uma.MLPotential("uma", checkpoint=sys.argv[1])
-calls = [openmm_uma.load_cuda_plugin,
-         lambda: potential.createMixedSystem(None, None, [], task="omol", charge=0, spin=1,
-                                            mm_backend="cupotential")]
-for call in calls:
-    try:
-        call()
-    except RuntimeError as exc:
-        assert "GPU disabled" in str(exc), exc
-    else:
-        raise AssertionError("unapproved call succeeded")
-    assert "openmm" not in sys.modules and "nv_openmm_plugin" not in sys.modules
+from unittest.mock import patch
+with patch("subprocess.check_output", side_effect=AssertionError("unexpected subprocess")):
+    import openmm_uma
+    assert importlib.util.find_spec("openmm_uma.approval") is None
+    potential = openmm_uma.MLPotential("uma", checkpoint=sys.argv[1])
+    assert "openmm" not in sys.modules
+    from openmm_uma import cupotential
+    with patch.object(cupotential, "find_spec", return_value=None):
+        try:
+            cupotential._load()
+        except RuntimeError as exc:
+            assert "Install the wheel built from ytworks" in str(exc), exc
+        else:
+            raise AssertionError("missing plugin accepted")
+    assert "nv_openmm_plugin" not in sys.modules
 """
-        subprocess.run([sys.executable, "-c", code, MODEL], check=True, env=env)
+        with tempfile.TemporaryDirectory() as cwd:
+            subprocess.run([sys.executable, "-Ps", "-c", code, MODEL], check=True, env=env, cwd=cwd)
 
 
 class TestMechanicalEmbedding(unittest.TestCase):

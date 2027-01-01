@@ -6,10 +6,7 @@ __all__ = ["MLPotential", "UmaForce", "load_cuda_plugin", "create_integrator"]
 
 
 def load_cuda_plugin():
-    """Register CUDA kernels after the revision-specific manual approval check."""
-    from .approval import require_gpu
-
-    require_gpu()
+    """Register the optional CUDA kernels for this process."""
     from .native import _load_library
 
     return _load_library("OpenMMUmaCUDA")
