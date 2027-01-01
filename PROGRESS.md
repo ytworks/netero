@@ -8,18 +8,25 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-The [native plugin plan](docs/plans/2027-01-01-openmm-uma.md) is in progress in
-[Draft PR 2](https://github.com/ytworks/netero/pull/2). Both synthetic model
-families passed all twelve comparisons with official FAIR-Chem on CPU,
-including full-width water, triclinic and dimer cases. The earlier ASE setup
-failure is resolved. Reference wheels passed on macOS and Linux. SM120 and
-ytworks/cuPotential compiled and linked on CPU-only Linux workers.
+The pre-review phase of the [native plugin plan](docs/plans/2027-01-01-openmm-uma.md)
+is complete in [Draft PR 2](https://github.com/ytworks/netero/pull/2).
+[Owner review](OWNER_REVIEW.md) is pending. Do not access any GPU until
+the owner explicitly clears the reviewed commit and requests execution in chat.
 
-Production inputs, execution logs and licensed checkpoints are unavailable.
-No GPU activity is allowed until the owner explicitly clears the reviewed
-revision in the chat. CUDA correctness and the speed target are unverified.
+Both synthetic families passed twelve comparisons against official FAIR-Chem.
+The 84 local CPU tests passed without skips. Full-width fixtures ran full and
+mixed Reference MD. Both SM120 wheels linked on Linux without a GPU.
+The 31 GPU tests per family were collected only. Licensed checkpoints,
+production systems and current execution logs remain unavailable. CUDA
+correctness and single-trajectory speedup have not been measured.
 
 ## Change Log
+
+### 2027-01-01 — Submit the native plugin for owner review
+
+Added CUDA kernels, OpenMM adapters, optional ytworks support and the
+[comparison protocol](docs/benchmark.md). Recorded the CPU checks, build
+evidence, limitations and manual GPU gate in [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ### 2027-01-01 — Verify both synthetic UMA families
 
