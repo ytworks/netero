@@ -1,4 +1,5 @@
 #include "netero.h"
+#include "network.h"
 #include <filesystem>
 #include <iostream>
 #include <iomanip>
@@ -7,11 +8,22 @@
 #include <cstdlib>
 using namespace std;
 int main(int argc,char** argv) try {
+    if (argc==4 && string(argv[1])=="--windows") {
+        int count=stoi(argv[2]),limit=netero::chunkLimit(stoi(argv[3]));
+        for(int i=0;;) {
+            auto win=netero::Window::cover(i,count,limit);
+            if (!win.count) break;
+            cout<<win.start<<" "<<win.count<<endl;
+            i+=win.count;
+        }
+        return 0;
+    }
     if (argc!=6 && argc!=7) throw runtime_error("usage: uma_eval FILE Z_LIST TASK CHARGE SPIN [TRACE_DIR]");
     stringstream z(argv[2]); string field;
     vector<int> numbers;
     while (getline(z,field,',')) numbers.push_back(stoi(field));
-    netero::Engine engine(argv[1],numbers,argv[3],stoi(argv[4]),stoi(argv[5]));
+    netero::Engine engine(argv[1],numbers,argv[3],stoi(argv[4]),stoi(argv[5]),
+                            getenv("NETERO_TEST_CHUNK")?stoi(getenv("NETERO_TEST_CHUNK")):4096);
     if (argc==7) {filesystem::create_directories(argv[6]); engine.trace(argv[6]);}
     vector<double> f(3*numbers.size());
     string line;

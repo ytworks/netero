@@ -1,5 +1,6 @@
 #include "netero.h"
-#include "ops.h"
+#include "network.h"
+#include <numeric>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -86,24 +87,109 @@ struct Neighbors {
     }
 };
 }
+struct Serial {
+    static constexpr int rank=0,size=1;
+    float sum(float v) const {return v;}
+    Vec vectorSum(Vec v) const {return v;}
+};
+
 struct Engine::Impl {
     Model model;
+    Parameters params;
+    int chunk;
     Basis basis;
     Neighbors neighbors;
-    std::vector<Vec> xyz,force;
+    std::vector<Vec> xyz,force,derivative;
     std::vector<float> box,arena;
     std::vector<Edge> pairs;
-    std::vector<Jet> D;
+    std::vector<Jet> rotations;
+    std::vector<int> order,src,dst;
     std::string traceDir;
-    Impl(const std::string& path,const std::vector<int>& atoms,const std::string& task,int q,int s):
-        model(path,atoms,task,q,s),xyz(atoms.size()),force(atoms.size()) {}
+    double result=0;
+    Impl(const std::string& path,const std::vector<int>& atoms,const std::string& task,int q,int s,int cap):
+        model(path,atoms,task,q,s),
+        params(model,[&](const std::string& name,int count) {
+            const auto& a=model.tensors.at(name);
+            if (int(a.size())!=count) throw std::runtime_error("Unexpected tensor shape "+name);
+            return a.data();
+        },model.csd.data(),model.z.data()),chunk(chunkLimit(cap)),
+        xyz(atoms.size()),force(atoms.size()),src(atoms.size()+1),dst(atoms.size()+1) {}
+
+    template<class F> void map(int n,int w,F f) {
+        for(int i=0;i<n;i++) for(int j=0;j<w;j++) f(i,j);
+    }
+    template<class F> void team(int n,F f) {
+        for(int i=0;i<n;i++) f(i,Serial{});
+    }
+    void gemm(int rows,Matrix a,const float* x,float* y,bool back,float alpha,bool add) {
+        for (int i=0;i<rows;i++) {
+            if (back) {
+                if (!add) std::fill_n(y,a.k,0.f);
+                for (int j=0;j<a.n;j++) {
+                    float g=x[j]*alpha;
+                    for (int k=0;k<a.k;k++) y[k]+=g*a.w[j*a.k+k];
+                }
+                x+=a.n; y+=a.k;
+            } else {
+                for (int j=0;j<a.n;j++) {
+                    float v=a.bias?a.bias[j]:0;
+                    for (int k=0;k<a.k;k++) v+=a.w[j*a.k+k]*x[k];
+                    y[j]=(add?y[j]:0)+alpha*v;
+                }
+                x+=a.k; y+=a.n;
+            }
+        }
+    }
+    void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
+        for(int i=0;i<n;i++) for(int j=0;j<H;j++) {
+            Matrix m=a;
+            m.w+=degree(j)*a.k*a.n;
+            if (j) m.bias=nullptr;
+            size_t offset=(size_t(i)*H+j)*a.k;
+            gemm(1,m,x+offset,y+offset,back,1,false);
+        }
+    }
+    void zero(float* x,size_t n) {std::fill_n(x,n,0.f);}
+    void copy(float* y,const float* x,size_t n) {std::copy_n(x,n,y);}
+    void energy(const float* e,int n) {
+        result=std::accumulate(e,e+n,0.)*model.scale+model.offset;
+    }
+    void trace(const std::string& name,const float* x,size_t count) {
+        if (traceDir.empty()) return;
+        std::ofstream out(traceDir+"/"+name+".f32",std::ios::binary);
+        out.write(reinterpret_cast<const char*>(x),count*sizeof(float));
+        if (!out) throw std::runtime_error("cannot write layer trace");
+    }
+    template<class F> void chunks(F fn) {
+        for (int i=0;i<int(pairs.size());) {
+            Window window=Window::cover(i,int(pairs.size()),chunk);
+            int rows=window.count;
+            std::fill(src.begin(),src.end(),0);
+            std::fill(dst.begin(),dst.end(),0);
+            order.resize(rows);
+            for (int j=0;j<rows;j++) {
+                auto& edge=pairs[i+j];
+                ++src[edge.src+1]; ++dst[edge.dst+1];
+                for(int l=0;l<=model.l;l++)
+                    for(int m=-std::min(2,l);m<=std::min(2,l);m++)
+                        rotateRow(edge,l,m,basis,rotations.data()+j*rotationSize(model.l));
+            }
+            std::partial_sum(src.begin(),src.end(),src.begin());
+            std::partial_sum(dst.begin(),dst.end(),dst.begin());
+            auto cursor=src;
+            for (int j=0;j<rows;j++) order[cursor[pairs[i+j].src]++]=j;
+            fn(Batch{model.l,model.c,rows,&window,pairs.data(),rotations.data(),order.data(),
+                     src.data(),dst.data(),derivative.data()});
+            i+=rows;
+        }
+    }
     double run(const double* pos,const double* pbc,double* f) {
-        const int n=model.n, count=int(model.ops.size());
-        if (n==1 && !pbc && model.ops[0].code==Constant && model.ops[0].p) {
-            if (model.ops[0].p!=1) throw std::runtime_error("isolated atom reference unavailable");
+        const int n=model.n;
+        if (!pbc && model.isolatedLookup) {
+            if (!model.isolatedAvailable) throw std::runtime_error("isolated atom reference unavailable");
             if (f) std::fill_n(f,3,0.0);
             pairs.clear();
-            return model.ops[0].coeff;
+            return model.isolatedEnergy;
         }
         for (int i=0;i<n;i++) {
             xyz[i]={float(pos[3*i]),float(pos[3*i+1]),float(pos[3*i+2])};
@@ -122,52 +208,20 @@ struct Engine::Impl {
             }
             if (!output) throw std::runtime_error("cannot write edge trace");
         }
-        D.resize(E*rotationSize(model.l));
-        for (int i=0;i<E;i++) for (int l=0;l<=model.l;l++)
-            for (int m=-std::min(2,l);m<=std::min(2,l);m++)
-                rotateRow(pairs[i],l,m,basis,D.data()+i*rotationSize(model.l));
-        Layout layout(model,std::max(1,E),f!=nullptr);
-        arena.resize(layout.size);
-        auto step=[&](int i) {
-            return makeStep(model,layout,i,arena.data(),model.ops[i].weights.data(),
-                            pairs.data(),D.data(),force.data());
-        };
-        auto elements=[&](int i) {return size_t(model.ops[i].edge?E:n)*model.ops[i].width;};
-        for (int i=0;i<count;i++) {
-            Step s=step(i);
-            if (s.op.code==Scatter) std::fill_n(s.out,elements(i),0.f);
-            for (size_t j=0,end=s.threads(E,false);j<end;j++) s.run<false>(j);
-            if (!traceDir.empty()) {
-                std::ofstream out(traceDir+"/"+std::to_string(i)+".f32",std::ios::binary);
-                out.write(reinterpret_cast<char*>(s.out),elements(i)*sizeof(float));
-                if (!out) throw std::runtime_error("cannot write op trace");
-            }
+        int rows=std::min(chunk,E);
+        rotations.resize(size_t(rows)*rotationSize(model.l));
+        derivative.resize(rows);
+        arena.resize(Nodes(params,nullptr).total+Chunk(params,rows,nullptr).total);
+        std::fill(force.begin(),force.end(),Vec{});
+        Network<Impl>(*this,params,arena.data(),force.data()).evaluate(f!=nullptr,true);
+        if (f) for (int i=0;i<n;i++) {
+            f[3*i]=force[i].x; f[3*i+1]=force[i].y; f[3*i+2]=force[i].z;
         }
-        double energy=0;
-        for (int i=0;i<n;i++) energy+=arena[layout.value.back()+i];
-        if (f) {
-            std::fill(force.begin(),force.end(),Vec{});
-            for (int i=count-1;i>=0;i--) {
-                if (layout.recompute[i]>=0) {
-                    for (int t=layout.recompute[i];t<i;t++) {
-                        Step tmp=step(t);
-                        for (size_t j=0,end=tmp.threads(E,false);j<end;j++) tmp.run<false>(j);
-                    }
-                }
-                for (int ix:layout.clear[i])
-                    std::fill_n(arena.data()+layout.grad[ix],elements(ix),ix==count-1?float(model.scale):0.f);
-                Step s=step(i);
-                for (size_t j=0,end=s.threads(E,true);j<end;j++) s.run<true>(j);
-            }
-            for (int i=0;i<n;i++) {
-                f[3*i]=force[i].x; f[3*i+1]=force[i].y; f[3*i+2]=force[i].z;
-            }
-        }
-        return energy*model.scale+model.offset;
+        return result;
     }
 };
-Engine::Engine(const std::string& file,const std::vector<int>& atoms,const std::string& task,int q,int spin):
-    state(new Impl(file,atoms,task,q,spin)) {}
+Engine::Engine(const std::string& file,const std::vector<int>& atoms,const std::string& task,
+               int q,int spin,int chunkSize):state(new Impl(file,atoms,task,q,spin,chunkSize)) {}
 Engine::~Engine()=default;
 double Engine::evaluate(const double* pos,const double* box,double* f){return state->run(pos,box,f);}
 size_t Engine::edges() const {return state->pairs.size();}

@@ -9,7 +9,7 @@ class Engine {
     struct Impl;
     std::unique_ptr<Impl> state;
 public:
-    Engine(const std::string&, const std::vector<int>&, const std::string&, int, int);
+    Engine(const std::string&, const std::vector<int>&, const std::string&, int, int, int chunkSize=4096);
     ~Engine();
     double evaluate(const double* xyz, const double* box, double* forces);
     size_t edges() const;

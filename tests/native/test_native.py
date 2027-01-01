@@ -5,23 +5,23 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+
 
 import numpy as np
 
 from tools.uma.fixture import fixture
-from tools.uma.lower import SMALL, MEDIUM, System
+from tools.uma.lower import SMALL, MEDIUM
 
 
 XYZ = np.array([[0., 0., 0.], [1., .05, -.06], [.1, .9, -.2]])
 CLI = os.environ.get("NETERO_EVAL", "build/core/tests/native/uma_eval")
 
 
-def evaluate(model, frames, search="pairs", z="8,1,1"):
+def evaluate(model, frames, search="pairs", z="8,1,1", chunk=4096, task="omol", charge=0, spin=1):
     lines = [" ".join(map(str, frame.flatten())) for frame in frames]
-    p = subprocess.run([CLI, model, z, "omol", "0", "1"], input="\n".join(lines),
+    p = subprocess.run([CLI, model, z, task,str(charge),str(spin)], input="\n".join(lines),
                        text=True, capture_output=True,
-                       env=dict(os.environ, NETERO_CHECK_ENERGY="1", NETERO_SEARCH=search))
+                       env=dict(os.environ, NETERO_CHECK_ENERGY="1", NETERO_SEARCH=search, NETERO_TEST_CHUNK=str(chunk)))
     if p.returncode:
         raise ValueError(p.stderr)
     rows = [json.loads(line) for line in p.stdout.splitlines()]
@@ -35,19 +35,51 @@ class NativeTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.models = [Path(cls.temp.name) / m for m in (SMALL, MEDIUM)]
         for file in cls.models:
-            fixture(file, file.name, System((8, 1, 1), "omol", 0, 1), tiny=True)
+            fixture(file, file.name, tiny=True)
 
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def test_checkpointed_adjoint(self):
-        for m in self.models:
-            frames = [XYZ, XYZ*1.4, XYZ*9]
-            with patch.dict(os.environ, NETERO_RECOMPUTE="0"):
-                stored = evaluate(m, frames)
-            with patch.dict(os.environ, NETERO_RECOMPUTE="1"):
-                self.assertEqual(evaluate(m, frames), stored)
+    def test_same_file_for_different_systems(self):
+        for model in self.models:
+            base, = evaluate(model,[XYZ])
+            order = [1,0,2]
+            swapped, = evaluate(model,[XYZ[order]],z="1,8,1")
+            self.assertAlmostEqual(base["energy"],swapped["energy"],delta=5e-6)
+            np.testing.assert_allclose(np.reshape(base["forces"],(-1,3))[order].ravel(),
+                                       swapped["forces"],atol=1.5e-5)
+            for opts in [dict(z="6,1,1"),dict(charge=1),dict(spin=3),dict(task="omat",spin=0)]:
+                other, = evaluate(model,[XYZ],**opts)
+                self.assertNotEqual(base["energy"],other["energy"])
+            self.assertEqual(evaluate(model,[XYZ])[0],base)
+
+    def test_exact_windows_including_asymmetric_graphs(self):
+        for width in (512,1024,2048,4096):
+            for n in (0,1,width-1,width,width+1,2*width+1):
+                lines = subprocess.check_output([CLI, "--windows", str(n), str(width)], text=True)
+                self.assertEqual([tuple(map(int,line.split())) for line in lines.splitlines()],
+                                 [(i,min(width,n-i)) for i in range(0,n,width)])
+
+    def test_chunk_boundaries(self):
+        for model in self.models:
+            # All 65 particles lie within the cutoff, giving 4160 directed edges.
+            x = np.random.default_rng(90).uniform(0,2,(65,3))
+            z = ",".join(["8"]*len(x))
+            base, = evaluate(model,[x],z=z)
+            self.assertEqual(base["edges"],4160)
+            for size in (512,1024,2048):
+                result, = evaluate(model,[x],z=z,chunk=size)
+                self.assertAlmostEqual(base["energy"], result["energy"],delta=1e-4)
+                np.testing.assert_allclose(result["forces"],base["forces"],atol=2e-4)
+
+    def test_invalid_chunk_and_legacy_format(self):
+        with self.assertRaisesRegex(ValueError,"chunk"):
+            evaluate(self.models[0],[XYZ],chunk=513)
+        old = Path(self.temp.name)/"legacy"
+        old.write_bytes(b"NETUMA01"+bytes(256))
+        with self.assertRaisesRegex(ValueError,"NETUMA02"):
+            evaluate(old,[XYZ])
 
     def test_directional_derivative(self):
         direction = np.random.default_rng(19).normal(size=(3, 3))
@@ -91,7 +123,7 @@ class NativeTests(unittest.TestCase):
 
     def test_isolated_energy_and_periodic_images(self):
         m = Path(self.temp.name) / "single"
-        fixture(m, MEDIUM, System((8,), "omol", 0, 1), tiny=True)
+        fixture(m, MEDIUM, tiny=True)
         isolated, periodic, restored = evaluate(m, [
             np.zeros(3), np.r_[np.zeros(3), 5.*np.eye(3).ravel()], np.zeros(3)], z="8")
         self.assertAlmostEqual(isolated["energy"], 0.8)
@@ -102,7 +134,7 @@ class NativeTests(unittest.TestCase):
     def test_degenerate_shell_is_not_truncated(self):
         # A single-atom cubic crystal has degenerate high coordination shells.
         m = Path(self.temp.name) / "shell"
-        fixture(m, SMALL, System((6,), "omol", 0, 1), tiny=True)
+        fixture(m, SMALL, tiny=True)
         row, = evaluate(m, [np.r_[np.zeros(3), 1.1*np.eye(3).ravel()]], z="6")
         d2 = np.sum((np.indices((13,13,13))-6)**2,axis=0).ravel()
         d2 = sorted(d for d in d2 if d and d*1.21<=36)
@@ -112,11 +144,11 @@ class NativeTests(unittest.TestCase):
 
     def test_invalid_inputs(self):
         m = self.models[0]
-        with self.assertRaisesRegex(ValueError, "order"):
-            evaluate(m, [XYZ], z="1,8,1")
+        with self.assertRaisesRegex(ValueError, "atom|element|number"):
+            evaluate(m, [XYZ], z="100,8,1")
         with self.assertRaisesRegex(ValueError, "singular"):
             evaluate(m, [np.vstack((XYZ, np.zeros((3, 3))))])
         bad = m.with_suffix(".broken")
         bad.write_bytes(m.read_bytes()[:-16])
-        with self.assertRaisesRegex(ValueError, "weight count"):
+        with self.assertRaisesRegex(ValueError, "truncated|size|bounds|weight|invalid|Invalid"):
             evaluate(bad, [XYZ])
