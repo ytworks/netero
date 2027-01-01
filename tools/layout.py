@@ -85,6 +85,8 @@ def estimate(model, atoms, edges, chunk_size=4096, capacity=None):
         capacity = atoms * atoms
     if type(edges) is not int or edges < 0 or type(capacity) is not int or capacity < max(1, edges):
         raise ValueError("Expected 0 <= edges <= capacity. Supply --capacity for multiple periodic images.")
+    if capacity > 2**31-1:
+        raise ValueError("CUDA physical edge reserve exceeds 32-bit indices")
     width = min(chunk_size, _aligned(capacity, 16))
     windows = (edges + width - 1) // width
     padded = windows * width
@@ -97,7 +99,7 @@ def estimate(model, atoms, edges, chunk_size=4096, capacity=None):
     return dict(
         model=model, atoms=atoms, edges=edges, capacity=capacity,
         chunk_size=chunk_size, width=width, active_chunks=windows, padded_edges=padded,
-        bytes=_workspace(shape, atoms, width, edges),
+        bytes=dict(**_workspace(shape, atoms, width, edges), reserved_neighbor_lists=44*capacity),
         dense_flops_per_item=rates,
         dense_flops=dict(forward=forward, adjoint=forward, recompute=recompute, force_call=force),
         padded_force_flops=force + 3 * (padded-edges) * rates["edge_forward"],
@@ -129,15 +131,16 @@ def main():
         print(json.dumps(rows, indent=2))
         return
     print(f"ML atoms {args.atoms}, directed edges {args.edges}, capacity {rows[0]['capacity']}")
-    print("Static dense GFLOP per force call and FP32 scratch MiB (excludes weights and search)")
-    print("model          K  width   forward   adjoint    replay    useful    padded     nodes     chunk     arena    jets")
+    print("Static dense GFLOP per force call and scratch MiB (excludes weights and library workspaces)")
+    print("model          K  width   forward   adjoint    replay    useful    padded     nodes     chunk     arena    jets     lists")
     for row in rows:
         sizes = row["bytes"]
         work = row["dense_flops"]
         print(f"{row['model']:<11} {row['chunk_size']:4d} {row['width']:6d} "
               + " ".join(f"{work[k]/1e9:9.3f}" for k in ("forward", "adjoint", "recompute", "force_call"))
               + f" {row['padded_force_flops']/1e9:9.3f} "
-              + " ".join(f"{sizes[k]/2**20:9.3f}" for k in ("nodes", "chunk", "arena", "rotation_jets")))
+              + " ".join(f"{sizes[k]/2**20:9.3f}" for k in (
+                  "nodes", "chunk", "arena", "rotation_jets", "reserved_neighbor_lists")))
 
 
 if __name__ == "__main__":

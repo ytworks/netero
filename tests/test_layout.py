@@ -33,6 +33,11 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(sizes["rotation_jets"], 16*4096*rotation)
             self.assertEqual(sizes["edge_derivatives"], 12*4096)
             self.assertEqual(sizes["active_edges"], 24*50_000)
+            self.assertEqual(sizes["reserved_neighbor_lists"], (20+24)*500**2)
+
+    def test_capacity_is_a_checked_device_index(self):
+        with self.assertRaisesRegex(ValueError, "32-bit"):
+            estimate("uma-s-1p2p1", 46_341, 1)
 
     def test_tail_changes_dense_work_without_growing_scratch(self):
         for chunk in (512, 1024, 2048, 4096):

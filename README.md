@@ -1,8 +1,15 @@
 # netero
 
 UMA-S と UMA-M のエネルギーと力を OpenMM のネイティブ Force として計算する。
-対象は `uma-s-1p2p1` と `uma-m-1p1`。固定した組成、タスク、電荷とスピン多重度から
-モデルを変換し、通常の `Simulation.step()` で全系・部分系の軌道を進める。
+対象は `uma-s-1p2p1` と `uma-m-1p1`。チェックポイントごとに一度だけ変換し、
+原子数や組成が違う系でも同じファイルを使う。Context の初期化時に組成、
+タスク、電荷とスピン多重度に応じて MoLE を統合する。通常の
+`Simulation.step()` で全系・部分系の軌道を進められる。
+
+**旧ドラフトからの移行**　元のチェックポイントを [NETUMA02 に変換](docs/model.md)
+し、System XML も再作成する。NETUMA01 と旧 XML は読み込めない。
+正式な数値検収は FP32 で行う。明示的な TF32 は参考測定に限り、
+単一軌道の 100 倍は性能目標とする。
 
 **レビュー段階。** 固定乱数重みでの CPU 照合と SM120 オフラインビルドの記録は
 [オーナーレビュー資料](OWNER_REVIEW.md) にある。実重み、実系、GPU の数値と速度は未確認。
@@ -28,13 +35,15 @@ make gpu-plan
 `make build-cpu` は単体検算用 C++ 実行ファイルと CPU wheel をビルドし、
 その仮想環境に wheel をインストールする。`make test-cpu` は両モデルの縮小構成と
 Reference MD を実行する。`make test-full-cpu` は通常の幅と層数で固定乱数重みを使い、
-辺の中間値を再計算する。どちらも開発試験用で、重みの再配布は含まない。
+辺の中間値を再計算する。S と M のモデルファイルだけで合計約 6.3 GiB を使う。
+どちらも開発試験用で、重みの再配布は含まない。
 `make gpu-plan` は試験名と判定条件を JSON で出力する。
 
 | 作業 | 手順 |
 | --- | --- |
 | 水二量体と溶媒で動かす、既存コードに組み込む | [例と Python API](examples/README.md) |
 | 許諾済み重みの変換、公式 CPU 予測と各層の検算 | [モデル・数値基準](docs/model.md) |
+| 辺のチャンク幅、計算量、作業メモリを比較する | [静的見積もりと算出根拠](docs/layout.md) |
 | SM120 と ytworks 版のビルド | [下記のオフライン手順](#sm120-オフラインビルド) と [cuPotential](docs/cupotential.md) |
 | 検収の対象と承認条件を読む | [GPU 試験](docs/gpu-tests.md) と [全 ID](docs/gpu-plan.json) |
 | 入力を固定し速度と数値差を集計する | [比較手順](docs/benchmark.md) |
@@ -64,7 +73,8 @@ make build-offline
 既に同じ Toolkit がある場合はそのルートを指定して取得を省く。CMake の CUDA
 言語判定を使わず、nvcc に `compute_120` と `sm_120` を指定する。
 `build/offline/` に CUDA を含む wheel、ソースとファイルのハッシュ、依存情報、
-cuobjdump の結果を残す。ビルド専用の部分的 Toolkit は実行環境と区別する。
+ptxas と cuobjdump を突き合わせた `resources.json` を残す。
+ビルド専用の部分的 Toolkit は実行環境と区別する。
 改造版を併用する場合は同じ OpenMM ABI で [ソースから作る](docs/cupotential.md)。
 
 開発ルールは [CLAUDE.md](CLAUDE.md) と [AGENTS.md](AGENTS.md)、
