@@ -96,6 +96,17 @@ def environment(hw):
     )
 
 
+def live_calculator(cls, *args, **kwargs):
+    """Keep benchmark callbacks live without an extra copy of all model tensors."""
+    class LiveCalculator(cls):
+        def __reduce_ex__(self, protocol):
+            # OpenMM eagerly tries to pickle a PythonForce for XML output.
+            # This benchmark saves states, never the PythonForce itself.
+            raise TypeError("The benchmark calculator is local to this process")
+
+    return LiveCalculator(*args, **kwargs)
+
+
 def ase_potential(cfg, load_model):
     """Use the same official model, reference tables and ASE adapter on either platform."""
     import yaml
@@ -117,7 +128,8 @@ def ase_potential(cfg, load_model):
     if model.inference_settings.tf32:
         raise ValueError("Unexpected lower precision in the source model")
     info = dict(charge=cfg["charge"], spin=cfg["spin"])
-    return Registered("ase"), dict(calculator=FAIRChemCalculator(model, task_name=cfg["task"]), info=info)
+    calculator = live_calculator(FAIRChemCalculator, model, task_name=cfg["task"])
+    return Registered("ase"), dict(calculator=calculator, info=info)
 
 
 def build_system(cfg, baseline, potential, options):

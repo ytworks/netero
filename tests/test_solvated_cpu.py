@@ -23,6 +23,16 @@ def settings():
 
 
 class SolvatedCPUTests(unittest.TestCase):
+    def test_example_refuses_cuda_before_loading_openmm_or_inputs(self):
+        from examples.solvated import main
+
+        argv = ["solvated.py", "--case", "complex", "--platform", "CUDA",
+                "--checkpoint", "missing.numa", "--mm-backend", "cupotential"]
+        with patch.dict("os.environ", {}, clear=True), patch.object(sys, "argv", argv), \
+                patch.dict(sys.modules, {"openmm": None, "openmm_uma": None}):
+            with self.assertRaisesRegex(RuntimeError, "GPU disabled pending"):
+                main()
+
     def test_import_is_compute_free(self):
         # A standalone import must leave plugin isolation and cpu_torch() possible.
         subprocess.run([sys.executable, "-S", "-c", """

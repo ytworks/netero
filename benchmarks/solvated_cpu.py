@@ -93,6 +93,7 @@ def _worker(cfg, case, out, core):
 
 
 def _run(cfg, case, out, torch):
+    import resource
     import numpy as np
     from openmm import app, Platform, unit
     from openmm_uma import MLPotential, UmaForce
@@ -100,6 +101,7 @@ def _run(cfg, case, out, torch):
     if Platform.getOpenMMVersion() != "8.6.1" or importlib.metadata.version("openmmml") != "1.9":
         raise RuntimeError("Require OpenMM 8.6.1 and OpenMM-ML 1.9")
     baseline = case == "A"
+    print(f"{case}: initializing {cfg['model']} for {cfg['case']}", flush=True)
     start = time.perf_counter()
     if baseline:
         potential, options = _official(cfg, torch)
@@ -123,6 +125,7 @@ def _run(cfg, case, out, torch):
             velocities = a["velocities"] * speed
     set_state(sim, cfg, positions, velocities)
     init_s = time.perf_counter() - start
+    print(f"{case}: initialization took {init_s:.3f} s", flush=True)
 
     start = time.perf_counter()
     initial = ctx.getState(getPositions=True, getVelocities=True)
@@ -147,6 +150,7 @@ def _run(cfg, case, out, torch):
         (out / f"rejected-{case}.json").write_text(json.dumps(checks, indent=2))
         raise
 
+    print(f"{case}: snapshot accepted, starting continuous MD", flush=True)
     timing = measure(sim, cfg["fs"])
     final = ctx.getState(getPositions=True, getVelocities=True)
     if (sim.currentStep != WARMUP + STEPS * REPEATS
@@ -157,6 +161,7 @@ def _run(cfg, case, out, torch):
     if not baseline:
         force, = (UmaForce.cast(f) for f in system.getForces() if UmaForce.isinstance(f))
     result = dict(atoms=system.getNumParticles(), constraints=system.getNumConstraints(),
+                  peak_cpu_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
                   initial_sha256=initial_sha, errors=errors, init_s=init_s, snapshot_s=snapshot_s,
                   **native_snapshot(force, ctx), **timing)
     (out / f"{case}.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

@@ -27,6 +27,31 @@ INPUTS = Path(os.getenv("NETERO_SOLVATED_INPUTS", "build/solvated"))
 
 
 class InputTests(unittest.TestCase):
+    def test_benchmark_callback_excludes_model_from_pickle(self):
+        from ase.calculators.emt import EMT
+        from openmmml import MLPotential
+        from benchmarks.runner import live_calculator
+
+        # Exercise real ASE and OpenMM serialization with a small, picklable model.
+        class Payload:
+            visited = False
+
+            def __reduce__(self):
+                self.visited = True
+                return (int, (0,))
+
+        top = app.PDBFile("examples/water.pdb")
+        calculator = live_calculator(EMT)
+        calculator.payload = Payload()
+        system = MLPotential("ase").createSystem(top.topology, calculator=calculator)
+        self.assertFalse(calculator.payload.visited)
+        ctx = mm.Context(system, mm.VerletIntegrator(0.0001), mm.Platform.getPlatformByName("Reference"))
+        ctx.setPositions(top.positions)
+        state = ctx.getState(getEnergy=True, getForces=True)
+        self.assertTrue(np.isfinite(state.getPotentialEnergy().value_in_unit(unit.kilojoules_per_mole)))
+        forces = state.getForces(asNumpy=True).value_in_unit(unit.kilojoules_per_mole/unit.nanometer)
+        self.assertTrue(np.all(np.isfinite(forces)))
+
     def test_require_periodic_exceptions_and_neutral_mm_environment(self):
         from examples.simulation import water_input
         from examples.solvated import _check_solvent

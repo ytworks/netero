@@ -5,6 +5,7 @@ on:
       - ".github/workflows/solvated.yml"
       - "benchmarks/solvated_cpu.py"
       - "benchmarks/prepare_solvated.py"
+      - "benchmarks/runner.py"
       - "examples/solvated.py"
       - "examples/data/5yj8/**"
       - "tools/solvated.py"
@@ -13,7 +14,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: solvated-cpu-${{ github.ref }}
+  group: solvated-cpu-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   reference:
