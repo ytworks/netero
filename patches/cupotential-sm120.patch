@@ -1,0 +1,164 @@
+--- a/plugins/openmm/run_build
++++ b/plugins/openmm/run_build
+@@ -19,6 +19,7 @@
+ fi
+
+-OPENMM=/opt/openmm
+-OPENMM_VERSION=$("$OPENMM/bin/python" -c 'import openmm.version; print(openmm.version.short_version)')
++OPENMM="${OPENMM_PREFIX:?}"
++# CMake verifies the linked OpenMM core. No Python import of CUDA plugins.
++OPENMM_VERSION="${CUPO_OPENMM_VERSION:?}"
+ if [[ "$OPENMM_VERSION" != "${CUPO_OPENMM_VERSION:-$OPENMM_VERSION}" ]]; then
+     echo "Requested OpenMM $CUPO_OPENMM_VERSION but $OPENMM contains $OPENMM_VERSION" >&2
+@@ -90,4 +91,7 @@
+ cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" \
+     -DCMAKE_BUILD_TYPE=Release \
++    -DPython3_ROOT_DIR="$PYTHON_ROOT" \
++    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
++    -DCMAKE_CUDA_COMPILER_FORCED=ON \
+     -DNV_OPENMM_EXPECTED_VERSION="$OPENMM_VERSION" \
+     -DOPENMM_INCLUDE_DIR="$OPENMM/include" \
+@@ -96,5 +100,5 @@
+     -DOPENMM_EXTRA_INCLUDE_DIRS="$OPENMM/include/openmm/cuda" \
+     -DCUPO_RUNTIME_DIR="$CUPO_RUNTIME_DIR" \
+-    -DSWIG_EXECUTABLE="$OPENMM/bin/swig" \
++    -DSWIG_EXECUTABLE="$SWIG_EXECUTABLE" \
+     "${CMAKE_ARGS[@]}"
+
+--- a/plugins/openmm/cpp/platforms/cuda/CMakeLists.txt
++++ b/plugins/openmm/cpp/platforms/cuda/CMakeLists.txt
+@@ -14,4 +14,8 @@
+ # Enable native CUDA compilation so .cu files are compiled by nvcc.
+ # This call is scoped to the project (not just this subdirectory).
++# Native architecture selection may run CMakeCUDACompilerABI on the host.
++if(NOT CMAKE_CUDA_COMPILER_FORCED OR NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120")
++    message(FATAL_ERROR "Use the offline netero SM120 build")
++endif()
+ enable_language(CUDA)
+ string(APPEND CMAKE_CUDA_FLAGS " --threads=0")
+@@ -101,15 +105,7 @@
+     INSTALL_RPATH_USE_LINK_PATH FALSE)
+
+-# Match OpenMM's JIT path, which compiles every kernel with --use_fast_math
+-# (CudaContext defaultOptimizationOptions). Without it the AOT integrator kernels
+-# use IEEE-precise div/sqrt and lose ~2-3% on div/sqrt-heavy SETTLE/SHAKE (single)
+-# vs the JIT reference. But we override --ftz=false: fast-math bundles --ftz=true
+-# (flush denormals), which perturbs the df64/fltflt error-free-transform codegen
+-# and costs mixed precision ~2.5% across ALL fltflt kernels (even div/sqrt-free
+-# Part1). With ftz=false, single keeps the approximate-div/sqrt + fast-transcendental
+-# win and mixed is back to precise-level (Part2 even gains from the fast RNG
+-# transcendentals). CUDA-only (the .cpp sources would reject the flags).
++# Preserve IEEE division and square root for the reviewed build.
+ target_compile_options(${SHARED_TARGET} PRIVATE
+-    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;--ftz=false>)
++    $<$<COMPILE_LANGUAGE:CUDA>:--prec-div=true;--prec-sqrt=true;--ftz=false>)
+
+ IF(OPENMM_NVIDIA_STANDALONE)
+--- a/plugins/openmm/cpp/openmmapi/include/nvopenmm/NonbondedForce.h
++++ b/plugins/openmm/cpp/openmmapi/include/nvopenmm/NonbondedForce.h
+@@ -406,4 +406,7 @@
+                                double sigma, double epsilon);
+     void updateParametersInContext(OpenMM::Context& context);
++    long long getEvaluationCount(OpenMM::Context& context);
++    long long getGraphCaptureCount(OpenMM::Context& context);
++    long long getGraphReplayCount(OpenMM::Context& context);
+
+     // ---- Simulation parameters ----
+--- a/plugins/openmm/cpp/swig/NvPlugin.i
++++ b/plugins/openmm/cpp/swig/NvPlugin.i
+@@ -498,4 +498,7 @@
+     void setParticleParameters(int index, double charge, double sigma, double epsilon);
+     void updateParametersInContext(OpenMM::Context& context);
++    long long getEvaluationCount(OpenMM::Context& context);
++    long long getGraphCaptureCount(OpenMM::Context& context);
++    long long getGraphReplayCount(OpenMM::Context& context);
+
+     NonbondedMethod getNonbondedMethod() const;
+--- a/plugins/openmm/cpp/openmmapi/include/nvopenmm/internal/NonbondedForceImpl.h
++++ b/plugins/openmm/cpp/openmmapi/include/nvopenmm/internal/NonbondedForceImpl.h
+@@ -40,4 +40,7 @@
+
+     void updateParametersInContext(OpenMM::ContextImpl& context);
++    long long getEvaluationCount();
++    long long getGraphCaptureCount();
++    long long getGraphReplayCount();
+
+     /** Validate the supported cutoff expression contract before copying or use. */
+--- a/plugins/openmm/cpp/openmmapi/include/nvopenmm/Kernels.h
++++ b/plugins/openmm/cpp/openmmapi/include/nvopenmm/Kernels.h
+@@ -96,4 +96,7 @@
+      */
+     virtual void copyParametersToContext(OpenMM::ContextImpl& context, const NonbondedForce& force) = 0;
++    virtual long long getEvaluationCount() const = 0;
++    virtual long long getGraphCaptureCount() const = 0;
++    virtual long long getGraphReplayCount() const = 0;
+
+ };
+--- a/plugins/openmm/cpp/openmmapi/src/NonbondedForce.cpp
++++ b/plugins/openmm/cpp/openmmapi/src/NonbondedForce.cpp
+@@ -135,4 +135,16 @@
+     particles[index].sigma   = sigma;
+     particles[index].epsilon = epsilon;
++}
++
++long long NonbondedForce::getEvaluationCount(OpenMM::Context& context) {
++    return dynamic_cast<NonbondedForceImpl&>(getImplInContext(context)).getEvaluationCount();
++}
++
++long long NonbondedForce::getGraphCaptureCount(OpenMM::Context& context) {
++    return dynamic_cast<NonbondedForceImpl&>(getImplInContext(context)).getGraphCaptureCount();
++}
++
++long long NonbondedForce::getGraphReplayCount(OpenMM::Context& context) {
++    return dynamic_cast<NonbondedForceImpl&>(getImplInContext(context)).getGraphReplayCount();
+ }
+
+--- a/plugins/openmm/cpp/openmmapi/src/NonbondedForceImpl.cpp
++++ b/plugins/openmm/cpp/openmmapi/src/NonbondedForceImpl.cpp
+@@ -283,4 +283,16 @@
+ }
+
++long long NonbondedForceImpl::getEvaluationCount() {
++    return kernel.getAs<CalcNonbondedForceKernel>().getEvaluationCount();
++}
++
++long long NonbondedForceImpl::getGraphCaptureCount() {
++    return kernel.getAs<CalcNonbondedForceKernel>().getGraphCaptureCount();
++}
++
++long long NonbondedForceImpl::getGraphReplayCount() {
++    return kernel.getAs<CalcNonbondedForceKernel>().getGraphReplayCount();
++}
++
+ void NonbondedForceImpl::updateParametersInContext(OpenMM::ContextImpl& context) {
+     if (owner.getPairMode() == NonbondedForce::Custom)
+--- a/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.hpp
++++ b/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.hpp
+@@ -52,4 +52,7 @@
+     double execute(OpenMM::ContextImpl& context, bool includeForces, bool includeEnergy);
+     void copyParametersToContext(OpenMM::ContextImpl& context, const NonbondedForce& force);
++    long long getEvaluationCount() const override { return evaluations_; }
++    long long getGraphCaptureCount() const override { return debug_graph_capture_count; }
++    long long getGraphReplayCount() const override { return graph_replays_; }
+
+     /**
+@@ -247,4 +250,5 @@
+     bool box_upload_pending_ = false;
+
++    long long evaluations_ = 0, graph_replays_ = 0;
+     long debug_graph_capture_count = 0;      // (re)captures so far; asserted by the NPT test
+     bool debug_graph_trace_ = false;          // CUPO_PLUGIN_GRAPH_TRACE=1
+--- a/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu
++++ b/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu
+@@ -1261,4 +1261,5 @@
+     runStep(posq, force, cu.getNumAtoms(), cu.getPaddedNumAtoms(),
+             box, includeEnergy, includeForces, stream);
++    ++evaluations_;
+
+     // Deliberately does NOT read the energy back here, even when it was asked for.
+@@ -1461,4 +1462,5 @@
+     NV_CUDA_CHECK(cudaStreamWaitEvent(graph_origin, bridge_in_event_, 0));
+     NV_CUDA_CHECK(cudaGraphLaunch(exec, graph_origin));
++    ++graph_replays_;
+     if (bonded_cells_ready_event_)
+         NV_CUDA_CHECK(cudaStreamWaitEvent(stream, bonded_cells_ready_event_, 0));
