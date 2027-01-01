@@ -8,6 +8,11 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
+The owner approved GPU validation of `dec5e3f`. Its official dimer
+comparisons passed on one RTX PRO 6000 Blackwell for both synthetic
+models. The [LJPME repair](docs/plans/2027-01-01-device-ljpme.md) is
+in progress after a stock automatic mesh discrepancy halted qualification.
+
 [Solvated examples](docs/solvated.md) use the same 27-atom 8W9 ligand in
 water (723 atoms) and bound to 5YJ8 (8,959 atoms). Benchmark preparation
 accepts paired checkpoints, optional reference tables and a timestep. New conversion
@@ -17,7 +22,7 @@ comparisons passed the snapshot limits again. Native Reference took
 See the [latest measurements](benchmarks/results/solvated-review.csv).
 
 [Round two](docs/plans/2027-01-01-uma-recovery.md) is implemented in
-[Draft PR #2](https://github.com/ytworks/netero/pull/2) and awaits owner review.
+[Draft PR #2](https://github.com/ytworks/netero/pull/2).
 FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
 XML v2 remain compatible with the previous revision. Each Force can reserve
 up to 256 MiB of extra geometry by default in each Context.
@@ -26,14 +31,19 @@ All 195 CPU checks passed without skips. Both full-width synthetic models
 ran full and mixed Reference MD. The [FAIR-Chem CPU comparisons](tests/uma/cpu-results.json)
 covered 18 cases and two repeatability checks. Both SM120 wheels linked
 offline. See the [kernel resource report](docs/sm120-resources.tsv).
-All 45 GPU tests per model were collected only. Licensed checkpoints,
-production systems and current execution logs are unavailable. CUDA correctness,
-GPU memory consumption and GPU trajectory speed remain unmeasured.
+Licensed checkpoints, production systems and current execution logs are
+unavailable. Neither model is qualified for GPU timing.
 
-No GPU activity, including discovery, until the owner explicitly approves
-the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
+Any revised commit requires fresh approval in chat before a GPU run.
+See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Start device checks and investigate LJPME
+
+Recorded an energy discrepancy in the automatic LJPME comparison. The
+[repair plan](docs/plans/2027-01-01-device-ljpme.md) keeps the original
+reference and tolerances.
 
 ### 2027-01-01 — Complete the solvated example revisions
 
