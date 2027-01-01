@@ -18,13 +18,13 @@ struct Key {
     __device__ bool matches(Key other) const {return x==other.x && y==other.y && z==other.z;}
 };
 __device__ inline Key keyOf(Vec p,float scale) {
-    return {int(floorf(p.x/scale)),int(floorf(p.y/scale)),int(floorf(p.z/scale))};
+    return {binIndex(p.x/scale),binIndex(p.y/scale),binIndex(p.z/scale)};
 }
 // The inverse cell rows bound the fractional displacement of every candidate:
 // |ra.d| <= r |ra| and likewise for b,c. A fractional bin at least this wide
 // needs only its two neighboring bins, including in a tilted unit cell.
 __device__ inline int axisBins(Vec inverse,float radius) {
-    return int(floorf(1.f/(radius*sqrtf(dot(inverse,inverse)))));
+    return binIndex(1.f/(radius*sqrtf(dot(inverse,inverse))));
 }
 __device__ inline Key dimensions(const Cell& c,float radius) {
     if (!c.periodic) return {};
@@ -35,7 +35,7 @@ __device__ inline bool minimumImage(Key bins) {
 }
 __device__ inline int fractionalBin(float u,int n) {
     // Clamp against roundoff at a face. The image translation uses floor(u).
-    return min(n-1,int((u-floorf(u))*n));
+    return min(n-1,binIndex((u-floorf(u))*n));
 }
 __device__ inline Key periodicKey(const Cell& c,Vec p,Key bins) {
     return {fractionalBin(dot(c.ra,p),bins.x),fractionalBin(dot(c.rb,p),bins.y),
@@ -87,7 +87,8 @@ __global__ void checkMove(Search g,const float* xyz) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=g.spec.n) return;
     Vec p=load(xyz+3*i),d=g.base[i]-p;
-    if (!validPosition(p)) atomicCAS(&g.state->invalid,0,int(BadCoordinates));
+    if (!validPosition(p) || !g.state->cell.validImage(p))
+        atomicCAS(&g.state->invalid,0,int(BadCoordinates));
     if (dot(d,d)>=padding*padding/4) atomicExch(&g.state->rebuild,1);
 }
 __global__ void clearGrid(Search g) {
@@ -133,8 +134,8 @@ __global__ void buildCandidates(Search g,const float* xyz) {
             Vec dst=g.base[i]-g.shift[i];
             for (int j=0;j<g.spec.n;++j) if (j!=i) {
                 Vec d=dst-(g.base[j]-g.shift[j]);
-                Vec t=c.shift(int(nearbyintf(dot(c.ra,d))),int(nearbyintf(dot(c.rb,d))),
-                              int(nearbyintf(dot(c.rc,d))));
+                Vec t=c.shift(binIndex(nearbyintf(dot(c.ra,d))),binIndex(nearbyintf(dot(c.rb,d))),
+                              binIndex(nearbyintf(dot(c.rc,d))));
                 g.candidate(xyz,i,j,t+g.shift[i],count);
             }
         }

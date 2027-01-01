@@ -180,6 +180,14 @@ class NativeTests(unittest.TestCase):
         self.assertGreater(expected,300)
         self.assertEqual(row["edges"],expected)
 
+    def test_reject_overflow_before_integer_grid_conversion(self):
+        huge = XYZ.copy()
+        huge[0, 0] = 1e12
+        for frame in (huge, np.vstack((huge, np.eye(3)*20)),
+                      np.vstack((XYZ, np.eye(3)*1e15))):
+            with self.subTest(frame=frame), self.assertRaisesRegex(ValueError, "coordinate|cell"):
+                evaluate(self.models[0], [frame], search="cells")
+
     def test_invalid_inputs(self):
         m = self.models[0]
         with self.assertRaisesRegex(ValueError, "atom|element|number"):

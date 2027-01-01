@@ -28,24 +28,27 @@ struct Neighbors {
         if (!rebuild) return;
         Cell cell;
         if (!cell.init(box.empty()?nullptr:box.data())) throw std::runtime_error("singular cell");
+        for (Vec p:xyz) if (!cell.validImage(p)) throw std::runtime_error("invalid image coordinate");
+        auto extent=[radius](Vec v){
+            float count=ceilf(radius*sqrtf(dot(v,v)));
+            if (!(count<=indexLimit)) throw std::overflow_error("cell image range exceeds 32-bit indices");
+            return int(count);
+        };
+        int nx=extent(cell.ra),ny=extent(cell.rb),nz=extent(cell.rc);
         candidates.clear();
         auto key=[radius](Vec v)->Key {
-            return {int(floorf(v.x/radius)),int(floorf(v.y/radius)),int(floorf(v.z/radius))};
+            return {binIndex(v.x/radius),binIndex(v.y/radius),binIndex(v.z/radius)};
         };
         const char* search=std::getenv("NETERO_SEARCH");
         bool grid=search?std::string(search)=="cells":model.n>=64;
         std::map<Key,std::vector<int>> bins;
-        if (grid) for (int i=0;i<model.n;i++) bins[key(xyz[i])].push_back(i);
         // Wrap by atom, retaining the integer translation even across multiple images.
         std::vector<Vec> shift;
         for (Vec v:xyz) shift.push_back(cell.shift(int(floorf(dot(cell.ra,v))),
             int(floorf(dot(cell.rb,v))),int(floorf(dot(cell.rc,v)))));
-        if (grid && cell.periodic) {
-            bins.clear();
+        if (grid) {
             for (int i=0;i<model.n;i++) bins[key(xyz[i]-shift[i])].push_back(i);
         }
-        auto extent=[radius](Vec v){return int(ceilf(radius*sqrtf(dot(v,v))));};
-        int nx=extent(cell.ra),ny=extent(cell.rb),nz=extent(cell.rc);
         for (int dst=0;dst<model.n;dst++)
         for (int x=-nx;x<=nx;x++) for (int y=-ny;y<=ny;y++) for (int z=-nz;z<=nz;z++) {
             Vec t=cell.shift(x,y,z)+shift[dst];
@@ -217,7 +220,7 @@ struct Engine::Impl {
         stats={};
         for (int i=0;i<n;i++) {
             xyz[i]={float(pos[3*i]),float(pos[3*i+1]),float(pos[3*i+2])};
-            if (!std::isfinite(dot(xyz[i],xyz[i]))) throw std::runtime_error("nonfinite coordinate");
+            if (!validPosition(xyz[i])) throw std::runtime_error("invalid UMA coordinate");
         }
         if (!pbc && model.isolatedLookup) {
             if (!model.isolatedAvailable) throw std::runtime_error("isolated atom reference unavailable");

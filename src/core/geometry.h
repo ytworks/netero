@@ -15,6 +15,17 @@ UMA_HD float dot(Vec a,Vec b){return a.x*b.x+a.y*b.y+a.z*b.z;}
 UMA_HD Vec cross(Vec a,Vec b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 UMA_HD Vec unit(Vec a){return (1.0f/sqrtf(dot(a,a)))*a;}
 UMA_HD Vec load(const float* a) {return {a[0],a[1],a[2]};}
+// This is the last FP32 integer below 2^31. Leave room for the adjacent
+// bin on either side, and reject NaNs before any floating-to-int conversion.
+constexpr float indexLimit=2147483520.f;
+UMA_HD bool validPosition(Vec p) {
+    return fabsf(p.x)<=indexLimit && fabsf(p.y)<=indexLimit && fabsf(p.z)<=indexLimit;
+}
+// Coalescing very distant bins is safe: candidates still pass a distance
+// check. Image translations, in contrast, must be representable exactly.
+UMA_HD int binIndex(float x) {
+    return int(floorf(fmaxf(-indexLimit,fminf(indexLimit,x))));
+}
 struct Image {int src,dst; Vec shift;};
 struct Edge {int src,dst; Vec u; float d;};
 struct Cell {
@@ -25,9 +36,13 @@ struct Cell {
         if (!periodic) {a=b=c=ra=rb=rc=Vec{}; return true;}
         a=load(box); b=load(box+3); c=load(box+6);
         float v=dot(a,cross(b,c));
-        if (!(v>1e-10f)) return false;
+        if (!(v>1e-10f && v<=3.402823466e38f)) return false;
         ra=(1/v)*cross(b,c); rb=(1/v)*cross(c,a); rc=(1/v)*cross(a,b);
-        return true;
+        return validPosition(a) && validPosition(b) && validPosition(c)
+            && validPosition(ra) && validPosition(rb) && validPosition(rc);
+    }
+    UMA_HD bool validImage(Vec p) const {
+        return !periodic || validPosition({dot(ra,p),dot(rb,p),dot(rc,p)});
     }
     UMA_HD Vec shift(int x,int y,int z) const {return float(x)*a+float(y)*b+float(z)*c;}
 };
