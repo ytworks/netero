@@ -306,6 +306,24 @@ class SolvatedManifestTests(unittest.TestCase):
                 prepare(INPUTS, model, out, atom_refs=atom, form_refs=form)
             self.assertFalse(out.exists())
 
+    def test_swapped_table_roles_are_rejected_when_recorded(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = Path(root)
+            atom, form = model / "atom.yaml", model / "form.yaml"
+            atom.write_text("omol: {}\n")
+            form.write_text("refs: {}\n")
+            self.write_pair(model / "fixture.pt", model / "model.numa", refs=(atom, form))
+            sidecar = model / "model.numa.json"
+            meta = json.loads(sidecar.read_text())
+            meta["provenance"]["reference_roles"] = {"atom_refs": atom.name, "form_refs": form.name}
+            sidecar.write_text(json.dumps(meta))
+            out = model / "cases"
+            with self.assertRaisesRegex(ValueError, "roles"):
+                prepare(INPUTS, model, out, atom_refs=form, form_refs=atom)
+            self.assertFalse(out.exists())
+            prepare(INPUTS, model, out, atom_refs=atom, form_refs=form)
+            self.assertEqual(load(out / "ligand.json")["settings"]["atom_refs"]["sha256"], sha(atom))
+
     def test_second_case_failure_does_not_write_first(self):
         with tempfile.TemporaryDirectory() as root:
             model = Path(root)

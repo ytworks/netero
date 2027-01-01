@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from . import check_reference_roles
 from .lower import MEDIUM, SHAPES, SOURCE, TASKS, digest, layer_names
 from .reference import load_system
 
@@ -56,6 +57,7 @@ def compare(exe, model, reference, limits):
             meta["source"] != SOURCE or manifest["provenance"]["checkpoint_sha256"] != meta["checkpoint_sha256"]
             or manifest["provenance"]["reference_tables"] != meta["tables"]):
         raise ValueError("model/reference/manifest version mismatch")
+    check_reference_roles(manifest["provenance"], meta.get("reference_roles"))
     family = manifest["model"]["model"]
     system.validate(family)
     outputs = layer_names(SHAPES[family])

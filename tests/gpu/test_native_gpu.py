@@ -124,7 +124,7 @@ def _diagnostics(force, ctx):
 
 def test_official_ef(record_property):
     env = _approved()
-    from tools.uma import SOURCE
+    from tools.uma import SOURCE, check_reference_roles
 
     np = env.np
     manifest = json.loads(Path(str(env.potential.checkpoint) + ".json").read_text())
@@ -135,6 +135,7 @@ def test_official_ef(record_property):
         assert meta["source"] == manifest["source"] == SOURCE
         assert meta["checkpoint_sha256"] == manifest["provenance"]["checkpoint_sha256"]
         assert meta["tables"] == manifest["provenance"]["reference_tables"]
+        check_reference_roles(manifest["provenance"], meta.get("reference_roles"))
         assert env.potential.sha256 == manifest["sha256"]
         frame = meta["frame"]
         assert manifest["format"] == "NETUMA02" and "system" not in manifest

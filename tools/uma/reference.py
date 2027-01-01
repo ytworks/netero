@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from . import reference_table_hashes
+from . import reference_table_roles
 from .checkpoint import cpu_torch
 from .convert import add_checkpoint_args, verify
 from .lower import SOURCE, System, digest
@@ -29,7 +29,7 @@ def load_system(frame):
 
 def capture(checkpoint, sha256, frame, out, *, seed=41, fp64=False, atom_refs=None, form_refs=None):
     verify(checkpoint, sha256)
-    tables = reference_table_hashes((p, digest(p)) for p in (atom_refs, form_refs) if p)
+    roles = reference_table_roles(atom_refs, form_refs)
     system, xyz, cell = load_system(frame)
     torch = cpu_torch()
     import yaml
@@ -96,7 +96,9 @@ def capture(checkpoint, sha256, frame, out, *, seed=41, fp64=False, atom_refs=No
         raise ValueError("nonfinite reference output")
     metadata = dict(frame=frame, checkpoint_sha256=sha256, source=SOURCE, seed=seed, mode=mode,
                     torch_version=torch.__version__, device="cpu", energy_unit="eV", force_unit="eV/A",
-                    tables=tables)
+                    tables={p.name: digest(p) for p in (atom_refs, form_refs) if p})
+    if roles:
+        metadata["reference_roles"] = roles
     out.parent.mkdir(exist_ok=True, parents=True)
     np.savez(out, metadata=json.dumps(metadata, allow_nan=False), **values)
 

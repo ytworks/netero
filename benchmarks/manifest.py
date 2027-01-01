@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from tools.uma import SOURCE, reference_table_hashes
+from tools.uma import SOURCE, check_reference_roles, reference_table_roles
 
 
 def sha(path):
@@ -84,11 +84,11 @@ def freeze(settings, base=Path(".")):
         source=details["source"],
     )
     # Match the filename used at conversion, including for symlinks to cached blobs.
-    tables = reference_table_hashes(
-        (settings[key], config[key]["sha256"]) for key in ("atom_refs", "form_refs") if config.get(key)
-    )
+    roles = reference_table_roles(settings.get("atom_refs"), settings.get("form_refs"))
+    tables = {name: config[key]["sha256"] for key, name in roles.items()}
     if tables != details["provenance"].get("reference_tables", {}):
         raise ValueError("Reference tables differ")
+    check_reference_roles(details["provenance"], roles)
     if config.get("integrator_backend", "openmm") not in ("openmm", "cupotential"):
         raise ValueError("Unknown baseline integrator")
     if config.get("ml_atoms") and config["precision"] == "double":
