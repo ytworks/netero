@@ -1,8 +1,9 @@
 # オーナー承認後の GPU 検収
 
-現時点の GPU 判定は全件 **未検証**。実行前にこのチャットでオーナーが
-対象コミットのレビューを通し、GPU 実行を明示する必要がある。
-対象は RTX PRO 6000 Blackwell 1 枚。通常の CI は試験名の収集だけを行う。
+承認版 `dec5e3f` は RTX PRO 6000 Blackwell 1 枚で両モデルの公式二量体照合に合格した。
+LJPME のエネルギー差が許容値を超えたため、**両モデルとも検収未完了**。
+[修正版](plans/2027-01-01-device-ljpme.md)の実機検証には、このチャットで
+新しい HEAD のレビュー通過と GPU 実行の明示承認が必要。通常の CI での GPU 試験は収集だけを行う。
 
 ## 承認前に CPU だけでできる準備
 
@@ -41,30 +42,40 @@ ptxas の報告から判別する。静的検査では実行時の速度や正�
 この確認は検証・ベンチマークと実行例の起動時に行う。配布版の API は Git や
 このリポジトリの承認情報に依存しない。
 
-Linux x86_64 の新しい Python 3.12 環境に [CUDA wheel](../README.md#sm120-オフラインビルド)
-と [ytworks 版](cupotential.md) を導入する。ビルド時の
-`build/offline/provenance.json` もチェックアウト直下の同じ位置に置く。
-比較 A 用には [公式ソース](model.md) を同じ PYTHONPATH に用意する。
-CUDA 13.4.3 の実行ライブラリと、Compute Sanitizer、Nsight Systems、
-Nsight Compute を利用する。ビルド専用環境の空の OPENMM_PLUGIN_DIR を引き継がない。
+共有ホストでは Docker の `--gpus "device=$GPU_UUID"` で対象の UUID 1 件だけを渡す。
+`CUDA_VISIBLE_DEVICES` だけでは NVML や `nvidia-smi` から他の GPU が見えることがある。
+検収コードは見える GPU が 1 枚であることと機種を確認する。
+
+### ネイティブ検収用の環境
+
+Linux x86_64 で CPU 参照生成とは別の Python 3.12 仮想環境を使う。
+[CUDA wheel](../README.md#sm120-オフラインビルド)と同じビルドの
+`build/offline/provenance.json`、[ytworks 版の wheel](cupotential.md) を配置する。
+`CUDA_HOME` は cuBLASLt を含む CUDA 13.4.3 のルートに設定し、Compute Sanitizer も用意する。
+共有ライブラリは CUDA 13.4.3 を PyTorch 付属のものより先に検索する。
 
 ```sh
-# 実機用の専用環境のみ。オーナーの指示後に準備する
-sed '/^torch==/d' tools/uma/requirements-cpu.txt > build/analysis-deps.txt
-python -m pip install -r build/analysis-deps.txt torch==2.13.0 pytest==8.4.2 \
-  nvidia-ml-py==13.620.70 nvtx==0.2.17
-python -m pip install openmm==8.6.1 openmm-cuda-13==8.6.1
-python -m pip install --no-deps https://codeload.github.com/openmm/openmm-ml/tar.gz/fe1a0e6deb2f8e5f696fd4e933b240b102a7598a
-python -m pip install --no-index --no-deps build/offline/openmm_uma-*.whl build/cupo/*-1omm86-*.whl
+python3.12 -m venv build/validation-env
+. build/validation-env/bin/activate
+unset OPENMM_PLUGIN_DIR PYTHONPATH NETERO_SEPARATE_BIAS NETERO_RECOMPUTE
+python -m pip install -r tools/requirements-validation.txt \
+  build/offline/openmm_uma-*.whl build/cupo/*-1omm86-*.whl
 python -m pip check
+export PATH="${CUDA_HOME:?}/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib:$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia/cu13/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-実行用依存の組合せは GPU 未検証。CUDA 13 系でもビルド時より古い共有ライブラリが
-ロードされないよう、実機のライブラリ検索順と環境を記録する。
+[検収環境のロック](../tools/requirements-validation.txt)で NVRTC と nvJitLink は
+13.4.92、cuFFT は 12.4.0.43 に固定する。PyPI 既定の `torch==2.13.0` は
+`cuda-toolkit==13.0.3` を要求し、ytworks 版の依存と競合する。
+[速度比較用の別環境](benchmark.md#代表系の-gpu-比較環境)は検収後に使う。
+
+### モデルごとの検収
 
 手動実行の承認確認を経たうえで `NETERO_GPU_FIXTURE` に `model.numa`、
 `NETERO_GPU_REFERENCE` に `dimer.npz` の絶対パスを設定する。
-次の手順で試験記録をモデルごとに分ける。
+次の手順で試験記録をモデルごとに分ける。再試行時は `OUT` に未作成のディレクトリを
+指定し、前回の記録を残す。
 
 ```sh
 NETERO_GPU_FIXTURE="$PWD/build/dimer/s/model.numa" \
@@ -73,7 +84,6 @@ NETERO_GPU_FIXTURE="$PWD/build/dimer/m/model.numa" \
   NETERO_GPU_REFERENCE="$PWD/build/dimer/m/dimer.npz" make test-gpu MODEL=uma-m-1p1
 ```
 
-検収の実行前に `NETERO_SEPARATE_BIAS` と `NETERO_RECOMPUTE` の外部指定を解除する。
 強制分離や強制再計算が必要な試験では、対象の Context を作る前に試験内で指定する。
 
 `make test-gpu` は最初に `test_official_ef` を単独実行し、公式 CPU 参照との

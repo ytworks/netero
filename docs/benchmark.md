@@ -58,6 +58,36 @@ python -m benchmarks.manifest build/run/settings.json build/run/manifest.json
 現行の推論や積分器をこの手順で再現できない場合は代表系として扱う。
 代表系の結果には本番比の判定を付けない。元の呼び出しを意図的に遅くする設定変更を行わない。
 
+## 代表系の GPU 比較環境
+
+Linux x86_64、Python 3.12 用の[比較用ロック](../tools/requirements-benchmark.txt)を
+[CPU 用ロック](../tools/uma/requirements-cpu.txt)と組み合わせる。PyPI の既定版で
+生じた CUDA 13 の依存競合を避けるため、A の公式推論には PyTorch 2.13.0 の
+cu129 ビルドを選んだ。CUDA 12 のライブラリはこの推論用に併設する。
+OpenMM 8.6.1、独自 UMA、ytworks 版は CUDA 13.4.3 のまま共通とし、
+すべての計測にこの同一環境を使う。既存の運用環境との同一性は未確認。
+
+GPU を渡さない環境で、[検収](gpu-tests.md)と同じ 2 つの wheel を用意する。
+下記はリポジトリ直下から新しいシェルで実行する。
+
+```sh
+python3.12 -m venv build/benchmark-env
+. build/benchmark-env/bin/activate
+sed '/^torch==/d' tools/uma/requirements-cpu.txt > build/benchmark-common.txt
+python -m pip install -r build/benchmark-common.txt -r tools/requirements-benchmark.txt \
+  build/offline/openmm_uma-*.whl build/cupo/*-1omm86-*.whl
+python -m pip check
+python -m pip freeze > build/benchmark.freeze
+python -c 'from benchmarks.validation import native_hashes; print(native_hashes()["wheel_sha256"])'
+```
+
+修正版 `8d82f38` の検収用・比較用環境で、依存チェックと `native_hashes()` の
+136 項目の一致を確認した。実行時には [公式ソース](model.md)のパスを
+`PYTHONPATH` に設定し、`OPENMM_PLUGIN_DIR` の空ディレクトリ設定を解除する。
+CUDA 13.4.3 の `lib64` または `lib` を共有ライブラリ検索の先頭に置く。
+GPU での併用は未検証。承認後はライブラリの読み込み先を確認し、
+数値検収の合格記録と一致する版・入力・機体だけで測定する。
+
 ## 同じ座標で ML と MM を検収する
 
 判定値は [acceptance.json](../acceptance.json) に固定してある。
