@@ -15,7 +15,10 @@ until the owner explicitly clears the reviewed revision in the chat.
 
 The first native CPU build passed five focused tests on deterministic small
 fixtures for both degrees. This covers finite differences, symmetry, cell lists
-and invalid input. Full reference comparison and offline CUDA build are pending.
+and invalid input. Full-width fixtures ran on CPU. The first official comparison workflow failed
+at ASE calculator setup. The correction awaits a rerun. The macOS wheel passed
+ten Reference tests for each small fixture. The SM120 kernels and the pinned
+ytworks integration are ready for offline compilation, with no GPU validation.
 See [PR 2](https://github.com/ytworks/netero/pull/2).
 
 ## Change Log

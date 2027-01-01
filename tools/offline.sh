@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${CUDA_HOME:?provide the verified 13.4.3 toolkit}"
+: "${CUTLASS_ROOT:?provide the pinned CUTLASS checkout}"
+export CUDA_VISIBLE_DEVICES="" NVIDIA_VISIBLE_DEVICES=void
+export PATH="$CUDA_HOME/bin:$PATH"
+export OPENMM_PLUGIN_DIR="$(mktemp -d)"
+trap 'rmdir "$OPENMM_PLUGIN_DIR"' EXIT
+export CMAKE_ARGS="-DNETERO_CUDA=ON -DCUDAToolkit_ROOT=$CUDA_HOME"
+export CMAKE_BUILD_PARALLEL_LEVEL=2
+mkdir -p build/offline
+python -m pip wheel --no-build-isolation --no-deps --no-index . -w build/offline
+python -m zipfile -e build/offline/openmm_uma-*.whl build/offline/unpacked
+lib=build/offline/unpacked/openmm_uma/libOpenMMUmaCUDA.so
+readelf -d "$lib"
+cuobjdump --list-elf "$lib" > build/offline/cubins.txt
+grep -q sm_120 build/offline/cubins.txt
+cuobjdump --dump-resource-usage "$lib" > build/offline/resources.txt
+sha256sum build/offline/*.whl "$lib"
