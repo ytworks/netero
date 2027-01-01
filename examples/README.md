@@ -44,8 +44,21 @@ True とリンク原子の併用時は PME 差し引き用の内側の System �
 中性粒子を補う。既定では ML 内の拘束を除去する。
 `removeConstraints=False` は元の拘束を残す。
 
+MM 領域の仮想サイトは `element=None` のまま入力できる。
+Topology と System に同じ順序で含め、質量をゼロとし、ML 原子の選択範囲や
+リンク結合の端点から除く。分割には Topology のコピーを使い、出力では
+`oldToNew` に従って元素情報を元に戻す。サイトの電荷や位置の定義は MM に残る。
+初期座標には既存の仮想サイトの行も含め、設定後に
+`context.computeVirtualSites()` で位置を更新する。
+
 外部登録名は `openmmml.MLPotential("netero-uma", checkpoint=...)`。
-既存の `ase` は変更しない。XML を復元するプロセスでは最初に
+既存の `ase` は変更しない。OpenMM-ML の登録モデルを直接使う場合、
+元素情報のない MM 仮想サイトを含む分割は
+`openmm_uma.api.split_with_virtual_sites(model, topology, mm_system, ml_atoms, **options)`
+で実行する。これは `returnInfo=True` を既定とする。登録名 `ase` で
+`mlLongRange=True` とリンク原子を併用する場合は、分割直後に
+`openmm_uma.ml.fix_link_pme(info["system"])` も呼ぶ。
+XML を復元するプロセスでは最初に
 `from openmm_uma import UmaForce` を実行し、保存時の絶対パスに
 同じ SHA-256 のモデルを用意する。モデルは XML に埋め込まれない。
 

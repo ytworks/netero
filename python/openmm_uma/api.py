@@ -14,6 +14,52 @@ def _selection(atoms, count):
     return selected
 
 
+def split_with_virtual_sites(potential, topology, system, atoms, *, returnInfo=True, **options):
+    """Run OpenMM-ML 1.9 mechanical embedding with MM-only extra particles.
+
+    Both addLinkAtomSites and the ASE adapter inspect *all* atom elements.
+    Give only the topology copy a marker for MM sites. No marker is allowed
+    in either the ML atom list or the calculation of a link bond length.
+    """
+    from importlib.metadata import version
+
+    if version("openmmml") != "1.9":
+        raise RuntimeError("Mixed UMA requires OpenMM-ML 1.9")
+    if topology.getNumAtoms() != system.getNumParticles():
+        raise ValueError("Topology and MM System particle counts differ")
+    particles = _selection(atoms, topology.getNumAtoms())
+    sites = {atom.index for atom in topology.atoms() if atom.element is None}
+    if sites:
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from openmm import unit
+
+        selected = set(particles)
+        for i in sorted(sites):
+            if (i in selected or not system.isVirtualSite(i)
+                    or system.getParticleMass(i).value_in_unit(unit.dalton) != 0):
+                raise ValueError(f"Elementless particle {i} must be a massless MM virtual site")
+        for a, b in topology.bonds():
+            if ((a.index in sites and b.index in selected)
+                    or (b.index in sites and a.index in selected)):
+                raise ValueError("An elementless MM virtual site cannot be a link bond endpoint")
+        topology = deepcopy(topology)
+        for atom in topology.atoms():
+            if atom.index in sites:
+                atom.element = SimpleNamespace(atomic_number=0)
+
+    info = potential.createMixedSystem(topology, system, particles, embedding="mechanical",
+                                       returnInfo=True, **options)
+    if sites:
+        output = list(info["topology"].atoms())
+        for i in sites:
+            j = info["oldToNew"][i]
+            if not info["system"].isVirtualSite(j) or output[j].element.atomic_number != 0:
+                raise ValueError("MM virtual site was not preserved by mechanical embedding")
+            output[j].element = None
+    return info if returnInfo else info["system"]
+
+
 class MLPotential:
     """A converted, composition-specific UMA checkpoint for native inference."""
 
@@ -79,22 +125,15 @@ class MLPotential:
         if mm_backend == "cupotential":
             from .approval import require_gpu
             require_gpu()
-        from importlib.metadata import version
-
-        if version("openmmml") != "1.9":
-            raise RuntimeError("Mixed UMA requires OpenMM-ML 1.9")
         from openmmml import MLPotential as RegisteredPotential
 
-        if topology.getNumAtoms() != system.getNumParticles():
-            raise ValueError("Topology and MM System particle counts differ")
-        particles = _selection(atoms, topology.getNumAtoms())
         potential = RegisteredPotential("netero-uma", checkpoint=self.checkpoint, _source=self)
         # MechanicalEmbedding clones the original MM system, removes boundary
         # terms and adds caps before calling the registered addForces hook.
         # OpenMM-ML removes internal constraints only after that hook returns.
-        info = potential.createMixedSystem(
-            topology, system, particles, removeConstraints=removeConstraints,
-            forceGroup=forceGroup, embedding="mechanical", returnInfo=True,
+        info = split_with_virtual_sites(
+            potential, topology, system, atoms, removeConstraints=removeConstraints,
+            forceGroup=forceGroup, returnInfo=True,
             task=task, charge=charge, spin=spin, mlLongRange=mlLongRange,
             graph=graph, backend=backend, periodic=periodic, linkAtomDistances=linkAtomDistances)
         if mm_backend == "cupotential":

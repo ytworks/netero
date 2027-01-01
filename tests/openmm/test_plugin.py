@@ -187,6 +187,75 @@ class TestMechanicalEmbedding(unittest.TestCase):
         return self.potential.createMixedSystem(self.top, self.mm, atoms, forceGroup=5,
                                                 **OPTIONS, **options)
 
+    def add_mm_site(self):
+        # Transfer the MM oxygen's charge to a massless three-parent site,
+        # keeping the site out of the selected water molecules.
+        site = self.top.addAtom("M", None, list(self.top.residues())[-1])
+        i = self.mm.addParticle(0)
+        self.assertEqual(site.index, i)
+        self.mm.setVirtualSite(i, mm.ThreeParticleAverageSite(6, 7, 8, 0.8, 0.1, 0.1))
+        nb = nonbonded(self.mm)
+        charge, sigma, epsilon = nb.getParticleParameters(6)
+        nb.setParticleParameters(6, 0, sigma, epsilon)
+        nb.addParticle(charge, 1, 0)
+        for j in (6, 7, 8):
+            nb.addException(i, j, 0, 1, 0)
+        return site
+
+    def test_mm_virtual_site_survives_native_and_ase_split_with_link(self):
+        from ase.calculators.lj import LennardJones
+        from openmmml import MLPotential as RegisteredPotential
+        from openmm_uma.ml import fix_link_pme
+
+        site = self.add_mm_site()
+        source = mm.XmlSerializer.serialize(self.mm)
+        atoms = [0, 1, 2, 3, 4]
+        native_info = self.build(atoms, mlLongRange=True, returnInfo=True)
+        from openmm_uma.api import split_with_virtual_sites
+
+        ase_info = split_with_virtual_sites(RegisteredPotential("ase"), self.top, self.mm,
+                                            atoms, mlLongRange=True, forceGroup=5,
+                                            returnInfo=True, calculator=LennardJones())
+        fix_link_pme(ase_info["system"])
+        self.assertIsNone(site.element)
+        self.assertEqual(self.top.getNumAtoms(), 10)
+        self.assertEqual(mm.XmlSerializer.serialize(self.mm), source)
+        expected = atoms + [10]
+        force = uma(native_info["system"])
+        self.assertEqual([force.getParticle(i) for i in range(6)], expected)
+        ase_force, = [f for f in ase_info["system"].getForces() if isinstance(f, mm.PythonForce)]
+        self.assertEqual(list(ase_force.getParticles()), expected)
+        positions = np.vstack([self.pos.value_in_unit(NM), np.zeros((2, 3))])
+        residuals = []
+        for info in (native_info, ase_info):
+            system = info["system"]
+            mapped = info["oldToNew"][site.index]
+            self.assertTrue(system.isVirtualSite(mapped))
+            self.assertIsNone(list(info["topology"].atoms())[mapped].element)
+            self.assertEqual(list(info["topology"].atoms())[10].element, app.element.hydrogen)
+            self.assertEqual(nonbonded(system).getParticleParameters(mapped),
+                             nonbonded(self.mm).getParticleParameters(site.index))
+            ctx = context_for(system, positions * NM)
+            actual = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(NM)
+            np.testing.assert_allclose(actual[mapped], np.array([0.8, 0.1, 0.1]) @ positions[6:9])
+            self.assertTrue(np.isfinite(evaluate(ctx)[0]))
+            residuals.append(evaluate(ctx, {0}))
+        self.assertAlmostEqual(residuals[0][0], residuals[1][0], places=10)
+        np.testing.assert_allclose(residuals[0][1], residuals[1][1], atol=1e-10)
+
+    def test_elementless_mm_particle_must_be_a_virtual_site(self):
+        list(self.top.atoms())[3].element = None
+        with self.assertRaisesRegex(ValueError, "MM virtual site"):
+            self.build(mlLongRange=False)
+
+    def test_elementless_site_cannot_be_an_ml_atom_or_a_link_endpoint(self):
+        site = self.add_mm_site()
+        with self.assertRaisesRegex(ValueError, "MM virtual site"):
+            self.build([0, 1, 2, 3, 4, 5, site.index], mlLongRange=False)
+        self.top.addBond(list(self.top.atoms())[0], site)
+        with self.assertRaisesRegex(ValueError, "link"):
+            self.build([0, 1, 2, 3, 4, 5], mlLongRange=False)
+
     def test_noncontiguous_selection_no_double_counting_cross_14_and_offsets(self):
         # Test both a replaced ML 1-4 and a surviving ML-MM 1-4, with particle
         # and exception offsets applied at a non-default global parameter.
