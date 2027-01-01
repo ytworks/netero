@@ -174,6 +174,37 @@ nv = SimpleNamespace(NonbondedForce=ConvertedForce)
 
 
 class ConversionTests(unittest.TestCase):
+    def test_ljpme_transfers_only_charges_and_reports_both_final_indices(self):
+        source, pme, untouched = StockForce(), StockForce(), StockForce()
+        source.getNonbondedMethod = lambda: source.LJPME
+        source.getUseSwitchingFunction = lambda: False
+        untouched.getIncludeDirectSpace = lambda: False
+        charge, dispersion = StockForce(), StockForce()
+        system = StockSystem([source, untouched, pme])
+        with patch.dict(cupo._replace.__globals__, {"_split_ljpme": lambda f, api: (charge, dispersion)}):
+            report = cupo._replace(system, mm, nv)
+        self.assertIs(system[0], untouched)
+        self.assertIs(system[report[0]["new_index"]].source, charge)
+        self.assertIs(system[report[0]["lj_index"]], dispersion)
+        self.assertIs(system[report[2]["new_index"]].source, pme)
+        self.assertEqual(len(system), 4)
+
+    def test_ljpme_rollback_removes_both_appended_terms(self):
+        source = StockForce()
+        source.getNonbondedMethod = lambda: source.LJPME
+        source.getUseSwitchingFunction = lambda: False
+        other = StockForce()
+        system = StockSystem([source, other])
+        def add(force):
+            if len(system) == 4:
+                raise RuntimeError("transfer failed")
+            return StockSystem.addForce(system, force)
+        system.addForce = add
+        with patch.dict(cupo._replace.__globals__, {"_split_ljpme": lambda f, api: (StockForce(), StockForce())}):
+            with self.assertRaisesRegex(RuntimeError, "transfer failed"):
+                cupo._replace(system, mm, nv)
+        self.assertEqual(system, [source, other])
+
     def test_unsupported_custom_definitions_stay_on_openmm(self):
         source = CustomForce()
         source.getNonbondedMethod = lambda: source.CutoffPeriodic

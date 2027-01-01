@@ -255,6 +255,16 @@ def test_nonbonded(monkeypatch, method, record_property):
     assert conversion["forces"][0]["splitting"] == "Ewald"
     stock, stock_integrator = _context(env, system, xyz, backend="openmm")
     context, integrator = _context(env, candidate, xyz, backend="openmm")
+    row = conversion["forces"][0]
+    assert isinstance(candidate.getForce(row["new_index"]), env.nv.NonbondedForce)
+    if method == "LJPME":
+        retained = candidate.getForce(row["lj_index"])
+        assert type(retained) is mm.NonbondedForce
+        assert retained.getNonbondedMethod() == mm.NonbondedForce.LJPME
+        grid = force.getLJPMEParametersInContext(stock)
+        assert grid == retained.getLJPMEParametersInContext(context)
+        record_property("dispersion_grid", json.dumps(list(grid[1:])))
+    record_property("conversion", json.dumps(row))
     for coupling in (.2, .8):
         for current in (stock, context):
             current.setParameter("coupling", coupling)

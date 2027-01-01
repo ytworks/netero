@@ -135,6 +135,42 @@ def _typename(obj):
     return f"{type(obj).__module__}.{type(obj).__name__}"
 
 
+def _split_ljpme(force, mm):
+    """Keep OpenMM's separate dispersion grid, including all live offsets."""
+    # ytworks shares the Coulomb grid for both lattice sums. Stock OpenMM
+    # sizes them independently, which changes energies at the same tolerance.
+    charge = mm.XmlSerializer.clone(force)
+    lj = mm.XmlSerializer.clone(force)
+    charge.setNonbondedMethod(mm.NonbondedForce.PME)
+    charge.setUseDispersionCorrection(False)
+    has_charge = False
+    for i in range(force.getNumParticles()):
+        q, sigma, epsilon = force.getParticleParameters(i)
+        has_charge |= q != 0*q
+        charge.setParticleParameters(i, q, sigma, 0)
+        lj.setParticleParameters(i, 0, sigma, epsilon)
+    # Keep even the zeroed exceptions: the same pairs must be excluded from
+    # both ordinary direct interactions and their reciprocal corrections.
+    for i in range(force.getNumExceptions()):
+        a, b, qq, sigma, epsilon = force.getExceptionParameters(i)
+        has_charge |= qq != 0*qq
+        charge.setExceptionParameters(i, a, b, qq, sigma, 0)
+        lj.setExceptionParameters(i, a, b, 0, sigma, epsilon)
+    for i in range(force.getNumParticleParameterOffsets()):
+        name, atom, dq, ds, de = force.getParticleParameterOffset(i)
+        has_charge |= dq != 0
+        charge.setParticleParameterOffset(i, name, atom, dq, 0, 0)
+        lj.setParticleParameterOffset(i, name, atom, 0, ds, de)
+    for i in range(force.getNumExceptionParameterOffsets()):
+        name, pair, dqq, ds, de = force.getExceptionParameterOffset(i)
+        has_charge |= dqq != 0
+        charge.setExceptionParameterOffset(i, name, pair, dqq, 0, 0)
+        lj.setExceptionParameterOffset(i, name, pair, 0, ds, de)
+    if not has_charge:
+        return None, force
+    return charge, lj
+
+
 def _replace(system, mm, nv):
     """Prepare all replacements before transferring SWIG ownership to System."""
     pending = {}
@@ -150,6 +186,12 @@ def _replace(system, mm, nv):
         if reason:
             row["kept"] = reason
             continue
+        lj = None
+        if type(force) is mm.NonbondedForce and force.getNonbondedMethod() == force.LJPME:
+            force, lj = _split_ljpme(force, mm)
+            if force is None:
+                row["kept"] = "LJPME has no electrostatic contribution to transfer"
+                continue
         try:
             if type(force) is mm.NonbondedForce:
                 # Do not use the converting constructor's Prolate default.
@@ -166,16 +208,20 @@ def _replace(system, mm, nv):
                 raise
             row["kept"] = str(exc)
             continue
-        pending[i] = new
+        pending[i] = (new, lj)
         row["replacement"] = _typename(new)
     if not pending:
         raise RuntimeError(f"No compatible ytworks MM replacement: {rows}")
     # Append first. Removing in descending order leaves untouched forces in order.
     original = system.getNumForces()
     try:
-        for i, replacement in pending.items():
+        for i, (replacement, lj) in pending.items():
             index = system.addForce(replacement)
             rows[i]["new_index"] = index - len(pending)
+            if lj is not None:
+                rows[i]["lj_index"] = system.addForce(lj) - len(pending)
+                rows[i]["electrostatics"] = "ytworks PME"
+                rows[i]["lennard_jones"] = "OpenMM LJPME with original dispersion grid"
     except Exception:
         while system.getNumForces() > original:
             system.removeForce(system.getNumForces() - 1)
