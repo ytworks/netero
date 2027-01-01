@@ -23,7 +23,36 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest --collect-only -q \
 
 ## 承認後だけ実行する手順
 
-承認対象の CUDA wheel と ytworks 版を新しい検証環境に導入し、
+[承認確認コード](../python/openmm_uma/approval.py) は、CI、未承認、未コミットの
+変更、指定外の HEAD を計算ライブラリの読み込み前に拒否する。承認対象は
+レビュー資料を含む最終コミット。オーナーがこのチャットで対象版と実行許可を
+明示した場合だけ、手動実行の担当者がその指示に基づいて
+`NETERO_REVIEWED_SHA` に完全な 40 桁の SHA、`NETERO_OWNER_DIRECTIVE` に
+「GPU実行承認」に半角空白と同じ SHA を続けた値を設定する。
+環境変数は誤起動防止用で、本人確認やチャット承認の代わりにはならない。
+リポジトリ直下から実行する。再ビルド、入力やドライバー変更後には再検収する。
+
+Linux x86_64 の新しい Python 3.12 環境に [CUDA wheel](../README.md#sm120-オフラインビルド)
+と [ytworks 版](cupotential.md) を導入する。ビルド時の
+`build/offline/provenance.json` もチェックアウト直下の同じ位置に置く。
+比較 A 用には [公式ソース](model.md) を同じ PYTHONPATH に用意する。
+CUDA 13.4.3 の実行ライブラリと、Compute Sanitizer、Nsight Systems、
+Nsight Compute を利用する。ビルド専用環境の空の OPENMM_PLUGIN_DIR を引き継がない。
+
+```sh
+# 実機用の専用環境のみ。オーナーの指示後に準備する
+sed '/^torch==/d' tools/uma/requirements-cpu.txt > build/analysis-deps.txt
+python -m pip install -r build/analysis-deps.txt torch==2.13.0 pytest==8.4.2 \
+  nvidia-ml-py==13.620.70 nvtx==0.2.17
+python -m pip install openmm==8.6.1 openmm-cuda-13==8.6.1
+python -m pip install --no-deps https://codeload.github.com/openmm/openmm-ml/tar.gz/fe1a0e6deb2f8e5f696fd4e933b240b102a7598a
+python -m pip install --no-index --no-deps build/offline/openmm_uma-*.whl build/cupo/*-1omm86-*.whl
+python -m pip check
+```
+
+実行用依存の組合せは GPU 未検証。CUDA 13 系でもビルド時より古い共有ライブラリが
+ロードされないよう、実機のライブラリ検索順と環境を記録する。
+
 手動実行の承認確認を経たうえで `NETERO_GPU_FIXTURE` に `dimer.numa`、
 `NETERO_GPU_REFERENCE` に `dimer.npz` の絶対パスを設定する。
 次の手順で試験記録をモデルごとに分ける。
@@ -51,7 +80,7 @@ NETERO_GPU_FIXTURE="$PWD/build/dimer/m/dimer.numa" \
 | 試験 | 期待する結果 |
 | --- | --- |
 | `test_official_ef` | 元ファイルと変換物の SHA-256、参照表、公式ソース、入力を照合。公式 CPU の未統合 FP32 出力と CUDA を直接比較し、3 幅の中心差分でも力の符号と大きさを確認 |
-| `test_backend_graph` (single・mixed × custom・cublaslt・cutlass) | 各候補の Graph 有無を同じ Reference 出力と比較。力だけ、エネルギーだけ、group 除外、実辺数を確認。有効時のみ捕捉と再生がともに正 |
+| `test_backend_graph` (single・mixed × custom・cublaslt・cutlass) | 各候補で辺ブロックの保存・再計算それぞれについて Graph 有無を同じ Reference 出力と比較。力だけ、エネルギーだけ、group 除外、実辺数を確認。有効時のみ捕捉と再生がともに正 |
 | `test_atom_reordering` (single・mixed) | カットオフで OpenMM の並べ替えを起こす。選択粒子の実際の移動件数が正で、並べ替え後も力の向きと原子順が一致 |
 | `test_capacity_and_neighbors` (pairs・cells) | 初期容量 2 で孤立状態から三斜晶の複数周期像へ移行。30 辺を超えても Reference と同数、Graph が再捕捉され、セル移動と孤立状態への復帰後にも一致 |
 | `test_partial_and_rollback` (noncontiguous・link) | ML–MM の力・エネルギーの加算性、非連続の選択と仮想サイト、セル変形と周期像移動、試行前の座標・セルへ復元したときの一致 |
