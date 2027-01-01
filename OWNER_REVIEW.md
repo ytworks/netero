@@ -1,6 +1,70 @@
 # PR #2 オーナー再レビュー
 
-**オーナーレビュー待ち／GPU未使用**　[Draft PR #2](https://github.com/ytworks/netero/pull/2)
+**LJPME 修正版の再レビュー待ち**　[Draft PR #2](https://github.com/ytworks/netero/pull/2)
+
+## 初回の実機検証と LJPME の修正
+
+実機の承認対象は `dec5e3ff6f68fde801ce16551bac998e4034cfed`。
+2027-01-01 に RTX PRO 6000 Blackwell Server Edition 1 枚で試験した。
+**両モデルの公式二量体照合は合格。全体の GPU 検収は未完了。** 同一の通常幅の
+固定乱数重み（シード 41）を使い、公式 FAIR-Chem の CPU 出力と GPU の FP32 経路を比較した。
+原子数は 6。実重みと明示溶媒の速度は未検証。
+
+| モデル | エネルギー絶対差 eV | 力の成分 RMSE eV/Å | 最大成分差 eV/Å | 方向微分差の最大値 eV/Å |
+| --- | ---: | ---: | ---: | ---: |
+| UMA-S | 7.00 × 10⁻⁸ | 5.07 × 10⁻⁸ | 1.29 × 10⁻⁷ | 1.30 × 10⁻⁵ |
+| UMA-M | 1.37 × 10⁻⁷ | 8.32 × 10⁻⁷ | 2.29 × 10⁻⁶ | 1.08 × 10⁻³ |
+
+- S の `make test-gpu` は公式事前照合の後、42 件合格、43 件目の
+  `test_nonbonded[LJPME]` で停止した。残りの併用試験 2 件は別実行で合格。
+  4 幅のチャンク境界、複数チャンク、CCMA 境界、NVE・NVT・NPT を含む。
+  力のみの区間で Graph 再生は 16 回増え、明示同期と再記録の増加はゼロ。
+  併用試験の Graph 有効時は UMA 114 回、非結合 64 回、全ステップ 0 回の再生を確認した。
+- M は公式照合に加え、512 辺の境界、複数チャンク、併用時の Graph 有効・無効の
+  4 件に合格した。Graph 有効時の再生回数は S と同じだった。LJPME の失敗は
+  UMA に依存しない MM の試験で発生したため、M の全件実行は修正後に行う。
+- Compute Sanitizer 4 種、A–D 比較、Nsight は未実行。どちらにも `qualified.json` はない。
+  [機械可読の記録](benchmarks/results/sm120-dec5e3f.json)にはビルド・入力の SHA-256、
+  試験別の判定、追加診断と生ログのハッシュを記載した。機体識別子は公開用にハッシュ化した。
+
+### 自動格子の差と判定
+
+同じ 125 原子、カットオフ 0.95 nm、Ewald 許容誤差 5 × 10⁻⁴ で、
+標準 OpenMM の静電格子は 35³、分散格子は 18³。ytworks 版は 35³ を共用した。
+結合パラメータ 0.2 で標準のエネルギーは −20.419265、ytworks 版は −20.406429 kJ/mol。
+差 0.012836 は許容値 0.002042 kJ/mol を超えた。0.8 の追加診断でも同じ傾向だった。
+切り分け用に標準側の分散格子だけを 64³ にした場合、0.2 で相対差が
+6.29 × 10⁻⁴ から 2.43 × 10⁻⁶ になった。この追加診断は合否に使っていない。
+
+### 修正と再検証
+
+[実装修正](https://github.com/ytworks/netero/compare/dec5e3ff6f68fde801ce16551bac998e4034cfed...8d82f3899ef6c46fc2015392a45a7aa9de9a2ee1)
+では [LJPME の電荷項だけを ytworks 版に移す](docs/cupotential.md#変換と再現性)。
+標準側は元の分散格子を維持する。元の自動格子のまま比較し、許容差を変更しない。
+[回帰試験](tests/openmm/test_ljpme.py)で分割前後の E・F、例外、オフセット、
+力のグループを検査した。失敗時と同じ 125 原子の標準 OpenMM Reference で両項に分けた
+場合、2 条件とも分割前との差は 5 × 10⁻¹⁴ kJ/mol、1.6 × 10⁻¹⁵ kJ/(mol·nm) 以内だった。
+この検算に ytworks 版の CUDA は含まない。
+
+```sh
+git diff --binary --no-ext-diff dec5e3f..8d82f38 | shasum -a 256
+# 2f886ef5d4061186051acc487516d6962870c4ca0f33ead467c29ea89c70301c
+```
+
+修正後の `make build-cpu`、`make test-cpu` は 203 件合格、スキップなし。
+標準ライブラリ 80 件、変換 23 件、計算コア 16 件、S・M 各 42 件。
+`8d82f38` の Linux SM120 オフラインビルド、ytworks 版のソース照合、
+接続規則 13 件も合格した。修正後の CUDA wheel の SHA-256 は
+`cb3f66926fab560d0f8cbe5ea3be64b2c9c20b6a64ed893dc68b5dad5be5a9e3`。
+Linux にこの wheel を導入し、Reference で LJPME 回帰 3 件に再度合格した。
+[検収用](docs/gpu-tests.md)と[比較用](docs/benchmark.md#代表系の-gpu-比較環境)の両環境で
+`pip check` が通り、ネイティブ配布物など 136 項目のハッシュが一致した。
+代表系の公式比較用に PyTorch 2.13.0+cu129 を選んだ。OpenMM と両プラグインは
+CUDA 13.4.3 を使用する。この組み合わせでの公式 GPU 推論は未確認。
+修正版の実機検証には最終 HEAD の明示承認が必要。最初に公式 E・F と
+LJPME 回帰を確認し、両モデルで全検収をやり直す。
+
+## 初回実機検証までの変更履歴
 
 [第 2 回レビュー](https://github.com/ytworks/netero/pull/2#issuecomment-8274613082) の
 必須修正 3 件と性能改善 2 件を反映した。正式経路は UMA の FP32。
@@ -36,7 +100,7 @@ git diff --binary --no-ext-diff e49e7ae..5b846f9 | shasum -a 256
 | CPU 速度差 | [従来の測定値](docs/solvated.md#cpu-実測結果)を残し、検算用の行列積、逆伝播時の再計算、UMA-M のピーク RSS と SM120 の位置付けを追記。各演算の速度への寄与は未計測。 |
 | 実重みと刻み | [準備コマンド](docs/solvated.md#実重みと参照表で条件を固定する)に重みと参照表のパス、刻みを追加。[試験](tests/openmm/test_solvated.py)で既定の条件、任意パス、同名衝突、ハッシュ不一致と表の取り違えを確認。用途情報のない旧ファイルは従来のファイル名とハッシュ照合を維持。 |
 | 実行例 | [共通オプション](examples/_cli.py)を使い、両例で座標、仮想サイト、速度の順に初期化。[接続試験](tests/openmm/test_example_flags.py)で 1.0 fs、0 MiB、FP32 を実際の積分器と Force で確認。[引数の試験](tests/test_example_flags.py)で不正値と未承認 CUDA を計算ライブラリの読み込み前に拒否。 |
-| 初回実機検証 | [検証処理](benchmarks/validation.py)で公式照合の次にネストした条件ノードを優先。CPU で [実行順](tests/test_validation_order.py)と pytest の収集順を照合。全 45 件と既存の判定を維持。CUDA 実行は 0 件。 |
+| 初回実機検証 | [検証処理](benchmarks/validation.py)で公式照合の次にネストした条件ノードを優先。CPU で [実行順](tests/test_validation_order.py)と pytest の収集順を照合。全 45 件と既存の判定を維持。 |
 
 実重みのパスと参照表の試験には検証用のヘッダーとメタデータを使用した。
 1.0 fs の短い MD には縮小構成を使用した。許諾済みの重みでの一致と刻みの安定性は未検証。
@@ -129,9 +193,9 @@ OpenMM-ML の ASE と公式 single_point を代表対照に限定する。
 | --- | --- | --- |
 | A・B | [変換](tools/uma/convert.py) と [テンソル定義](tools/uma/lower.py) が EMA、基底、テンソル全件、正規化と原子参照値を照合。組成・電荷・スピン・タスクに依存する MoLE を Context ごとに統合 | [変換試験](tests/uma/test_convert.py) と [公式 CPU 比較](tests/uma/official.sh) 合格。実ファイル未確認 |
 | B | [近傍](src/core/engine.cpp)、[Wigner 回転と導関数](src/core/geometry.h)、[距離基底、SO(2)、ゲート、集約、残差、正規化、エネルギーと逆伝播](src/core/ops.h)。各層の実験室座標系で照合 | [ネイティブ試験](tests/native/test_native.py) 合格。並進、回転、置換、有限差分、連続フレーム、三斜晶、複数像、カットオフ、縮退した近傍殻、再計算を含む |
-| B | [CUDA](src/cuda/engine.cu) と [探索](src/cuda/neighbors.cuh) は 0.6 Å の余白、全対とセル、宛先順に辺を圧縮。容量上限が増えるセル変更は評価前に拡張。回転と読出し、逆回転と集約を融合。[行列積](src/cuda/dense.cuh) と内部 Graph の有無、チャンク幅、回転の再計算を選択 | SM120 コンパイルとリンク合格。実行、数値、Graph 再生、メモリ、同期と性能は未検証 |
-| A・C | [Force と XML](src/openmm/UmaForce.cpp)、[Reference](src/openmm/ReferenceKernel.cpp)、[CUDA](src/openmm/CudaKernel.cpp)、[配列変換](src/openmm/Adapter.cu)、[Python API](python/openmm_uma/api.py)。OpenMM の現在のストリームを使用。混合精度補正、再配置、パディングと 32.32 固定小数点加算に対応 | [接続試験](tests/openmm/test_plugin.py) で CPU の力、符号、単位、group、複数 Context、XML、再開、仮想サイト、例外、オフセット、PME 補正、拘束とセル復旧に合格。CUDA は未検証 |
-| C | [ytworks の変換・出所照合](python/openmm_uma/cupotential.py)。ML/MM 分割後に一度だけ置換。Ewald を指定。対象がなければ停止。積分器は別選択 | [CPU 判定](tests/cupo/test_cpu.py)、[ソースビルド](tools/cupo/build.py) 合格。CCMA、全ステップと非結合の Graph は [実機試験](tests/cupo/test_gpu.py) 待ち |
+| B | [CUDA](src/cuda/engine.cu) と [探索](src/cuda/neighbors.cuh) は 0.6 Å の余白、全対とセル、宛先順に辺を圧縮。容量上限が増えるセル変更は評価前に拡張。回転と読出し、逆回転と集約を融合。[行列積](src/cuda/dense.cuh) と内部 Graph の有無、チャンク幅、回転の再計算を選択 | SM120 コンパイルとリンク合格。承認版で S の Graph 再生、数値、明示同期を確認。Sanitizer と速度は未検証 |
+| A・C | [Force と XML](src/openmm/UmaForce.cpp)、[Reference](src/openmm/ReferenceKernel.cpp)、[CUDA](src/openmm/CudaKernel.cpp)、[配列変換](src/openmm/Adapter.cu)、[Python API](python/openmm_uma/api.py)。OpenMM の現在のストリームを使用。混合精度補正、再配置、パディングと 32.32 固定小数点加算に対応 | [接続試験](tests/openmm/test_plugin.py) で CPU の力、符号、単位、group、複数 Context、XML、再開、仮想サイト、例外、オフセット、PME 補正、拘束とセル復旧に合格。実機の範囲は冒頭の記録を参照 |
+| C | [ytworks の変換・出所照合](python/openmm_uma/cupotential.py)。ML/MM 分割後に一度だけ置換。Ewald を指定。対象がなければ停止。積分器は別選択 | [CPU 判定](tests/cupo/test_cpu.py)、[ソースビルド](tools/cupo/build.py) 合格。承認版の [実機試験](tests/cupo/test_gpu.py)で CCMA 境界、PME、併用 Graph が合格。LJPME は要再検証 |
 | D・E | [承認前の拒否](tools/approval.py)、[入力固定](benchmarks/manifest.py)、[資格確認](benchmarks/validation.py)、[逐次計測](benchmarks/runner.py)、[集計](benchmarks/report.py)、[Nsight 解析](benchmarks/profile.py) | [異常系と判定](tests/test_protocol.py)、[模擬トレース](tests/test_profile.py)、試験収集は合格。実測なし |
 
 計算コアの単位は Å、eV、eV/Å。OpenMM の座標に 10 を掛けて入力し、
@@ -139,7 +203,7 @@ OpenMM-ML の ASE と公式 single_point を代表対照に限定する。
 FP32 の積和順は MoLE 統合、回転、辺の集約と行列積で変わり得る。
 原子順・組成・タスク・電荷・多重度を変更する場合は同じモデルで Context を作り直す。
 
-## 実行記録
+## 実機承認前の実行記録
 
 2027-01-01、GPU を割り当てない環境で実施。ビルド・テストの入口は
 [README](README.md)、詳細は [公式照合](docs/model.md) と [改造版](docs/cupotential.md)。
@@ -150,7 +214,7 @@ FP32 の積和順は MoLE 統合、回転、辺の集約と行列積で変わり
 | `make test-cpu` | 標準ライブラリ 78 件、変換 23 件、計算コア 16 件、S・M 各 39 件の接続で計 195 件合格。スキップ 0。縮小構成で全系・部分系を各 3 ステップ |
 | `clang++ -O1 -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all` で構築した単体実行ファイル | 計算コアの 16 件が合格。集約行、行列積の経路選択の単体プログラムも同じ検査設定で別途実行して合格 |
 | `make test-full-cpu` | NumPy 固定乱数、通常幅。3 ステップ後の全系・部分系のエネルギーは S で 80.486694・64.017959、M で 193.848432・177.266600 kJ/mol。動作確認用 |
-| `make gpu-plan` と pytest の収集 | [45 件の一意な ID と判定](docs/gpu-plan.json) を照合。[Linux Reference](https://github.com/ytworks/netero/actions/runs/53100294019) でも収集。GPU 実行 0 件 |
+| `make gpu-plan` と pytest の収集 | [45 件の一意な ID と判定](docs/gpu-plan.json) を照合。[Linux Reference](https://github.com/ytworks/netero/actions/runs/53100294019) でも収集。承認前の GPU 実行 0 件 |
 | `make test-reference MODEL=...` 相当の [Linux 公式比較](https://github.com/ytworks/netero/actions/runs/53100293974) | 両モデル、各 2 規模の 4 ジョブ。通常幅の単量体、二量体、八量体、部分系の比較入力も生成 |
 | `make build-offline` 相当の [SM120 ビルド](https://github.com/ytworks/netero/actions/runs/53100293966) | コンパイル・リンク・readelf・cuobjdump 成功。libOpenMMUmaCUDA.so の SHA-256 は `0c74b925d8f9e0435573538a87db1e377acec07da134eefc328130254f614c6e` |
 | `make build-cupo CUPO_SOURCE=build/cupo-source` 相当の [改造版ビルド](https://github.com/ytworks/netero/actions/runs/53100293905) | ソース、差分、ビルド、wheel 導入の確認に合格。wheel SHA-256 は `78edf5df23db0d51f944a7c338c4b742103dbcefbdb455d1e25680e231270cec` |
@@ -191,12 +255,12 @@ CUDA 13.4 の `double4` 非推奨警告がある。占有率や時間は測っ�
 ## 制限と保留
 
 - **ビルド失敗**　上記の CPU、SM120、ytworks 版の検証対象で失敗なし。
-  GPU の数値・速度判定は実行していない。
+  承認版の GPU 数値検証は LJPME の差で停止。速度判定は未実行。
 
 - **未実装の範囲**　利用元固有の起動コードの再現は、現行実行ログとコードが未入手のため保留。
   現在の比較器は ASE と LangevinMiddle に対応する。これ以外の現行経路は別途照合が必要。
-- **未検証**　許諾済み重みの構成・定数、実系での一致、実機用 Python 依存の組合せ、
-  CUDA 全経路、VRAM、拘束と長時間の物理量、速度。GPU 試験の収集は実行結果に含めない。
+- **未検証**　許諾済み重みの構成・定数、実系での一致、公式 GPU 比較 A の実行環境、
+  修正版 CUDA、ピーク VRAM、長時間の物理量、速度。GPU 試験の収集は実行結果に含めない。
 - **計算量とメモリ**　[静的見積もり](docs/layout.md) では、N=500、E=50,000、
   チャンク上限 4,096 の UMA-M の作業配列は約 475 MiB。回転と索引の追加領域は別枠。再計算により
   行列積は有効辺だけでも 1 回の力評価あたり約 21.84 TFLOP になる。
@@ -215,19 +279,24 @@ CUDA 13.4 の `double4` 非推奨警告がある。占有率や時間は測っ�
 この時点で停止する。PR、CI、経過時間、自己レビューから承認を推定しない。
 オーナーがこのチャットで対象版の通過と GPU 実行を明示した後だけ、RTX PRO 6000
 Blackwell 1 枚で [実行環境と承認確認](docs/gpu-tests.md) を準備する。
-[比較用の入力](docs/benchmark.md)を固定してから次を実行する。
+[比較用の入力](docs/benchmark.md)を固定し、まず公式参照と問題のあった LJPME を確認する。
+合格後に全件検収に進む。
 
 ```sh
+NETERO_GPU_FIXTURE="$PWD/build/dimer/s/model.numa" \
+ NETERO_GPU_REFERENCE="$PWD/build/dimer/s/dimer.npz" python -m pytest -xv \
+ tests/gpu/test_native_gpu.py::test_official_ef 'tests/cupo/test_gpu.py::test_nonbonded[LJPME]'
 NETERO_GPU_FIXTURE="$PWD/build/dimer/s/model.numa" \
  NETERO_GPU_REFERENCE="$PWD/build/dimer/s/dimer.npz" make test-gpu MODEL=uma-s-1p2p1
 NETERO_GPU_FIXTURE="$PWD/build/dimer/m/model.numa" \
  NETERO_GPU_REFERENCE="$PWD/build/dimer/m/dimer.npz" make test-gpu MODEL=uma-m-1p1
-make bench-gpu MODEL=uma-s-1p2p1 MANIFEST=build/dimer/s/mixed.json RESULTS=build/timing/s/mixed/fp32-cublaslt
-make bench-gpu MODEL=uma-m-1p1 MANIFEST=build/dimer/m/mixed.json RESULTS=build/timing/m/mixed/fp32-cublaslt
 ```
 
-試験と Compute Sanitizer 4 種には両モデルで暫定 2〜12 時間を見込む。
-実測前の作業枠で、特に racecheck で延び得る。A–D 一組は予熱込みで
+両モデルの検収合格後に [溶媒中の低分子とタンパク質複合体の比較手順](docs/solvated.md)
+で各モデルの `ligand.json` と `complex.json` を計測する。
+初回は S の 43 件で 580 秒、M の追加 4 件で 663 秒を要した。これには CPU 照合も含む。
+全件検収と Compute Sanitizer 4 種用に両モデルで暫定 2〜12 時間を見込む。
+Sanitizer は未計測で、特に racecheck で延び得る。A–D 一組は予熱込みで
 4 × 5 × 1,116 ステップ。平均 10 ms/step と仮定すると約 223 秒、
 100 ms/step なら約 37 分に各回の起動、コンパイル、検算時間が加わる。
 [別実行のプロファイル](docs/benchmark.md#オーナー承認後の別計測) は構成ごとに暫定 15〜90 分。

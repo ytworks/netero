@@ -10,8 +10,11 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 The owner approved GPU validation of `dec5e3f`. Its official dimer
 comparisons passed on one RTX PRO 6000 Blackwell for both synthetic
-models. The [LJPME repair](docs/plans/2027-01-01-device-ljpme.md) is
-in progress after a stock automatic mesh discrepancy halted qualification.
+models. The original conversion failed the automatic LJPME comparison.
+The [repair](docs/plans/2027-01-01-device-ljpme.md) keeps the OpenMM dispersion
+mesh and transfers electrostatics to ytworks. It awaits owner review and
+fresh device qualification. The [device results](benchmarks/results/sm120-dec5e3f.json)
+describe only the original revision.
 
 [Solvated examples](docs/solvated.md) use the same 27-atom 8W9 ligand in
 water (723 atoms) and bound to 5YJ8 (8,959 atoms). Benchmark preparation
@@ -27,7 +30,7 @@ FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
 XML v2 remain compatible with the previous revision. Each Force can reserve
 up to 256 MiB of extra geometry by default in each Context.
 
-All 195 CPU checks passed without skips. Both full-width synthetic models
+All 203 CPU checks passed without skips. Both full-width synthetic models
 ran full and mixed Reference MD. The [FAIR-Chem CPU comparisons](tests/uma/cpu-results.json)
 covered 18 cases and two repeatability checks. Both SM120 wheels linked
 offline. See the [kernel resource report](docs/sm120-resources.tsv).
@@ -38,6 +41,13 @@ Any revised commit requires fresh approval in chat before a GPU run.
 See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Preserve stock LJPME dispersion
+
+Completed the [repair](docs/plans/2027-01-01-device-ljpme.md) and checked
+the split on Reference. Separated the CUDA 13.4.3 validation dependencies
+from the PyTorch benchmark environment. Both sets of native hashes matched.
+The revised code has only been tested on CPU and built offline.
 
 ### 2027-01-01 — Start device checks and investigate LJPME
 

@@ -55,12 +55,24 @@ OpenMM を conda で準備した場合は同じ環境で `--openmm-prefix "$COND
 
 | 元の条件 | 処理 |
 | --- | --- |
-| PME / LJPME、誤差 5e-4、対応する自動メッシュ | 既定の Prolate を避けて Ewald 分割を明示。分散補正は OpenMM と同じグローバル既定値を使用 |
+| PME、誤差 5e-4、対応する自動メッシュ | Ewald 分割を明示。分散補正は OpenMM と同じグローバル既定値を使用 |
+| LJPME、誤差 5e-4、対応する静電メッシュ | 電荷と例外の電荷積を ytworks 版の PME に渡す。Lennard-Jones の斥力・分散を元の格子設定で OpenMM に残す。電荷項とそのオフセットがすべてゼロなら置換しない |
 | 直接空間が無効、逆空間が別 group、非周期の例外を含む場合 | 標準 Force を維持。二重加算と逆空間の最小像規則の差を回避 |
 | CustomNonbondedForce | CutoffPeriodic で対応する式を変換。相互作用グループ、表、計算値、エネルギーパラメータ微分は標準側で維持 |
 | その他の Force | Force オブジェクトを維持。改造版は併用時に対応する結合、角、周期ねじれの CUDA カーネルもまとめて実行できるため、`CUPO_PLUGIN_BONDED` の設定を記録 |
 
 `system.cupotential_report` に変更した Force の旧・新インデックスと維持理由を記録します。
+LJPME の行は `new_index` が ytworks 版、`lj_index` が標準 OpenMM の担当分です。
+両方で元のグループ、除外、例外の周期条件を保ちます。電荷側では ε とその変化量を、
+LJ 側では電荷・例外の電荷積とその変化量をゼロにします。パラメータ変更は
+元のグローバルパラメータ名を通じて両方に適用します。
+
+この分割は [承認版の実機検査](../OWNER_REVIEW.md#初回の実機検証と-ljpme-の修正) に基づきます。
+ytworks 版は [両方の格子を共用](https://github.com/ytworks/cuPotential/blob/e8340254313118a7b38d2ff3f33b7a36b12ed10e/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu#L969-L986)します。
+標準 OpenMM の分散格子を維持するため、LJPME では短距離の近傍走査が増える場合があります。
+標準の NonbondedForce が残るため、MM 単独でも ytworks 版の全ステップ Graph の対象外です。
+付属の明示溶媒 2 系はどちらも PME で、この分割の対象外です。
+
 対象がゼロ件なら明示エラーです。標準と改造版の LangevinMiddle は
 `create_integrator(..., backend="openmm")` または `backend="cupotential"` で
 選びます。どちらも System 側の CMMotionRemover を維持し、改造版の内蔵重心除去を

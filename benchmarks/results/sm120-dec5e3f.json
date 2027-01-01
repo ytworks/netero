@@ -1,0 +1,299 @@
+{
+  "revision": "dec5e3ff6f68fde801ce16551bac998e4034cfed",
+  "date": "2027-01-01",
+  "hardware": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "memory.total": "97887",
+    "driver_version": "595.112.07",
+    "clocks.sm": "180",
+    "clocks.mem": "405",
+    "power.limit": "600.00",
+    "compute_cap": "12.0",
+    "uuid_sha256": "9937a49a750aaacb18e8c3a982e82089cea47501aad62cbb35d31b1483314ccc"
+  },
+  "python": "3.12.3",
+  "runtime": {
+    "openmm": "8.6.1",
+    "openmmml": "1.9",
+    "cuda": "13.4.3",
+    "libcuda_compat": "615.71.09",
+    "ytworks": "e8340254313118a7b38d2ff3f33b7a36b12ed10e",
+    "wheels": {
+      "offline": "0823e9dd33f8598832e1d803fcad7815a85fa92c435aec9b8ec3d95cb11d9293",
+      "cupo": "6a8e4f9c7466e05d25747fbbdc76062eb0568462f0d79e0dd73b970b3a3d4f29"
+    }
+  },
+  "acceptance_sha256": "611256fd112d0a7e3838989bfc35b22f0e628544d38209fd5a16dcf055b736c9",
+  "qualified": false,
+  "compute_sanitizer": "not_run",
+  "timing": "not_run",
+  "models": {
+    "uma-s-1p2p1": {
+      "inputs": {
+        "fixture.pt": "919722af456577254e946169ca5a09aed45292fd10e4d5f12d4a4d665da771be",
+        "model.numa": "3e015fc7e189394203fd3d8c94bacb7f09f94293aacfb0a5cb861e39ded98589",
+        "model.numa.json": "795b5e4dc956f76c3888bd10495c736468f97786c08f9d298eea43a72e6fa2b5",
+        "dimer.npz": "8d706669d23399f98f94283fa489b5dedbec5e1f833e43619c5946b91db07030"
+      },
+      "official_ef": {
+        "source": "c08e91316ec1cf4ded774442c5518e7fa7635506",
+        "checkpoint": "919722af456577254e946169ca5a09aed45292fd10e4d5f12d4a4d665da771be",
+        "weight_kind": "synthetic",
+        "model": "uma-s-1p2p1",
+        "energy_abs_ev": 6.999075452540637e-08,
+        "force_rmse_ev_A": 5.0701977959494315e-08,
+        "force_max_ev_A": 1.2898793618192766e-07,
+        "directional_ev_A": [
+          1.1036707098947829e-05,
+          4.617739933279741e-07,
+          1.2960123029599757e-05
+        ]
+      },
+      "official_raw_sha256": "ef8991d5e91bfbdb13a7176afd01074f53c96d0946aa527a60ea36bf62abf120",
+      "qualification": {
+        "tests": {
+          "test_chunk_boundary[512]": "pass",
+          "test_chunk_boundary[1024]": "pass",
+          "test_chunk_boundary[2048]": "pass",
+          "test_chunk_boundary[4096]": "pass",
+          "test_multichunk_geometry": "pass",
+          "test_official_ef": "pass",
+          "test_backend_graph[single-custom]": "pass",
+          "test_backend_graph[single-cublaslt]": "pass",
+          "test_backend_graph[single-cutlass]": "pass",
+          "test_backend_graph[mixed-custom]": "pass",
+          "test_backend_graph[mixed-cublaslt]": "pass",
+          "test_backend_graph[mixed-cutlass]": "pass",
+          "test_separate_bias[fp32]": "pass",
+          "test_separate_bias[tf32]": "pass",
+          "test_invalid_coordinates_recover[False]": "pass",
+          "test_invalid_coordinates_recover[True]": "pass",
+          "test_isolated_lookup_recovery": "pass",
+          "test_atom_reordering[single]": "pass",
+          "test_atom_reordering[mixed]": "pass",
+          "test_capacity_and_neighbors[pairs]": "pass",
+          "test_capacity_and_neighbors[cells]": "pass",
+          "test_partial_and_rollback[noncontiguous]": "pass",
+          "test_partial_and_rollback[link]": "pass",
+          "test_context_isolation_and_xml": "pass",
+          "test_dynamics[NVE]": "pass",
+          "test_dynamics[NVT]": "pass",
+          "test_dynamics[NPT]": "pass",
+          "test_isolated_after_periodic": "pass",
+          "test_force_only_no_host_sync": "pass",
+          "test_generic_model_contexts": "pass",
+          "test_tf32_advisory": "pass",
+          "test_ccma_boundary[settle-shake-single]": "pass",
+          "test_ccma_boundary[settle-shake-mixed]": "pass",
+          "test_ccma_boundary[1024-single]": "pass",
+          "test_ccma_boundary[1024-mixed]": "pass",
+          "test_ccma_boundary[1025-single]": "pass",
+          "test_ccma_boundary[1025-mixed]": "pass",
+          "test_constraints[AllBonds]": "pass",
+          "test_constraints[HAngles]": "pass",
+          "test_ccma_npt[stock]": "pass",
+          "test_ccma_npt[plugin]": "pass",
+          "test_nonbonded[PME]": "pass",
+          "test_nonbonded[LJPME]": "fail"
+        },
+        "raw_sha256": "8b5ef55f9b79b7f081d2b3d05c4f595e74e89d4e3dbdb848228d063920e1d9fd"
+      },
+      "boundaries": {
+        "test_chunk_boundary[512]": {
+          "captures": 1,
+          "recaptures": 0,
+          "replays": 5
+        },
+        "test_chunk_boundary[1024]": {
+          "captures": 1,
+          "recaptures": 0,
+          "replays": 5
+        },
+        "test_chunk_boundary[2048]": {
+          "captures": 1,
+          "recaptures": 0,
+          "replays": 5
+        },
+        "test_chunk_boundary[4096]": {
+          "captures": 1,
+          "recaptures": 0,
+          "replays": 5
+        }
+      },
+      "force_only_delta": {
+        "host_syncs": 0,
+        "recaptures": 0,
+        "replays": 16
+      },
+      "supplemental": {
+        "tests": {
+          "test_combined_graph[eager]": "pass",
+          "test_combined_graph[graph]": "pass"
+        },
+        "raw_sha256": "167f19fa547eb3cc822405d92d5aa0fd33459dd4fde96cb0f876f5699c34629f"
+      },
+      "combined_graphs": {
+        "test_combined_graph[eager]": {
+          "uma_replays": 0,
+          "whole_replays": 0,
+          "nonbonded_replays": 0,
+          "nonbonded_evaluations": 116
+        },
+        "test_combined_graph[graph]": {
+          "uma_replays": 114,
+          "whole_replays": 0,
+          "nonbonded_replays": 64,
+          "nonbonded_evaluations": 116
+        }
+      }
+    },
+    "uma-m-1p1": {
+      "inputs": {
+        "fixture.pt": "4465cfcbc6bf4a2815ebfdb84b3731e7d63c6a1234a6c0f2ee504c5d9e3838de",
+        "model.numa": "8be079773e4479149365fc1bee4eab41539555c2f49a9847ca43e697d133985c",
+        "model.numa.json": "0a21b4f4adcf285eda9827e007d50219e409b82b5dfb8f3bb00ca4fed03bdf32",
+        "dimer.npz": "41c7f7cf1afe286776faf0ff96ebc301069f2b12257e012936f150ae5fb60aaa"
+      },
+      "official_ef": {
+        "source": "c08e91316ec1cf4ded774442c5518e7fa7635506",
+        "checkpoint": "4465cfcbc6bf4a2815ebfdb84b3731e7d63c6a1234a6c0f2ee504c5d9e3838de",
+        "weight_kind": "synthetic",
+        "model": "uma-m-1p1",
+        "energy_abs_ev": 1.3748183924633395e-07,
+        "force_rmse_ev_A": 8.324048885248052e-07,
+        "force_max_ev_A": 2.294778750355775e-06,
+        "directional_ev_A": [
+          0.0010792205275312883,
+          0.00019108784599997097,
+          9.235088872305841e-05
+        ]
+      },
+      "official_raw_sha256": "95464b4dd85be1d8f593f142a40de8fc6c85dd6d92da0cea2bdc2f1480d9dcd4",
+      "supplemental": {
+        "tests": {
+          "test_chunk_boundary[512]": "pass",
+          "test_multichunk_geometry": "pass",
+          "test_combined_graph[graph]": "pass",
+          "test_combined_graph[eager]": "pass"
+        },
+        "raw_sha256": "7c7db824e5229020c9d3a2806a98cbf25afa19a6760f2098060590e33a50eacf"
+      },
+      "combined_graphs": {
+        "test_combined_graph[graph]": {
+          "uma_replays": 114,
+          "whole_replays": 0,
+          "nonbonded_replays": 64,
+          "nonbonded_evaluations": 116
+        },
+        "test_combined_graph[eager]": {
+          "uma_replays": 0,
+          "whole_replays": 0,
+          "nonbonded_replays": 0,
+          "nonbonded_evaluations": 116
+        }
+      }
+    }
+  },
+  "ljpme_diagnosis": {
+    "units": "kJ/mol, kJ/(mol nm)",
+    "automatic_grid": {
+      "stock_pme": 35,
+      "stock_ljpme": 18,
+      "ytworks": 35
+    },
+    "diagnostic_grids": "p and q are stock PME and LJPME widths. Zero selects automatic. Only p=q=0 counts toward acceptance.",
+    "raw_sha256": "a9f091f2f75966bfdc1e6b4d76d995479d18c013e46c1d4b3d33e1300da9023f",
+    "rows": [
+      {
+        "p": 0,
+        "q": 0,
+        "coupling": 0.2,
+        "stock": -20.41926518506653,
+        "ytworks": -20.40642887410892,
+        "energy_relative": 0.0006286372619812827,
+        "force_relative": 0.0008074057917540835
+      },
+      {
+        "p": 0,
+        "q": 0,
+        "coupling": 0.8,
+        "stock": -20.3700395092566,
+        "ytworks": -20.357157241315566,
+        "energy_relative": 0.0006324125161946837,
+        "force_relative": 0.0008089361309445745
+      },
+      {
+        "p": 0,
+        "q": 36,
+        "coupling": 0.2,
+        "stock": -20.40657842813841,
+        "ytworks": -20.40642887410892,
+        "energy_relative": 7.328716571363552e-06,
+        "force_relative": 6.0021174095403004e-05
+      },
+      {
+        "p": 0,
+        "q": 36,
+        "coupling": 0.8,
+        "stock": -20.35730308367736,
+        "ytworks": -20.357157241315566,
+        "energy_relative": 7.1641298060517915e-06,
+        "force_relative": 5.983666450542632e-05
+      },
+      {
+        "p": 0,
+        "q": 64,
+        "coupling": 0.2,
+        "stock": -20.40647847906159,
+        "ytworks": -20.40642887410892,
+        "energy_relative": 2.430843358034468e-06,
+        "force_relative": 5.949540584018823e-05
+      },
+      {
+        "p": 0,
+        "q": 64,
+        "coupling": 0.8,
+        "stock": -20.357202704939795,
+        "ytworks": -20.357157241315566,
+        "energy_relative": 2.233294273668878e-06,
+        "force_relative": 5.921756352182906e-05
+      },
+      {
+        "p": 64,
+        "q": 64,
+        "coupling": 0.2,
+        "stock": -20.407382750432294,
+        "ytworks": -20.40642887410892,
+        "energy_relative": 4.674172749346891e-05,
+        "force_relative": 9.795314831673785e-05
+      },
+      {
+        "p": 64,
+        "q": 64,
+        "coupling": 0.8,
+        "stock": -20.358101725092027,
+        "ytworks": -20.357157241315566,
+        "energy_relative": 4.639350904200768e-05,
+        "force_relative": 9.828819022773041e-05
+      },
+      {
+        "p": 96,
+        "q": 96,
+        "coupling": 0.2,
+        "stock": -20.407406555926112,
+        "ytworks": -20.40642887410892,
+        "energy_relative": 4.790818541857732e-05,
+        "force_relative": 9.728666158635775e-05
+      },
+      {
+        "p": 96,
+        "q": 96,
+        "coupling": 0.8,
+        "stock": -20.358124892376154,
+        "ytworks": -20.357157241315566,
+        "energy_relative": 4.753144337719427e-05,
+        "force_relative": 9.75466716265354e-05
+      }
+    ]
+  }
+}
