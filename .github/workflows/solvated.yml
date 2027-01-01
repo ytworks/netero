@@ -4,9 +4,11 @@ on:
     paths:
       - ".github/workflows/solvated.yml"
       - "benchmarks/solvated_cpu.py"
+      - "benchmarks/manifest.py"
       - "benchmarks/prepare_solvated.py"
       - "benchmarks/runner.py"
       - "examples/solvated.py"
+      - "examples/_cli.py"
       - "examples/data/5yj8/**"
       - "tools/solvated.py"
       - "tools/benchmark_solvated.sh"

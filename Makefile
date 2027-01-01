@@ -75,6 +75,7 @@ CASE ?= ligand
 CASES ?= ligand complex
 MODELS ?= uma-s-1p2p1 uma-m-1p1
 STEPS ?= 3
+FS ?= 0.1
 
 prepare-examples:
 	$(PYTHON) -m tools.solvated --out "$(BUILD)/solvated"
@@ -83,7 +84,10 @@ example-cpu: prepare-examples
 ifndef CHECKPOINT
 	$(PYTHON) -m tools.uma.fixture --tiny --model "$(MODEL)" --out "$(BUILD)/solvated/tiny-$(MODEL).numa"
 endif
-	$(PYTHON) examples/solvated.py --case "$(CASE)" --inputs "$(BUILD)/solvated" --steps "$(STEPS)" --checkpoint "$(or $(CHECKPOINT),$(BUILD)/solvated/tiny-$(MODEL).numa)"
+	$(PYTHON) examples/solvated.py --case "$(CASE)" --inputs "$(BUILD)/solvated" --steps "$(STEPS)" \
+	  --checkpoint "$(or $(CHECKPOINT),$(BUILD)/solvated/tiny-$(MODEL).numa)" --fs "$(FS)" \
+	  --backend "$(BACKEND)" --math-mode "$(MATH_MODE)" --chunk-size "$(CHUNK_SIZE)" \
+	  --geometry-cache-mib "$(GEOMETRY_CACHE_MIB)"
 
 bench-examples-cpu: prepare-examples
 	bash tools/benchmark_solvated.sh "$(PYTHON)" "$(abspath $(BUILD))" "$(MODELS)" "$(CASES)"

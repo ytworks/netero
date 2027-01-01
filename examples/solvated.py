@@ -4,10 +4,12 @@ from collections import Counter
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
-import runpy
-from tempfile import TemporaryDirectory
+
+if __name__ == "__main__" and not __package__:
+    from _cli import launch, settings
+else:
+    from examples._cli import launch, settings
 
 CASES = ("ligand", "complex")
 FILES = dict(structure="topology.pdb", mm_xml="system.xml", positions="positions.npy")
@@ -139,14 +141,15 @@ def load_case(inputs, case):
 
 
 def make_system(checkpoint, *, inputs, case, mm_backend="openmm", graph=True, backend="cublaslt",
-                chunk_size=4096):
+                math_mode="fp32", chunk_size=4096, geometry_cache_mib=256):
     from openmm_uma import MLPotential
 
     topology, mm, positions, ml = load_case(inputs, case)
     potential = MLPotential("uma", checkpoint=checkpoint)
     system = potential.createMixedSystem(
         topology, mm, ml, **EMBEDDING, forceGroup=ML_GROUP, mm_backend=mm_backend,
-        graph=graph, backend=backend, chunk_size=chunk_size)
+        graph=graph, backend=backend, math_mode=math_mode, chunk_size=chunk_size,
+        geometry_cache_mib=geometry_cache_mib)
     return topology, system, positions
 
 
@@ -157,21 +160,23 @@ def run(args):
 
     topology, system, positions = make_system(
         args.checkpoint, inputs=args.inputs, case=args.case, mm_backend=args.mm_backend,
-        graph=args.graph, backend=args.backend, chunk_size=args.chunk_size)
+        graph=args.graph, backend=args.backend, math_mode=args.math_mode, chunk_size=args.chunk_size,
+        geometry_cache_mib=args.geometry_cache_mib)
     temperature = DYNAMICS["temperature_K"] * unit.kelvin
     integrator = create_integrator(
-        temperature, DYNAMICS["friction_ps"] / unit.picosecond, DYNAMICS["fs"] * unit.femtosecond,
+        temperature, DYNAMICS["friction_ps"] / unit.picosecond, args.fs * unit.femtosecond,
         backend=args.integrator, seed=DYNAMICS["seed"], constraint_tolerance=DYNAMICS["constraint_tolerance"])
     properties = {"DeviceIndex": "0", "Precision": "mixed"} if args.platform == "CUDA" else {}
     simulation = app.Simulation(topology, system, integrator,
                                 mm.Platform.getPlatformByName(args.platform), properties)
     simulation.context.setPositions(positions)
+    simulation.context.computeVirtualSites()
     simulation.context.setVelocitiesToTemperature(temperature, DYNAMICS["seed"])
     simulation.step(args.steps)
     energy = simulation.context.getState(getEnergy=True).getPotentialEnergy()
     if not math.isfinite(energy.value_in_unit(unit.kilojoules_per_mole)):
         raise RuntimeError("Nonfinite potential energy")
-    print(f"{args.case} {args.platform} fp32 mm={args.mm_backend} integrator={args.integrator} "
+    print(f"{args.case} {args.platform} {settings(args)} mm={args.mm_backend} integrator={args.integrator} "
           f"atoms={system.getNumParticles()} ml_atoms=27 step={simulation.currentStep} E={energy}")
     if args.mm_backend == "cupotential" or args.integrator == "cupotential":
         from openmm_uma.cupotential import runtime_report
@@ -184,30 +189,8 @@ def main():
     parser.add_argument("--case", choices=CASES, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--inputs", type=Path, default=Path("build/solvated"))
-    parser.add_argument("--steps", type=int, default=3)
-    parser.add_argument("--platform", choices=["Reference", "CUDA"], default="Reference")
     parser.add_argument("--mm-backend", choices=["openmm", "cupotential"], default="openmm")
-    parser.add_argument("--integrator", choices=["openmm", "cupotential"], default="openmm")
-    parser.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--backend", choices=["custom", "cublaslt", "cutlass"], default="cublaslt")
-    parser.add_argument("--chunk-size", type=int, choices=[512, 1024, 2048, 4096], default=4096)
-    args = parser.parse_args()
-    if args.steps <= 0:
-        parser.error("Use a positive step count")
-    if args.platform == "Reference":
-        if "cupotential" in (args.mm_backend, args.integrator):
-            parser.error("cuPotential requires --platform CUDA")
-        with TemporaryDirectory() as empty:
-            os.environ["OPENMM_PLUGIN_DIR"] = empty
-            run(args)
-        return
-
-    gate = Path(__file__).resolve().parents[1] / "tools/approval.py"
-    runpy.run_path(str(gate))["require_gpu"]()
-    from openmm_uma import load_cuda_plugin
-
-    load_cuda_plugin()
-    run(args)
+    launch(parser, run, default_fs=DYNAMICS["fs"])
 
 
 if __name__ == "__main__":
