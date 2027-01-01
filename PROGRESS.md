@@ -8,11 +8,12 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-The pre-review phase of the [native plugin plan](docs/plans/2027-01-01-openmm-uma.md)
-is complete in [Draft PR 2](https://github.com/ytworks/netero/pull/2).
-[Owner review](OWNER_REVIEW.md) is pending. Do not access any GPU until
-the owner explicitly clears the reviewed commit and requests execution in chat.
+[PR 2 review revisions](docs/plans/2027-01-01-uma-review.md) are in progress.
+FP32 accuracy is mandatory. The 100x target is an aspiration. TF32 is for
+separate measurements only. No GPU activity, including discovery, is allowed
+before the owner explicitly approves the revised commit and instructs us in chat.
 
+The following results describe the original 32e4199 submission.
 Both synthetic families passed twelve comparisons against official FAIR-Chem.
 The 84 local CPU tests passed without skips. Full-width fixtures ran full and
 mixed Reference MD. Both SM120 wheels linked on Linux without a GPU.
@@ -21,6 +22,11 @@ production systems and current execution logs remain unavailable. CUDA
 correctness and single-trajectory speedup have not been measured.
 
 ## Change Log
+
+### 2027-01-01 — Start PR 2 review revisions
+
+Adopted the [revision plan](docs/plans/2027-01-01-uma-review.md) including
+NETUMA02, new XML and a chunked CUDA path before any device validation.
 
 ### 2027-01-01 — Submit the native plugin for owner review
 
