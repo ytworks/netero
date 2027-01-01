@@ -26,7 +26,7 @@ struct Radial {
     Norm norm[2];
 };
 struct Convolution {
-    Matrix m0, positive[2]; // R followed by I, never expanded into four blocks
+    Matrix m0, positive[2], fused[2]; // positive: R then I; fused: optional 2N x 2K [R,-I;I,R]
 };
 struct Layer {
     Norm preEdge,preAtom;
@@ -200,19 +200,20 @@ struct Seed {
     UMA_HD void operator()(int r,int) const {y[r]=value;}
 };
 
-// SO(2) planes are m=0,+1,-1,+2,-2, with all rows of a plane contiguous.
-// The m=0 plane of the first product also carries L*C gates.
+// SO(2) planes: m=0 is [rows, (L+1+gates)*c]; for h in {1,2}, +h and -h sit
+// side by side per row [rows, 2*(L+1-h)*c] so one GEMM evaluates the complex product.
 struct Planes {
     float* x;
     int L,c,rows,gates;
-    UMA_HD float* plane(int m) const {
-        if (!m) return x;
-        int start=m==1?L+1:m==-1?2*L+1:m==2?3*L+1:4*L;
+    UMA_HD float* pair(int h) const {
+        if (!h) return x;
+        int start=h==1?L+1:3*L+1;
         return x+size_t(start+gates)*c*rows;
     }
     UMA_HD float& at(int row,int l,int m,int ch) const {
-        int h=m<0?-m:m;
-        return plane(m)[(size_t(row)*(L+1-h+(m?0:gates))+l-h+(m?0:gates))*c+ch];
+        if (!m) return x[(size_t(row)*(L+1+gates)+l+gates)*c+ch];
+        int h=m<0?-m:m, span=L+1-h;
+        return pair(h)[(size_t(row)*2*span+(m<0?span:0)+l-h)*c+ch];
     }
     UMA_HD float& gate(int row,int l,int ch) const {
         return x[(size_t(row)*(2*L+1)+l-1)*c+ch];

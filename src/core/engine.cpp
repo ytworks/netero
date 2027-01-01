@@ -148,6 +148,28 @@ struct Engine::Impl {
             }
         }
     }
+    void so2Pair(int rows,Matrix re,const float* x,float* y,bool back) {
+        Matrix im=re;
+        im.w+=size_t(im.k)*im.n;
+        int k=re.k,n=re.n;
+        for (int i=0;i<rows;i++) {
+            if (back) {
+                const float *yp=x+size_t(i)*2*n,*ym=yp+n;
+                float *xp=y+size_t(i)*2*k,*xm=xp+k;
+                gemm(1,re,yp,xp,true,1.f,false);
+                gemm(1,im,ym,xp,true,1.f,true);
+                gemm(1,re,ym,xm,true,1.f,false);
+                gemm(1,im,yp,xm,true,-1.f,true);
+            } else {
+                const float *xp=x+size_t(i)*2*k,*xm=xp+k;
+                float *yp=y+size_t(i)*2*n,*ym=yp+n;
+                gemm(1,re,xp,yp,false,1.f,false);
+                gemm(1,im,xm,yp,false,-1.f,true);
+                gemm(1,re,xm,ym,false,1.f,false);
+                gemm(1,im,xp,ym,false,1.f,true);
+            }
+        }
+    }
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
         for(int i=0;i<n;i++) for(int j=0;j<H;j++) {
             Matrix m=a;

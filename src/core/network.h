@@ -99,17 +99,15 @@ template<class Backend> class Network {
         }
     }
     void so2(const Convolution& conv, Planes in, Planes out, bool back) {
-        // (R+iI)(x+iy) and its conjugate transpose. Retain ordinary FP32
-        // products and never instantiate the duplicated real block matrix.
+        // (R+iI)(x+iy) and its conjugate transpose. Use the pre-packed 2N x 2K
+        // real block matrix on GPU to fuse 4 GEMMs into 1 without beta=1 RMW.
         int rows=in.rows;
         linear(rows,conv.m0,in.x,out.x,back);
         for (int m=1;m<=2;m++) {
-            Matrix re=conv.positive[m-1],im=re;
-            im.w+=im.k*im.n;
-            linear(rows,re,in.plane(m),out.plane(m),back);
-            linear(rows,im,in.plane(-m),out.plane(m),back,back?1.f:-1.f,true);
-            linear(rows,re,in.plane(-m),out.plane(-m),back);
-            linear(rows,im,in.plane(m),out.plane(-m),back,back?-1.f:1.f,true);
+            if (conv.fused[m-1].w)
+                linear(rows,conv.fused[m-1],in.pair(m),out.pair(m),back);
+            else
+                run.so2Pair(rows,conv.positive[m-1],in.pair(m),out.pair(m),back);
         }
     }
     void edges(const Layer* layer,float* output,bool reverse) {

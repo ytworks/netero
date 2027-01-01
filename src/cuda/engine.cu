@@ -72,7 +72,7 @@ struct GpuEngine::Impl {
     const bool reuse=reuseGeometry();
     int chunk,cacheMiB,eagerCount=0;
     long long captures=0,replays=0,recaptures=0,syncs=0;
-    Device<float> weights,csd,limits;
+    Device<float> weights,complexWeights,csd,limits;
     Device<double> sum;
     Device<Vec> base,shift,force;
     Device<int> atoms,indices,src,dst;
@@ -112,6 +112,27 @@ struct GpuEngine::Impl {
             if (int(m.tensors.at(name).size())!=count) throw std::runtime_error("unexpected shape "+name);
             return weights.p+offsets.at(name);
         },csd.p,atoms.p);
+        size_t complexTotal=0;
+        for (auto& layer:params->layers)
+            for (int j=0;j<2;j++)
+                for (int h=0;h<2;h++) {
+                    auto re=layer.conv[j].positive[h];
+                    complexTotal=(complexTotal+size_t(4)*re.n*re.k+63)/64*64;
+                }
+        complexWeights.allocate(complexTotal);
+        size_t complexOff=0;
+        for (auto& layer:params->layers)
+            for (int j=0;j<2;j++)
+                for (int h=0;h<2;h++) {
+                    auto re=layer.conv[j].positive[h];
+                    float* dstW=complexWeights.p+complexOff;
+                    size_t elems=size_t(re.n)*re.k;
+                    if (elems)
+                        packComplexWeights<<<(elems+255)/256,256,0,queue>>>(
+                            re.w,re.w+elems,dstW,re.n,re.k);
+                    layer.conv[j].fused[h]={dstW,nullptr,2*re.k,2*re.n};
+                    complexOff=(complexOff+size_t(4)*elems+63)/64*64;
+                }
         Basis hostBasis;
         basis.upload(&hostBasis,1,queue);
         int n=m.n;
@@ -267,6 +288,7 @@ struct GpuEngine::Impl {
         if (back) dense.run<true>(rows,a,x,y,alpha,add,launch,warm);
         else dense.run<false>(rows,a,x,y,alpha,add,launch,warm);
     }
+    void so2Pair(int,Matrix,const float*,float*,bool) {}
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
         if (!warm) tiles(n,a,x,y,back,H,1,false,launch);
     }

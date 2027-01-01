@@ -48,6 +48,17 @@ __global__ void reduceEnergy(const float* input,double* output,int n,double scal
     }
     if (!tid) *output=partial[0]*scale+offset;
 }
+__global__ void packComplexWeights(const float* re,const float* im,float* out,int n,int k) {
+    size_t idx=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (idx>=size_t(n)*k) return;
+    int r=int(idx/k),c=int(idx%k);
+    float rv=re[idx],iv=im[idx];
+    size_t cols=size_t(2)*k;
+    out[size_t(r)*cols+c]=rv;
+    out[size_t(r)*cols+k+c]=-iv;
+    out[size_t(n+r)*cols+c]=iv;
+    out[size_t(n+r)*cols+k+c]=rv;
+}
 __global__ void resetState(GridState* state) {
     if (state->invalid) return;
     *state=GridState{};
