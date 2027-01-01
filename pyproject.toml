@@ -1,0 +1,20 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "swig>=4.3,<4.6", "openmm==8.6.1"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "openmm-uma"
+version = "0.1.0"
+description = "Netero native UMA force for OpenMM"
+requires-python = ">=3.12"
+dependencies = ["openmm==8.6.1"]
+
+[project.optional-dependencies]
+mixed = ["openmmml==1.9"]
+
+[project.entry-points."openmmml.potentials"]
+netero-uma = "openmm_uma.ml:Factory"
+
+[tool.scikit-build]
+wheel.packages = ["python/openmm_uma"]
+cmake.version = ">=3.24"

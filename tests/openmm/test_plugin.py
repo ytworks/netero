@@ -1,0 +1,284 @@
+"""CPU integration suite against an installed wheel and the standalone C++ evaluator."""
+
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+# The host runner sets this before Python starts. Fail closed before any import
+# that would cause OpenMM to auto-load its default platform plugins.
+if not os.getenv("OPENMM_PLUGIN_DIR") or any(Path(os.environ["OPENMM_PLUGIN_DIR"]).iterdir()):
+    raise RuntimeError("Set OPENMM_PLUGIN_DIR to an empty directory for Reference-only tests")
+
+import numpy as np
+import openmm as mm
+from ase import units as ase_units
+from openmm import app, unit
+from openmm_uma import MLPotential, UmaForce
+from examples.simulation import ML_ATOMS, make_system, water_input
+
+MODEL = Path(os.environ["NETERO_TEST_MODEL"]).resolve(strict=True)
+EVAL = Path(os.environ.get("NETERO_EVAL", "build/core/tests/native/uma_eval")).resolve(strict=True)
+OPTIONS = dict(task="omol", charge=0, spin=1)
+REFERENCE = mm.Platform.getPlatformByName("Reference")
+KJ = unit.kilojoules_per_mole
+NM = unit.nanometers
+EV = 1.0 / (ase_units.kJ / ase_units.mol)
+
+
+def native(positions, box=None):
+    """Cross the process boundary to avoid the plugin's gather/scatter and scaling."""
+    values = np.asarray(positions.value_in_unit(unit.angstrom)).ravel().tolist()
+    if box is not None:
+        values.extend(np.asarray(box.value_in_unit(unit.angstrom)).ravel().tolist())
+    proc = subprocess.run(
+        [EVAL, MODEL, "8,1,1,8,1,1", "omol", "0", "1"],
+        input=" ".join(map(str, values)) + "\n", capture_output=True, text=True, check=True)
+    result = json.loads(proc.stdout)
+    return (result["energy"] * EV, np.reshape(result["forces"], (-1, 3)) * (10 * EV),
+            result["edges"])
+
+
+def context_for(system, positions):
+    ctx = mm.Context(system, mm.VerletIntegrator(0.0001), REFERENCE)
+    ctx.setPositions(positions)
+    ctx.computeVirtualSites()
+    return ctx
+
+
+def evaluate(context, groups=-1):
+    state = context.getState(getForces=True, getEnergy=True, groups=groups)
+    return (state.getPotentialEnergy().value_in_unit(KJ),
+            state.getForces(asNumpy=True).value_in_unit(KJ / NM))
+
+
+def uma(system):
+    force, = [UmaForce.cast(f) for f in system.getForces() if UmaForce.isinstance(f)]
+    return force
+
+
+def nonbonded(system):
+    force, = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)]
+    return force
+
+
+class TestNativeForce(unittest.TestCase):
+    def setUp(self):
+        self.potential = MLPotential("uma", checkpoint=MODEL)
+        self.top, _, self.pos = water_input(False)
+
+    def test_ase_units_signed_forces_and_independent_request_flags(self):
+        system = self.potential.createSystem(self.top, **OPTIONS, forceGroup=31)
+        context = context_for(system, self.pos)
+        expected_e, expected_f, edges = native(self.pos)
+        energy, forces = evaluate(context)
+        self.assertGreater(np.abs(expected_f).max(), 0)
+        self.assertAlmostEqual(energy, expected_e, places=9)
+        np.testing.assert_allclose(forces, expected_f, rtol=1e-12, atol=1e-10)
+        self.assertEqual(uma(system).getEdgeCount(context), edges)
+        self.assertEqual(uma(system).getGraphCaptures(context), 0)
+        self.assertEqual(uma(system).getGraphReplays(context), 0)
+        self.assertEqual(uma(system).getReorderedParticleCount(context), 0)
+        state = context.getState(getEnergy=True, groups={31})
+        self.assertEqual(state.getPotentialEnergy().value_in_unit(KJ), energy)
+        state = context.getState(getForces=True)
+        np.testing.assert_array_equal(state.getForces(asNumpy=True).value_in_unit(KJ / NM), forces)
+        e0, f0 = evaluate(context, {0})
+        self.assertEqual(e0, 0)
+        np.testing.assert_array_equal(f0, 0)
+        np.testing.assert_array_equal(evaluate(context)[1], forces)
+
+    def test_registered_model_and_existing_ase_model_are_distinct(self):
+        from openmmml import MLPotential as RegisteredPotential
+        from openmmml.models.asepotential import ASEPotentialImpl
+
+        self.assertIsInstance(RegisteredPotential("ase")._impl, ASEPotentialImpl)
+        potential = RegisteredPotential("netero-uma", checkpoint=MODEL)
+        direct = self.potential.createSystem(self.top, **OPTIONS)
+        registered = potential.createSystem(self.top, **OPTIONS)
+        self.assertEqual(mm.XmlSerializer.serialize(registered), mm.XmlSerializer.serialize(direct))
+
+    def test_xml_round_trip_and_model_replaced_on_disk(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, "model.numa")
+            path.write_bytes(MODEL.read_bytes())
+            potential = MLPotential("uma", checkpoint=path)
+            system = potential.createSystem(self.top, **OPTIONS, forceGroup=17,
+                                            backend="cutlass", graph=False)
+            uma(system).setName("water ML")
+            xml = mm.XmlSerializer.serialize(system)
+            restored = mm.XmlSerializer.deserialize(xml)
+            self.assertEqual(mm.XmlSerializer.serialize(restored), xml)
+            self.assertEqual(uma(restored).getModelSha256(), hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(uma(restored).getName(), "water ML")
+            self.assertEqual(uma(restored).getForceGroup(), 17)
+            self.assertFalse(uma(restored).getUseGraph())
+            self.assertEqual(uma(restored).getBackend(), "cutlass")
+            self.assertEqual(evaluate(context_for(system, self.pos))[0],
+                             evaluate(context_for(restored, self.pos))[0])
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(Exception, "SHA-256 mismatch"):
+                context_for(restored, self.pos)
+
+    def test_multiple_contexts_reinitialization_and_checkpoint_replay(self):
+        system = self.potential.createSystem(self.top, **OPTIONS)
+        first = app.Simulation(self.top, system, mm.VerletIntegrator(0.0001), REFERENCE)
+        first.context.setPositions(self.pos)
+        e0, f0 = evaluate(first.context)
+        other_pos = np.asarray(self.pos.value_in_unit(NM)).copy()
+        other_pos[0, 0] += 0.05
+        other = context_for(system, other_pos * NM)
+        self.assertFalse(np.array_equal(evaluate(other)[1], f0))
+        del other
+        first.context.reinitialize(preserveState=True)
+        self.assertEqual(evaluate(first.context)[0], e0)
+        first.step(2)
+        snapshot = first.context.createCheckpoint()
+        first.step(2)
+        restarted = app.Simulation(self.top, system, mm.VerletIntegrator(0.0001), REFERENCE)
+        restarted.context.loadCheckpoint(snapshot)
+        restarted.step(2)
+        self.assertEqual(restarted.currentStep, 4)
+        np.testing.assert_array_equal(evaluate(restarted.context)[1], evaluate(first.context)[1])
+
+    def test_disallow_duplicate_particle_unknown_backend_and_mismatched_spin(self):
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            top, system, _ = water_input(True)
+            self.potential.createMixedSystem(top, system, [0, 0], **OPTIONS)
+        with self.assertRaisesRegex(RuntimeError, "backend"):
+            self.potential.createSystem(self.top, **OPTIONS, backend="unregistered")
+        system = self.potential.createSystem(self.top, task="omol", charge=0, spin=3)
+        with self.assertRaisesRegex(Exception, "spin|condition|[Ss]ystem"):
+            context_for(system, self.pos)
+
+    def test_gpu_and_cupotential_request_denied_before_openmm_import(self):
+        env = dict(os.environ)
+        env.pop("NETERO_REVIEWED_SHA", None)
+        code = """
+import sys
+import openmm_uma
+potential = openmm_uma.MLPotential("uma", checkpoint=sys.argv[1])
+calls = [openmm_uma.load_cuda_plugin,
+         lambda: potential.createMixedSystem(None, None, [], task="omol", charge=0, spin=1,
+                                            mm_backend="cupotential")]
+for call in calls:
+    try:
+        call()
+    except RuntimeError as exc:
+        assert "GPU disabled" in str(exc), exc
+    else:
+        raise AssertionError("unapproved call succeeded")
+    assert "openmm" not in sys.modules and "nv_openmm_plugin" not in sys.modules
+"""
+        subprocess.run([sys.executable, "-c", code, MODEL], check=True, env=env)
+
+
+class TestMechanicalEmbedding(unittest.TestCase):
+    def setUp(self):
+        self.potential = MLPotential("uma", checkpoint=MODEL)
+        self.top, self.mm, self.pos = water_input(True)
+
+    def build(self, atoms=ML_ATOMS, **options):
+        return self.potential.createMixedSystem(self.top, self.mm, atoms, forceGroup=5,
+                                                **OPTIONS, **options)
+
+    def test_noncontiguous_selection_no_double_counting_cross_14_and_offsets(self):
+        # Test both a replaced ML 1-4 and a surviving ML-MM 1-4, with particle
+        # and exception offsets applied at a non-default global parameter.
+        nb = nonbonded(self.mm)
+        nb.addException(0, 6, 0.21, 0.28, 0.31)
+        cross = nb.addException(0, 3, 0.27, 0.29, 0.37)
+        nb.addGlobalParameter("offset", 0)
+        nb.addExceptionParameterOffset("offset", cross, 0.1, 0.02, 0.05)
+        nb.addParticleParameterOffset("offset", 3, 0.05, 0.03, 0.0)
+        source = mm.XmlSerializer.serialize(self.mm)
+        mixed = self.build(mlLongRange=False)
+        self.assertEqual(mm.XmlSerializer.serialize(self.mm), source)
+        self.assertEqual([uma(mixed).getParticle(i) for i in range(6)], ML_ATOMS)
+        self.assertTrue(nonbonded(mixed).getExceptionsUsePeriodicBoundaryConditions())
+        self.assertEqual(mixed.getNumConstraints(), 3)
+        self.assertEqual(self.build(mlLongRange=False, removeConstraints=False).getNumConstraints(), 9)
+        # Independent residual-MM control for rigid waters with all intramolecular
+        # bonded terms constrained and thus no bonded energies to remove.
+        residual = mm.XmlSerializer.deserialize(source)
+        mm_nb = nonbonded(residual)
+        for i, j in itertools.combinations(ML_ATOMS, 2):
+            mm_nb.addException(i, j, 0, 1, 0, True)
+        ref = context_for(residual, self.pos)
+        ctx = context_for(mixed, self.pos)
+        ref.setParameter("offset", 0.33)
+        ctx.setParameter("offset", 0.33)
+        e_mm, f_mm = evaluate(ref)
+        ml_pos = [self.pos[i].value_in_unit(NM) for i in ML_ATOMS] * NM
+        e_ml, f_ml, edges = native(ml_pos, self.top.getPeriodicBoxVectors())
+        e, f = evaluate(ctx)
+        self.assertEqual(uma(mixed).getEdgeCount(ctx), edges)
+        self.assertAlmostEqual(e, e_mm + e_ml, places=8)
+        f_mm[ML_ATOMS] += f_ml
+        np.testing.assert_allclose(f, f_mm, atol=1e-8, rtol=1e-11)
+        self.assertAlmostEqual(evaluate(ctx, {5})[0], e_ml, places=9)
+
+    def test_periodic_ml_long_range_and_link_atom_projection(self):
+        with self.assertRaisesRegex(ValueError, "mlLongRange"):
+            self.build()
+        long_range = self.build(mlLongRange=True)
+        cv, = [f for f in long_range.getForces() if isinstance(f, mm.CustomCVForce)]
+        self.assertEqual(cv.getEnergyFunction(), "-excludeForce")
+        self.assertEqual(cv.getCollectiveVariable(0).getNonbondedMethod(), mm.NonbondedForce.PME)
+        info = self.build(ML_ATOMS[:-1], mlLongRange=False, returnInfo=True,
+                          linkAtomDistances=[(6, 8, 0.087 * NM)])
+        system = info["system"]
+        self.assertEqual(info["oldToNew"], list(range(9)))
+        self.assertEqual(info["topology"].getNumAtoms(), 10)
+        self.assertEqual(uma(system).getParticle(5), 9)
+        self.assertTrue(system.isVirtualSite(9))
+        positions = np.vstack([self.pos.value_in_unit(NM), np.zeros(3)])
+        ctx = context_for(system, positions * NM)
+        _, actual = evaluate(ctx, {5})
+        xyz = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(NM)
+        _, forces, _ = native(xyz[ML_ATOMS[:-1]+[9]] * NM, self.top.getPeriodicBoxVectors())
+        # For cap = O + d * normalize(H - O), the H Jacobian projects onto
+        # directions perpendicular to the original O-H bond.
+        bond = xyz[8] - xyz[6]
+        distance = np.linalg.norm(bond)
+        u = bond / distance
+        f_h = 0.087 / distance * (forces[-1] - u * np.dot(u, forces[-1]))
+        np.testing.assert_allclose(actual[8], f_h, rtol=1e-10, atol=1e-9)
+        np.testing.assert_allclose(actual[6], forces[3] + forces[-1] - f_h, rtol=1e-10, atol=1e-9)
+
+    def test_pme_subtraction_covers_neutral_link_site(self):
+        system = self.build(ML_ATOMS[:-1], mlLongRange=True)
+        cv, = [f for f in system.getForces() if isinstance(f, mm.CustomCVForce)]
+        correction = cv.getCollectiveVariable(0)
+        self.assertEqual(correction.getNumParticles(), system.getNumParticles())
+        self.assertEqual(correction.getParticleParameters(9)[0].value_in_unit(unit.elementary_charge), 0)
+        positions = np.vstack([self.pos.value_in_unit(NM), np.zeros(3)])
+        ctx = context_for(system, positions * NM)
+        self.assertTrue(np.isfinite(evaluate(ctx)[0]))
+
+    def test_rejected_triclinic_box_trial_and_mixed_simulation_step(self):
+        top, system, pos = make_system(MODEL)
+        simulation = app.Simulation(top, system, mm.VerletIntegrator(0.0001), REFERENCE)
+        ctx = simulation.context
+        ctx.setPositions(pos)
+        original = ctx.createCheckpoint()
+        e0, f0 = evaluate(ctx)
+        ctx.setPeriodicBoxVectors(mm.Vec3(3.7, 0, 0), mm.Vec3(0.3, 3.9, 0), mm.Vec3(-0.3, 0.1, 4))
+        ctx.setPositions(np.asarray(pos.value_in_unit(NM)) * 1.04 * NM)
+        self.assertNotEqual(evaluate(ctx)[0], e0)
+        ctx.loadCheckpoint(original)
+        e, f = evaluate(ctx)
+        self.assertAlmostEqual(e, e0, places=9)
+        np.testing.assert_allclose(f, f0, atol=1e-9, rtol=1e-12)
+        simulation.step(2)
+        self.assertEqual(simulation.currentStep, 2)
+        self.assertTrue(np.isfinite(evaluate(ctx)[1]).all())
+
+
+if __name__ == "__main__":
+    unittest.main()
