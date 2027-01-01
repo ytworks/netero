@@ -2,25 +2,23 @@
 
 ## Product
 
-netero's product scope, architecture, and runtime environment are not decided yet.
-This repository starts with a minimal development harness so contributors and
-coding agents can carry context, decisions, and verification results across
-sessions.
+netero targets native UMA-S and UMA-M inference for OpenMM, including optional
+ytworks/cuPotential integration. The target is a 100x speedup per single
+trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-The [development harness](docs/plans/2027-01-01-development-harness.md) is
-complete. Shared rules, plan templates, `scripts/check_progress_size.py`,
-`tests/test_harness.py`, the Claude Code SessionStart hook
-(`.claude/settings.json`), and [CI](.github/workflows/ci.yml) are in place.
-
-Verified locally on Python 3.9.6: `check_progress_size.py`, 7 unit tests
-(covering section order, size boundaries, entry counting, fenced examples, CLI
-exit codes, and the SessionStart hook command in a shell), and `git diff --check`.
-Not verified yet: a live Claude Code session startup and GitHub Actions CI run
-(pending push). Product scope and runtime stack remain undecided.
+The [native plugin plan](docs/plans/2027-01-01-openmm-uma.md) is planned. The
+development harness passes its seven tests. Production inputs, reference runs
+and licensed checkpoints have not been identified. No GPU activity is allowed
+until the owner explicitly clears the reviewed revision in the chat.
 
 ## Change Log
+
+### 2027-01-01 — Plan the UMA plugin
+
+Defined the two model targets, offline validation and owner review boundary in
+the [implementation plan](docs/plans/2027-01-01-openmm-uma.md).
 
 ### 2027-01-01 — Check the progress log at session start and in CI
 
