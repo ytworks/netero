@@ -14,6 +14,18 @@ builder = SimpleNamespace(**runpy.run_path(str(ROOT / "tools/cupo/build.py")))
 
 
 class BuildTests(unittest.TestCase):
+    def test_host_linker_gets_the_staged_cuda_static_libraries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            toolkit = Path(directory)
+            (toolkit / "lib").mkdir()
+            for name in ("libcudadevrt.a", "libcudart_static.a"):
+                (toolkit / "lib" / name).touch()
+            env = {}
+            builder.configure_linker(env, toolkit)
+            self.assertEqual(env["LIBRARY_PATH"], str(toolkit / "lib"))
+            self.assertEqual(env["LDFLAGS"], f'-L"{toolkit}/lib"')
+            self.assertNotIn("LD_LIBRARY_PATH", env)
+
     def test_refusal_precedes_plugin_discovery(self):
         # Load the real guard directly for stdlib-only discovery on Python 3.9.
         folder = ROOT / "python/openmm_uma"

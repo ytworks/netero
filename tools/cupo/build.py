@@ -68,6 +68,18 @@ def build_env(prefix, work, release):
     return env
 
 
+def configure_linker(env, toolkit):
+    # Skipping CMake's CUDA ABI probe also skips its implicit link directories.
+    # The final C++ link needs both static archives from this exact toolkit.
+    for directory in ("lib", "lib64", "targets/x86_64-linux/lib"):
+        lib = toolkit / directory
+        if all((lib / name).is_file() for name in ("libcudadevrt.a", "libcudart_static.a")):
+            env["LIBRARY_PATH"] = str(lib)
+            env["LDFLAGS"] = f'-L"{lib}"'
+            return
+    raise RuntimeError(f"Missing libcudadevrt.a or libcudart_static.a under {toolkit}")
+
+
 def audit(build_dir, package, env):
     """Static inspection only. In particular, never run ldd or dlopen."""
     commands = json.loads((build_dir / "compile_commands.json").read_text())
@@ -113,6 +125,7 @@ def build(work, prefix, release, destination):
     version = json.loads((toolkit / "version.json").read_text())["cuda"]["version"]
     if version != PIN["cuda_toolkit"]:
         raise RuntimeError(f"Wrong toolkit {version}")
+    configure_linker(env, toolkit)
     plugin = work / "plugins/openmm"
     # This is the fork's own runtime installer, pinned exclusively to its
     # upstream libcupo release. Checks SHA256SUMS before extracting build/.
