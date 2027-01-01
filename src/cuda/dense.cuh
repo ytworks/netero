@@ -1,4 +1,5 @@
 #pragma once
+#include "ops.h"
 #include <cublasLt.h>
 #include <cutlass/gemm/device/gemm.h>
 #include <memory>
@@ -6,99 +7,169 @@
 #include <tuple>
 #include <map>
 
-namespace netero {
-namespace cuda_native {
+namespace netero::cuda_native {
 inline void checkBlas(cublasStatus_t s) {
     if (s!=CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLASLt failure "+std::to_string(int(s)));
 }
+constexpr size_t workspaceBytes=32u<<20;
+
+// X W^T is W X^T in column-major notation. In the adjoint the first
+// operand is transposed, and the reduction dimension and output swap.
 struct LtPlan {
     cublasLtMatmulDesc_t op{};
     cublasLtMatrixLayout_t w{},x{},y{};
-    // The row-major linear map X W^T is W X^T in column-major form.
-    LtPlan(int m,int n,int k,bool back) {
-        checkBlas(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32F_PEDANTIC,CUDA_R_32F));
+    cublasLtMatmulPreference_t pref{};
+    cublasLtMatmulHeuristicResult_t result{};
+    bool usable=false;
+    void prepare(cublasLtHandle_t h,int m,int n,int k,bool back,const float* bias,bool tf32) {
+        auto compute=tf32?CUBLAS_COMPUTE_32F_FAST_TF32:CUBLAS_COMPUTE_32F_PEDANTIC;
+        checkBlas(cublasLtMatmulDescCreate(&op,compute,CUDA_R_32F));
         cublasOperation_t t=back?CUBLAS_OP_N:CUBLAS_OP_T;
         checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSA,&t,sizeof(t)));
+        if (bias) {
+            auto ep=CUBLASLT_EPILOGUE_BIAS;
+            checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_EPILOGUE,&ep,sizeof(ep)));
+            checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_BIAS_POINTER,&bias,sizeof(bias)));
+        }
         checkBlas(cublasLtMatrixLayoutCreate(&w,CUDA_R_32F,back?n:k,back?k:n,back?n:k));
         checkBlas(cublasLtMatrixLayoutCreate(&x,CUDA_R_32F,k,m,k));
         checkBlas(cublasLtMatrixLayoutCreate(&y,CUDA_R_32F,n,m,n));
+        checkBlas(cublasLtMatmulPreferenceCreate(&pref));
+        checkBlas(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                       &workspaceBytes,sizeof(workspaceBytes)));
+        int count=0;
+        auto status=cublasLtMatmulAlgoGetHeuristic(h,op,w,x,y,y,pref,1,&result,&count);
+        if (status==CUBLAS_STATUS_NOT_SUPPORTED) return;
+        checkBlas(status);
+        usable=count && result.state==CUBLAS_STATUS_SUCCESS && result.workspaceSize<=workspaceBytes;
     }
     ~LtPlan() {
-        cublasLtMatmulDescDestroy(op);
-        cublasLtMatrixLayoutDestroy(w);
-        cublasLtMatrixLayoutDestroy(x);
-        cublasLtMatrixLayoutDestroy(y);
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (op) cublasLtMatmulDescDestroy(op);
+        if (w) cublasLtMatrixLayoutDestroy(w);
+        if (x) cublasLtMatrixLayoutDestroy(x);
+        if (y) cublasLtMatrixLayoutDestroy(y);
     }
 };
+
+// 64 x 64 tile with 4 x 4 independent register accumulators per lane.
+// For SO(3), grid.z enumerates harmonics, reusing W_l across its 2l+1 slices.
+// The activation stride is H*C. Only l=0 takes a bias.
+template<bool Back> __global__ void tiled(int rows,Matrix a,const float* input,float* out,
+                                         int H,float alpha,bool add) {
+    __shared__ float x[64][17],w[16][65];
+    int n=Back?a.k:a.n,k=Back?a.n:a.k,h=blockIdx.z;
+    int tx=threadIdx.x,ty=threadIdx.y,bx=blockIdx.x*64;
+    a.w+=degree(h)*a.k*a.n;
+    for (int by=blockIdx.y*64;by<rows;by+=gridDim.y*64) {
+        float acc[4][4]={};
+        for (int t=0;t<k;t+=16) {
+            #pragma unroll
+            for (int i=0;i<4;i++) {
+                int r=by+ty+16*i;
+                x[ty+16*i][tx]=(r<rows && t+tx<k)?input[(size_t(r)*H+h)*k+t+tx]:0;
+                if constexpr (Back) {
+                    int j=bx+tx+16*i;
+                    w[ty][tx+16*i]=(j<n && t+ty<k)?a.w[(t+ty)*n+j]:0;
+                } else {
+                    int j=bx+ty+16*i;
+                    w[tx][ty+16*i]=(j<n && t+tx<k)?a.w[j*k+t+tx]:0;
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int z=0;z<16;z++) {
+                #pragma unroll
+                for (int i=0;i<4;i++) {
+                    #pragma unroll
+                    for (int j=0;j<4;j++) acc[i][j]+=x[ty+16*i][z]*w[z][tx+16*j];
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int i=0;i<4;i++) {
+            #pragma unroll
+            for (int j=0;j<4;j++) {
+                int r=by+ty+16*i,col=bx+tx+16*j;
+                if (r<rows && col<n) {
+                    size_t pos=(size_t(r)*H+h)*n+col;
+                    float bias=(!Back && !h && a.bias)?a.bias[col]:0;
+                    out[pos]=(add?out[pos]:0)+alpha*acc[i][j]+bias;
+                }
+            }
+        }
+    }
+}
+inline void tiles(int rows,Matrix a,const float* x,float* y,bool back,int H,
+                  float alpha,bool add,cudaStream_t stream) {
+    dim3 grid(((back?a.k:a.n)+63)/64,std::min(65535,(rows+63)/64),H);
+    if (back) tiled<true><<<grid,dim3(16,16),0,stream>>>(rows,a,x,y,H,alpha,add);
+    else tiled<false><<<grid,dim3(16,16),0,stream>>>(rows,a,x,y,H,alpha,add);
+}
 __global__ void addBias(float* out,const float* bias,size_t count,int n) {
     size_t j=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if (j<count) out[j]+=bias[j%n];
 }
-
-// Tile X and W separately. Each warp reuses the loaded tile, and the
-// transpose stride includes one pad element to avoid shared bank conflicts.
-template<bool Back> __global__ void customGemm(Step s,const GridState* state) {
-    __shared__ float x[16][17],w[16][17];
-    int r=s.op.p?s.op.p:1;
-    int rows=(s.op.edge?state->total:s.spec.n)*r;
-    int n=(Back?s.aw:s.op.width)/r,k=(Back?s.op.width:s.aw)/r;
-    int tx=threadIdx.x,ty=threadIdx.y,col=blockIdx.x*16+tx;
-    size_t row=(size_t(blockIdx.z)*gridDim.y+blockIdx.y)*16+ty;
-    if (row-ty>=size_t(rows)) return;
-    const float* input=Back?s.grad:s.a;
-    float value=0;
-    for (int t=0;t<k;t+=16) {
-        x[ty][tx]=(row<size_t(rows) && t+tx<k)?input[row*k+t+tx]:0;
-        int j=blockIdx.x*16+ty;
-        if (Back) w[ty][tx]=(col<n && t+ty<k)?s.weights[size_t(t+ty)*n+col]:0;
-        else w[tx][ty]=(j<n && t+tx<k)?s.weights[size_t(j)*k+t+tx]:0;
-        __syncthreads();
-        #pragma unroll
-        for (int z=0;z<16;z++) value+=x[ty][z]*w[z][tx];
-        __syncthreads();
-    }
-    if (row<size_t(rows) && col<n) {
-        if (Back) s.da[row*n+col]+=value;
-        else s.out[row*n+col]=value+s.weights[size_t(k)*n+col];
-    }
-}
-
 struct Dense {
     cublasLtHandle_t handle{};
-    std::map<std::tuple<int,int,int,bool>,std::unique_ptr<LtPlan>> plans;
+    using Key=std::tuple<int,int,int,bool,const float*>;
+    std::map<Key,std::unique_ptr<LtPlan>> plans;
     std::string mode;
-    explicit Dense(const std::string& backend):mode(backend) {
+    bool tf32;
+    void* workspace=nullptr;
+    long long fallbacks=0;
+    Dense(const std::string& backend,const std::string& math):mode(backend),tf32(math=="tf32") {
+        if (math!="fp32" && !(tf32 && mode=="cublaslt"))
+            throw std::invalid_argument("UMA TF32 requires explicit cuBLASLt selection");
         if (mode=="cublaslt") checkBlas(cublasLtCreate(&handle));
         else if (mode!="cutlass" && mode!="custom") throw std::invalid_argument("unknown UMA GEMM backend");
     }
-    ~Dense(){ if (handle) cublasLtDestroy(handle); }
-    template<bool Back> void run(Step s,int rows,cudaStream_t stream) {
-        int r=s.op.p?s.op.p:1,m=rows*r,n=(Back?s.aw:s.op.width)/r,k=(Back?s.op.width:s.aw)/r;
-        const float *input=Back?s.grad:s.a;
-        float *dest=Back?s.da:s.out;
-        float alpha=1,beta=Back?1:0;
+    ~Dense(){plans.clear(); if (handle) cublasLtDestroy(handle);}
+    template<bool Back> void run(int m,Matrix a,const float* input,float* dest,float alpha,
+                                 bool add,cudaStream_t stream,bool warm) {
+        int n=Back?a.k:a.n,k=Back?a.n:a.k;
+        auto bias=Back?nullptr:a.bias;
+        float beta=add?1:0;
         if (mode=="cublaslt") {
-            auto& layout=plans[std::make_tuple(m,n,k,Back)];
-            if (!layout) layout=std::make_unique<LtPlan>(m,n,k,Back);
-            auto& p=*layout;
-            checkBlas(cublasLtMatmul(handle,p.op,&alpha,s.weights,p.w,input,p.x,&beta,
-                                    dest,p.y,dest,p.y,nullptr,nullptr,0,stream));
-        } else {
+            auto key=Key{m,n,k,Back,bias};
+            auto it=plans.find(key);
+            if (it==plans.end()) {
+                if (!warm) throw std::logic_error("unexpected UMA matrix shape during execution");
+                auto plan=std::make_unique<LtPlan>();
+                plan->prepare(handle,m,n,k,Back,bias,tf32);
+                if (!plan->usable && tf32) throw std::runtime_error("no cuBLASLt TF32 algorithm for shape");
+                it=plans.emplace(key,std::move(plan)).first;
+                if (!it->second->usable) ++fallbacks;
+            } else if (warm) return;
+            const auto& p=*it->second;
+            if (p.usable) {
+                checkBlas(cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
+                                         dest,p.y,dest,p.y,&p.result.algo,workspace,workspaceBytes,stream));
+                return;
+            }
+        } else if (mode=="cutlass") {
             using Row=cutlass::layout::RowMajor;
             using Col=cutlass::layout::ColumnMajor;
             using B=typename std::conditional<Back,Row,Col>::type;
-            // SIMT FP32, no tensor input down-conversion.
+            // Portable SIMT kernel instantiated for sm_120 by nvcc. Avoid
+            // alignment assumptions for the one-column energy projection.
             using Kernel=cutlass::gemm::device::Gemm<float,Row,float,B,float,Row,float,
                          cutlass::arch::OpClassSimt,cutlass::arch::Sm80>;
-            typename Kernel::Arguments args({m,n,k},{input,k},{s.weights,Back?n:k},
+            typename Kernel::Arguments args({m,n,k},{input,k},{a.w,Back?n:k},
                                              {dest,n},{dest,n},{alpha,beta});
-            Kernel kernel;
-            if (kernel(args,nullptr,stream)!=cutlass::Status::kSuccess)
-                throw std::runtime_error("CUTLASS FP32 GEMM rejected shape");
+            if (n>1 && k>1 && Kernel::can_implement(args)==cutlass::Status::kSuccess &&
+                Kernel::get_workspace_size(args)<=workspaceBytes) {
+                Kernel kernel;
+                if (kernel(args,workspace,stream)!=cutlass::Status::kSuccess)
+                    throw std::runtime_error("CUTLASS FP32 GEMM failed");
+                if (bias) addBias<<<(size_t(m)*n+255)/256,256,0,stream>>>(dest,bias,size_t(m)*n,n);
+                return;
+            }
+            if (warm && plans.emplace(Key{m,n,k,Back,bias},nullptr).second) ++fallbacks;
         }
-        if (!Back) addBias<<<(size_t(m)*n+255)/256,256,0,stream>>>(dest,s.weights+size_t(n)*k,size_t(m)*n,n);
+        if (!warm) tiles(m,a,input,dest,Back,1,alpha,add,stream);
     }
 };
-}
 }

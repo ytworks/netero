@@ -1,0 +1,105 @@
+#pragma once
+#include "neighbors.cuh"
+#include "network.h"
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
+#include <climits>
+
+namespace netero::cuda_native {
+struct Team {
+    int rank;
+    static constexpr int size=128;
+    __device__ float sum(float v) const {
+        __shared__ float partial[size/32];
+        for (int d=16;d;d/=2) v+=__shfl_down_sync(0xffffffffu,v,d);
+        if (!(rank%32)) partial[rank/32]=v;
+        __syncthreads();
+        if (rank<32) {
+            v=rank<size/32?partial[rank]:0;
+            for (int d=16;d;d/=2) v+=__shfl_down_sync(0xffffffffu,v,d);
+            if (!rank) partial[0]=v;
+        }
+        __syncthreads();
+        v=partial[0];
+        __syncthreads();
+        return v;
+    }
+    __device__ Vec vectorSum(Vec v) const {
+        return {sum(v.x),sum(v.y),sum(v.z)};
+    }
+};
+template<class F> __global__ void bulk(int n,int w,F f) {
+    size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i<size_t(n)*w) f(int(i/w),int(i%w));
+}
+template<class F> __global__ void perRow(F f) {
+    f(blockIdx.x,Team{int(threadIdx.x)});
+}
+__global__ void reduceEnergy(const float* input,double* output,int n,double scale,double offset) {
+    __shared__ double partial[256];
+    int tid=threadIdx.x;
+    double value=0;
+    for (int j=tid;j<n;j+=blockDim.x) value+=input[j];
+    partial[tid]=value;
+    __syncthreads();
+    for (int d=128;d;d>>=1) {
+        if (tid<d) partial[tid]+=partial[tid+d];
+        __syncthreads();
+    }
+    if (!tid) *output=partial[0]*scale+offset;
+}
+__global__ void resetState(GridState* state) {
+    *state=GridState{};
+    state->rebuild=1;
+}
+__global__ void setRebuild(GridState* state,cudaGraphConditionalHandle handle) {
+    cudaGraphSetConditional(handle,state->rebuild && !state->invalid);
+}
+__global__ void finishSearch(Search g) {
+    int last=g.spec.n-1;
+    g.state->total=g.offset[last]+g.activeCounts[last];
+    // Physical capacity is bounded from the box before launch. Never launch
+    // a network on a truncated list, even for corrupt/nonfinite input.
+    if (g.state->invalid || g.state->degree>g.stride || g.state->total>g.capacity)
+        __trap();
+    g.state->rebuild=0;
+}
+__global__ void setWindow(Window* w,GridState* g,int rows,cudaGraphConditionalHandle handle,bool first) {
+    *w=Window::cover(first?0:w->start+w->count,g->total,rows);
+    cudaGraphSetConditional(handle,w->count!=0);
+}
+__global__ void eagerWindow(Window* w,Window value) {*w=value;}
+__global__ void rotations(Batch batch,const Basis* basis,int* key,int* order) {
+    int row=threadIdx.x,i=blockIdx.x,L=batch.L;
+    if (!row) {
+        order[i]=i;
+        key[i]=i<batch.window->count?batch.edge(i).src:INT_MAX;
+    }
+    if (i>=batch.window->count || row>=5*L-1) return;
+    for (int l=0;l<=L;l++) {
+        int m=l<2?l:2;
+        if (row<2*m+1) {
+            rotateRow(batch.edge(i),l,row-m,*basis,
+                      const_cast<Jet*>(batch.rotations)+size_t(i)*rotationSize(L));
+            return;
+        }
+        row-=2*m+1;
+    }
+}
+// The active edge list is already ordered by dst. A stable radix permutation
+// gives the opposite direction without nondeterministic scatter-adds.
+__global__ void boundaries(Batch b,int n,const int* sorted,int* src,int* dst) {
+    int atom=blockIdx.x*blockDim.x+threadIdx.x;
+    if (atom>n) return;
+    for (int side=0;side<2;side++) {
+        int lo=0,hi=b.window->count;
+        while (lo<hi) {
+            int mid=(lo+hi)/2;
+            int key=side?sorted[mid]:b.edge(mid).dst;
+            if (key<atom) lo=mid+1;
+            else hi=mid;
+        }
+        (side?src:dst)[atom]=lo;
+    }
+}
+}

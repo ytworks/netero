@@ -1,150 +1,155 @@
 #include "gpu.h"
-#include "neighbors.cuh"
+#include "graph.cuh"
+#include "chunks.cuh"
 #include "dense.cuh"
 #include <array>
 #include <cstdlib>
-#include <algorithm>
-#include <limits>
 #include <utility>
 
 namespace netero {
 namespace cuda_native {
-void check(cudaError_t error) {
-    if (error!=cudaSuccess) throw std::runtime_error(std::string("UMA CUDA: ")+cudaGetErrorString(error));
-}
 template<class T> struct Device {
     T* p=nullptr;
-    size_t capacity=0;
     Device()=default;
     Device(const Device&)=delete;
     Device& operator=(const Device&)=delete;
-    ~Device() {if (p) cudaFree(p);}
-    void reserve(size_t n) {
-        if (capacity>=n) return;
-        if (n>SIZE_MAX/sizeof(T)) throw std::overflow_error("workspace too large");
-        if (p) {check(cudaFree(p)); p=nullptr; capacity=0;}
-        check(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));
-        capacity=n;
+    ~Device(){if(p) cudaFree(p);}
+    void allocate(size_t n) {
+        if (p || n>SIZE_MAX/sizeof(T)) throw std::overflow_error("invalid UMA workspace size");
+        if (n) check(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));
     }
-    void copy(const T* src,size_t size,cudaStream_t queue) {
-        reserve(size);
-        if (size) check(cudaMemcpyAsync(p,src,size*sizeof(T),cudaMemcpyHostToDevice,queue));
+    void upload(const T* src,size_t n,cudaStream_t stream) {
+        allocate(n);
+        check(cudaMemcpyAsync(p,src,n*sizeof(T),cudaMemcpyHostToDevice,stream));
     }
 };
-__global__ void rotations(const GridState* state,const Edge* edges,Jet* rot,const Basis* basis,int L) {
-    int row=threadIdx.x, i=blockIdx.x;
-    if (i>=state->total || row>=5*L-1) return;
-    for (int l=0;l<=L;l++) {
-        int m=l<2?l:2;
-        if (row<2*m+1) {
-            rotateRow(edges[i],l,row-m,*basis,rot+size_t(i)*rotationSize(L));
-            return;
-        }
-        row-=2*m+1;
+// Allocation and all shape-dependent temporaries are committed as one unit.
+// On an allocation error the previous buffers and executable graphs survive.
+struct Storage {
+    int stride,capacity,rows;
+    Device<Image> candidates;
+    Device<Edge> edges;
+    Device<Jet> rotation;
+    Device<Vec> derivative;
+    Device<int> key,sorted,index,order;
+    Device<float> arena;
+    Device<unsigned char> sort;
+    size_t sortBytes=0;
+    Storage(const Parameters& p,int degree,int chunk,cudaStream_t stream)
+        :stride(degree),capacity(degree*p.N),rows(int(std::min(size_t(chunk),(size_t(capacity)+15)/16*16))) {
+        candidates.allocate(capacity); edges.allocate(capacity);
+        rotation.allocate(size_t(rows)*rotationSize(p.L)); derivative.allocate(rows);
+        key.allocate(rows); sorted.allocate(rows); index.allocate(rows); order.allocate(rows);
+        size_t size=Nodes(p,nullptr).total+Chunk(p,rows,nullptr).total;
+        arena.allocate(size);
+        check(cudaMemsetAsync(arena.p,0,size*sizeof(float),stream));
+        check(cub::DeviceRadixSort::SortPairs(nullptr,sortBytes,key.p,sorted.p,index.p,order.p,rows,0,32,stream));
+        sort.allocate(sortBytes);
     }
-}
-template<bool Back,int Kind> __global__ void compute(Step step,const GridState* state) {
-    size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-    if (i>=step.threads(state->total,Back)) return;
-    if constexpr (Kind==Gather || Kind==Scatter) {
-        step.op.code=Kind;
-        step.rotate<Back>(i);
-    } else step.run<Back>(i);
-}
-__global__ void seed(float* values,int n,float scale) {
-    int j=blockIdx.x*blockDim.x+threadIdx.x;
-    if (j<n) values[j]=scale;
-}
-__global__ void reduceEnergy(const float* input,double* output,int n,double scale,double offset) {
-    __shared__ double partial[256];
-    int tid=threadIdx.x;
-    double value=0;
-    for (int j=tid;j<n;j+=blockDim.x) value+=input[j];
-    partial[tid]=value;
-    __syncthreads();
-    for (int d=128;d;d>>=1) {
-        if (tid<d) partial[tid]+=partial[tid+d];
-        __syncthreads();
-    }
-    if (tid==0) *output=partial[0]*scale+offset;
-}
-
-struct Capture {
-    cudaGraphExec_t instance=nullptr;
-    bool recorded=false;
-    void reset() {if (instance) cudaGraphExecDestroy(instance); instance=nullptr;}
-    ~Capture(){reset();}
 };
 }
 using namespace cuda_native;
 struct GpuEngine::Impl {
     Model m;
     Dense dense;
-    bool graph,grid;
-    int stride=0,capacity=0;
-    long long captures=0,replays=0,recaptures=0;
-    std::vector<size_t> woffset;
-    Device<float> weights,arena;
+    bool graph,grid,warm=false;
+    int chunk,eagerCount=0;
+    long long captures=0,replays=0,recaptures=0,syncs=0;
+    Device<float> weights,csd,limits;
     Device<double> sum;
     Device<Vec> base,shift,force;
-    Device<Jet> rotationsData;
-    Device<Edge> edges;
-    Device<Image> candidates;
-    Device<int> indices;
+    Device<int> atoms,indices,src,dst;
     Device<GridState> flags;
+    Device<Window> window;
     Device<Basis> basis;
-    std::unique_ptr<Layout> layout[2];
+    Device<unsigned char> scan,workspace;
+    size_t scanBytes=0;
+    std::unique_ptr<Parameters> params;
+    std::unique_ptr<Storage> storage;
     std::array<Capture,4> graphs;
-    cudaStream_t captureStream=nullptr,queue=nullptr;
+    Stream capture,body;
+    cudaStream_t queue,launch;
     cudaEvent_t ready=nullptr;
 
     Impl(const std::string& file,const std::vector<int>& z,const std::string& task,int charge,
-         int spin,void* stream,bool graph,const std::string& backend)
-        :m(file,z,task,charge,spin),dense(backend),graph(graph),grid(m.n>=64) {
-        queue=static_cast<cudaStream_t>(stream);
+         int spin,void* stream,bool graph,const std::string& backend,const std::string& math,int chunkSize)
+        :m(file,z,task,charge,spin),dense(backend,math),graph(graph),grid(m.n>=64),
+         chunk(chunkLimit(chunkSize)),queue(static_cast<cudaStream_t>(stream)),launch(queue) {
         if (auto mode=getenv("NETERO_SEARCH")) grid=std::string(mode)=="cells";
+        std::map<std::string,size_t> offsets;
         size_t size=0;
-        for (const auto& op:m.ops) {
-            woffset.push_back(size);
-            size=(size+op.count+63)/64*64;
+        for (auto& [name,tensor]:m.tensors) {
+            offsets[name]=size;
+            size=(size+tensor.size()+63)/64*64;
         }
-        weights.reserve(size);
-        for (size_t i=0;i<m.ops.size();i++) {
-            auto& w=m.ops[i].weights;
-            if (w.empty()) continue;
-            check(cudaMemcpyAsync(weights.p+woffset[i],w.data(),w.size()*sizeof(float),
+        weights.allocate(size);
+        for (auto& [name,tensor]:m.tensors)
+            check(cudaMemcpyAsync(weights.p+offsets.at(name),tensor.data(),tensor.size()*sizeof(float),
                                   cudaMemcpyHostToDevice,queue));
-        }
+        csd.upload(m.csd.data(),m.csd.size(),queue);
+        atoms.upload(m.z.data(),m.z.size(),queue);
+        params=std::make_unique<Parameters>(m,[&](const std::string& name,int count) {
+            if (int(m.tensors.at(name).size())!=count) throw std::runtime_error("unexpected shape "+name);
+            return weights.p+offsets.at(name);
+        },csd.p,atoms.p);
         Basis hostBasis;
-        basis.copy(&hostBasis,1,queue);
-        indices.reserve(4*m.n);
-        force.reserve(m.n); base.reserve(m.n); shift.reserve(m.n); sum.reserve(1);
-        int initial=m.n*std::min(32,std::max(1,m.n-1));
-        if (auto v=getenv("NETERO_EDGE_CAPACITY")) initial=std::max(1,std::stoi(v));
-        grow(std::min(64,m.n+8),initial);
-        check(cudaStreamSynchronize(queue)); // release host tensors only after upload
-        for (auto& op:m.ops) std::vector<float>().swap(op.weights);
-        check(cudaStreamCreateWithFlags(&captureStream,cudaStreamNonBlocking));
+        basis.upload(&hostBasis,1,queue);
+        int n=m.n;
+        indices.allocate(size_t(5)*n); src.allocate(n+1); dst.allocate(n+1);
+        limits.allocate(n); force.allocate(n); base.allocate(n); shift.allocate(n);
+        sum.allocate(1); flags.allocate(1); window.allocate(1);
+        check(cudaMemsetAsync(base.p,0,n*sizeof(Vec),queue));
+        check(cub::DeviceScan::ExclusiveSum(nullptr,scanBytes,indices.p+4*n,indices.p+3*n,n,queue));
+        scan.allocate(scanBytes);
+        if (backend!="custom") {
+            workspace.allocate(workspaceBytes);
+            dense.workspace=workspace.p;
+        }
+        resetState<<<1,1,0,queue>>>(flags.p);
+        int initial=n;
+        if (auto v=getenv("NETERO_EDGE_CAPACITY")) initial=std::max(1,std::stoi(v)/n);
+        grow(initial);
+        check(cudaStreamSynchronize(queue));
+        m.tensors.clear();
         check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
         check(cudaEventRecord(ready,queue));
     }
     ~Impl() {
         if (ready) {cudaEventSynchronize(ready); cudaEventDestroy(ready);}
-        if (captureStream) cudaStreamDestroy(captureStream);
     }
-    void grow(int degree,int count) {
-        if (degree<=0 || count<=0 || size_t(degree)*m.n>INT32_MAX)
-            throw std::overflow_error("UMA edge capacity exceeds 32-bit indices");
-        for (auto& g:graphs) g.reset();
-        stride=degree; capacity=count;
-        candidates.reserve(size_t(stride)*m.n); edges.reserve(capacity);
-        rotationsData.reserve(size_t(capacity)*rotationSize(m.l));
-        for (int i=0;i<2;i++) layout[i]=std::make_unique<Layout>(m,capacity,i!=0);
-        arena.reserve(std::max(layout[0]->size,layout[1]->size));
-        GridState init{};
-        init.rebuild=1;
-        flags.copy(&init,1,queue);
-        check(cudaMemsetAsync(base.p,0,m.n*sizeof(Vec),queue));
+    // Any accepted displacement satisfies |r_i* . d| <= radius |r_i*|.
+    // An interval of length w contains at most floor(w)+1 integer images.
+    // Reserve this bound using the box already available in OpenMM on the
+    // host. Normal force-only evaluations require no device status transfer.
+    int bound(const float* hostBox) const {
+        Cell c;
+        if (!c.init(hostBox)) throw std::runtime_error("invalid UMA box");
+        double degree=m.n;
+        if (hostBox) for (auto v:{c.ra,c.rb,c.rc})
+            degree*=1+std::floor(2.00001*(m.cutoff+padding)*std::sqrt(dot(v,v)));
+        if (!(degree<=INT_MAX/m.n)) throw std::overflow_error("UMA image reserve exceeds 32-bit indices");
+        return int(degree);
+    }
+    void grow(int degree) {
+        if (degree>INT_MAX/m.n) throw std::overflow_error("UMA candidate count exceeds 32-bit indices");
+        if (storage && degree<=storage->stride) return;
+        auto next=std::make_unique<Storage>(*params,degree,chunk,queue);
+        storage.swap(next);
+        launch=queue;
+        warm=true;
+        try {
+            // Exercise the actual addresses, shapes and epilogues outside
+            // capture, with initialized scratch and no coordinate reads.
+            Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(true,true);
+            check(cudaPeekAtLastError());
+        } catch (...) {
+            warm=false;
+            storage.swap(next);
+            throw;
+        }
+        warm=false;
+        for(auto& g:graphs) g.reset();
+        resetState<<<1,1,0,queue>>>(flags.p);
     }
     GridState status() const {
         GridState result;
@@ -155,119 +160,117 @@ struct GpuEngine::Impl {
     }
     void neighbors(const float* xyz,const float* box) {
         int n=m.n, blocks=(n+127)/128;
-        for (;;) {
-            Search g{m,flags.p,stride,capacity,grid,indices.p,indices.p+n,indices.p+2*n,
-                     indices.p+3*n,base.p,shift.p,candidates.p,edges.p};
-            checkBox<<<1,1,0,queue>>>(g,box);
-            checkMove<<<blocks,128,0,queue>>>(g,xyz);
-            clearGrid<<<blocks,128,0,queue>>>(g);
-            binAtoms<<<blocks,128,0,queue>>>(g,xyz);
-            buildCandidates<<<blocks,128,0,queue>>>(g,xyz);
-            compact<false><<<blocks,128,0,queue>>>(g,xyz);
-            prefix<<<1,1,0,queue>>>(g);
-            compact<true><<<blocks,128,0,queue>>>(g,xyz);
-            check(cudaPeekAtLastError());
-            // Confirm capacity and invalid-input flags before entering the
-            // fixed-size graph. Only neighbor metadata is copied to the host.
-            auto info=status();
-            if (info.degree<=stride && info.total<=capacity) break;
-            grow(info.degree>stride?info.degree+info.degree/4:stride,
-                 info.total>capacity?info.total+info.total/4:capacity);
-        }
-    }
-    template<bool Back> void launch(Step s,cudaStream_t stream) {
-        int rows=s.op.edge?capacity:m.n;
-        if (s.op.code==Linear) {
-            if (dense.mode=="custom") {
-                const int r=s.op.p?s.op.p:1,cols=(Back?s.aw:s.op.width)/r;
-                const int tiles=(rows*r+15)/16,y=std::min(65535,tiles);
-                dim3 dim((cols+15)/16,y,(tiles+y-1)/y);
-                customGemm<Back><<<dim,dim3(16,16),0,stream>>>(s,flags.p);
-            } else dense.run<Back>(s,rows,stream);
-            return;
-        }
-        unsigned blocks=(s.threads(capacity,Back)+255)/256;
-        if (s.op.code==Gather) compute<Back,Gather><<<blocks,256,0,stream>>>(s,flags.p);
-        else if (s.op.code==Scatter) compute<Back,Scatter><<<blocks,256,0,stream>>>(s,flags.p);
-        else compute<Back,-1><<<blocks,256,0,stream>>>(s,flags.p);
-    }
-    void network(cudaStream_t stream,bool forces,bool energy) {
-        const Layout& plan=*layout[forces];
-        int count=int(m.ops.size());
-        auto step=[&](int i) {
-            return makeStep(m,plan,i,arena.p,weights.p+woffset[i],edges.p,rotationsData.p,force.p);
+        Search g{m,flags.p,storage->stride,storage->capacity,grid,indices.p,indices.p+n,indices.p+2*n,
+                 indices.p+3*n,base.p,shift.p,storage->candidates.p,storage->edges.p,limits.p,indices.p+4*n};
+        checkBox<<<1,1,0,launch>>>(g,box);
+        checkMove<<<blocks,128,0,launch>>>(g,xyz);
+        auto rebuild=[&](cudaStream_t s) {
+            clearGrid<<<blocks,128,0,s>>>(g);
+            binAtoms<<<blocks,128,0,s>>>(g,xyz);
+            buildCandidates<<<blocks,128,0,s>>>(g,xyz);
         };
-        auto clear=[&](float* dst,int i) {
-            size_t rows=m.ops[i].edge?capacity:m.n;
-            check(cudaMemsetAsync(dst,0,rows*m.ops[i].width*sizeof(float),stream));
-        };
-        rotations<<<capacity,32,0,stream>>>(flags.p,edges.p,rotationsData.p,basis.p,m.l);
-        for (int i=0;i<count;i++) {
-            auto s=step(i);
-            if (s.op.code==Scatter || (s.op.edge && dense.mode!="custom")) clear(s.out,i);
-            launch<false>(s,stream);
-        }
-        if (energy) reduceEnergy<<<1,256,0,stream>>>(arena.p+plan.value.back(),sum.p,m.n,m.scale,m.offset);
-        if (forces) {
-            check(cudaMemsetAsync(force.p,0,sizeof(Vec)*m.n,stream));
-            for (int i=count-1;i>=0;--i) {
-                if (plan.recompute[i]>=0) {
-                    for (int t=plan.recompute[i];t<i;t++) {
-                        auto tmp=step(t);
-                        if (dense.mode!="custom") clear(tmp.out,t);
-                        launch<false>(tmp,stream);
-                    }
-                }
-                for (int j:plan.clear[i]) {
-                    if (j==count-1)
-                        seed<<<(m.n+255)/256,256,0,stream>>>(arena.p+plan.grad[j],m.n,float(m.scale));
-                    else clear(arena.p+plan.grad[j],j);
-                }
-                launch<true>(step(i),stream);
-            }
-        }
+        if (graph) conditional(launch,body.stream,cudaGraphCondTypeIf,
+            [&](auto h){setRebuild<<<1,1,0,launch>>>(flags.p,h);},
+            [&](auto){rebuild(body.stream);});
+        else rebuild(launch);
+        selectLimits<<<n,256,0,launch>>>(g,xyz);
+        compact<false><<<blocks,128,0,launch>>>(g,xyz);
+        check(cub::DeviceScan::ExclusiveSum(scan.p,scanBytes,g.activeCounts,g.offset,n,launch));
+        finishSearch<<<1,1,0,launch>>>(g);
+        compact<true><<<blocks,128,0,launch>>>(g,xyz);
         check(cudaPeekAtLastError());
+        if (!graph) {++syncs; eagerCount=status().total;}
     }
-    double evaluate(const float* xyz,const float* box,float* f,void* stream,bool energy) {
+    template<class F> void map(int n,int w,F f) {
+        if (!warm) bulk<<<(size_t(n)*w+255)/256,256,0,launch>>>(n,w,f);
+    }
+    template<class F> void team(int n,F f) {
+        if (!warm) perRow<<<n,Team::size,0,launch>>>(f);
+    }
+    void zero(float* p,size_t n) {
+        if (!warm) check(cudaMemsetAsync(p,0,n*sizeof(float),launch));
+    }
+    void copy(float* y,const float* x,size_t n) {
+        if (!warm) check(cudaMemcpyAsync(y,x,n*sizeof(float),cudaMemcpyDeviceToDevice,launch));
+    }
+    void trace(const std::string&,const float*,size_t) {}
+    void energy(const float* x,int n) {
+        if (!warm) reduceEnergy<<<1,256,0,launch>>>(x,sum.p,n,m.scale,m.offset);
+    }
+    void gemm(int rows,Matrix a,const float* x,float* y,bool back,float alpha,bool add) {
+        if (back) dense.run<true>(rows,a,x,y,alpha,add,launch,warm);
+        else dense.run<false>(rows,a,x,y,alpha,add,launch,warm);
+    }
+    void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
+        if (!warm) tiles(n,a,x,y,back,H,1,false,launch);
+    }
+    template<class F> void chunks(F fn) {
+        auto& s=*storage;
+        int rows=s.rows;
+        Batch b{m.l,m.c,rows,window.p,s.edges.p,s.rotation.p,s.order.p,src.p,dst.p,s.derivative.p};
+        if (warm) {fn(b); return;}
+        auto step=[&] {
+            rotations<<<rows,32,0,launch>>>(b,basis.p,s.key.p,s.index.p);
+            check(cub::DeviceRadixSort::SortPairs(s.sort.p,s.sortBytes,s.key.p,s.sorted.p,
+                                                   s.index.p,s.order.p,rows,0,32,launch));
+            boundaries<<<(m.n+128)/128,128,0,launch>>>(b,m.n,s.sorted.p,src.p,dst.p);
+            fn(b);
+        };
+        if (graph) {
+            auto parent=launch;
+            conditional(parent,body.stream,cudaGraphCondTypeWhile,
+                [&](auto h){setWindow<<<1,1,0,parent>>>(window.p,flags.p,rows,h,true);},
+                [&](auto h){
+                    launch=body.stream;
+                    step();
+                    setWindow<<<1,1,0,launch>>>(window.p,flags.p,rows,h,false);
+                    launch=parent;
+                });
+        } else for (int i=0;i<eagerCount;) {
+            auto current=Window::cover(i,eagerCount,rows);
+            eagerWindow<<<1,1,0,launch>>>(window.p,current);
+            step();
+            i+=current.count;
+        }
+    }
+    double evaluate(const float* xyz,const float* box,float* f,void* stream,bool energy,const float* hostBox) {
         auto current=static_cast<cudaStream_t>(stream);
         if (current!=queue) check(cudaStreamWaitEvent(current,ready,0));
         queue=current;
-        if (m.n==1 && !box && m.ops[0].code==Constant && m.ops[0].p) {
-            if (m.ops[0].p!=1) throw std::runtime_error("isolated atom reference unavailable");
+        if (!box && m.isolatedLookup) {
+            if (!m.isolatedAvailable) throw std::runtime_error("isolated atom reference unavailable");
+            resetState<<<1,1,0,queue>>>(flags.p);
             if (f) check(cudaMemsetAsync(f,0,3*sizeof(float),queue));
             check(cudaEventRecord(ready,queue));
-            return energy?m.ops[0].coeff:0;
+            return energy?m.isolatedEnergy:0;
         }
-        neighbors(xyz,box);
-        if (!graph) network(queue,f!=nullptr,energy);
+        if (bool(box)!=bool(hostBox)) throw std::invalid_argument("UMA box mismatch");
+        grow(bound(hostBox));
+        auto run=[&] {
+            neighbors(xyz,box);
+            if (f) check(cudaMemsetAsync(force.p,0,m.n*sizeof(Vec),launch));
+            Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(f!=nullptr,energy);
+            check(cudaPeekAtLastError());
+        };
+        if (!graph) {launch=queue; run();}
         else {
             auto& slot=graphs[2*int(f!=nullptr)+int(energy)];
+            if (slot.xyz!=xyz || slot.box!=box) slot.reset();
             if (!slot.instance) {
-                cudaGraph_t recording=nullptr;
-                check(cudaStreamBeginCapture(captureStream,cudaStreamCaptureModeThreadLocal));
-                try {network(captureStream,f!=nullptr,energy);}
-                catch (...) {
-                    cudaStreamEndCapture(captureStream,&recording);
-                    if (recording) cudaGraphDestroy(recording);
-                    throw;
-                }
-                check(cudaStreamEndCapture(captureStream,&recording));
-                auto result=cudaGraphInstantiate(&slot.instance,recording,0);
-                cudaGraphDestroy(recording);
-                check(result);
-                if (slot.recorded) ++recaptures;
-                slot.recorded=true;
+                launch=capture.stream;
+                bool again=slot.recorded;
+                slot.record(launch,run);
+                slot.xyz=xyz; slot.box=box;
                 ++captures;
-                check(cudaGraphLaunch(slot.instance,queue));
-            } else {
-                check(cudaGraphLaunch(slot.instance,queue));
-                ++replays;
-            }
+                if (again) ++recaptures;
+            } else ++replays;
+            check(cudaGraphLaunch(slot.instance,queue));
         }
         if (f) check(cudaMemcpyAsync(f,force.p,m.n*sizeof(Vec),cudaMemcpyDeviceToDevice,queue));
         double result=0;
         if (energy) {
             check(cudaMemcpyAsync(&result,sum.p,sizeof(result),cudaMemcpyDeviceToHost,queue));
+            ++syncs;
             check(cudaStreamSynchronize(queue));
         }
         check(cudaEventRecord(ready,queue));
@@ -275,14 +278,17 @@ struct GpuEngine::Impl {
     }
 };
 GpuEngine::GpuEngine(const std::string& path,const std::vector<int>& atoms,const std::string& task,
-                     int q,int spin,void* queue,bool graph,const std::string& backend)
-  :state(new Impl(path,atoms,task,q,spin,queue,graph,backend)) {}
+                     int q,int spin,void* queue,bool graph,const std::string& backend,
+                     const std::string& math,int chunk)
+  :state(new Impl(path,atoms,task,q,spin,queue,graph,backend,math,chunk)) {}
 GpuEngine::~GpuEngine()=default;
 long long GpuEngine::captures() const {return state->captures;}
 long long GpuEngine::replays() const {return state->replays;}
 long long GpuEngine::recaptures() const {return state->recaptures;}
+long long GpuEngine::fallbacks() const {return state->dense.fallbacks;}
+long long GpuEngine::syncs() const {return state->syncs;}
 long long GpuEngine::edges() const {return state->status().total;}
-double GpuEngine::evaluate(const float* x,const float* box,float* f,void* stream,bool energy) {
-    return state->evaluate(x,box,f,stream,energy);
+double GpuEngine::evaluate(const float* x,const float* box,float* f,void* stream,bool energy,const float* hostBox) {
+    return state->evaluate(x,box,f,stream,energy,hostBox);
 }
 }

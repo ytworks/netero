@@ -6,12 +6,12 @@ endif()
 find_path(CUTLASS_INCLUDE_DIR cutlass/cutlass.h HINTS "$ENV{CUTLASS_ROOT}/include" REQUIRED)
 set(cuda_obj "${CMAKE_CURRENT_BINARY_DIR}/engine.o")
 add_custom_command(OUTPUT "${cuda_obj}"
-    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -std=c++17 -O3 -Xcompiler=-fPIC
+    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -std=c++17 -O3 -Xcompiler=-fPIC --ptxas-options=-v
         --expt-relaxed-constexpr --prec-div=true --prec-sqrt=true --ftz=false
         -gencode=arch=compute_120,code=sm_120 --display-error-number
         "-I${CUTLASS_INCLUDE_DIR}" "-I${PROJECT_SOURCE_DIR}/src/core"
         -c "${CMAKE_CURRENT_SOURCE_DIR}/engine.cu" -o "${cuda_obj}"
-    DEPENDS engine.cu neighbors.cuh dense.cuh gpu.h ../core/model.h ../core/geometry.h ../core/ops.h
+    DEPENDS engine.cu chunks.cuh graph.cuh neighbors.cuh dense.cuh gpu.h ../core/model.h ../core/geometry.h ../core/ops.h ../core/network.h
     VERBATIM)
 add_library(netero_cuda STATIC "${cuda_obj}")
 set_target_properties(netero_cuda PROPERTIES LINKER_LANGUAGE CXX)

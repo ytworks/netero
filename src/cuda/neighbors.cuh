@@ -1,5 +1,6 @@
 #pragma once
 #include "ops.h"
+#include <cub/block/block_scan.cuh>
 
 namespace netero {
 namespace cuda_native {
@@ -21,6 +22,32 @@ struct Key {
 __device__ inline Key keyOf(Vec p,float scale) {
     return {int(floorf(p.x/scale)),int(floorf(p.y/scale)),int(floorf(p.z/scale))};
 }
+// The inverse cell rows bound the fractional displacement of every candidate:
+// |ra.d| <= r |ra| and likewise for b,c. A fractional bin at least this wide
+// needs only its two neighboring bins, including in a tilted unit cell.
+__device__ inline int axisBins(Vec inverse,float radius) {
+    return int(floorf(1.f/(radius*sqrtf(dot(inverse,inverse)))));
+}
+__device__ inline Key dimensions(const Cell& c,float radius) {
+    if (!c.periodic) return {};
+    return {axisBins(c.ra,radius),axisBins(c.rb,radius),axisBins(c.rc,radius)};
+}
+__device__ inline bool minimumImage(Key bins) {
+    return bins.x>=2 && bins.y>=2 && bins.z>=2;
+}
+__device__ inline int fractionalBin(float u,int n) {
+    // Clamp against roundoff at a face. The image translation uses floor(u).
+    return min(n-1,int((u-floorf(u))*n));
+}
+__device__ inline Key periodicKey(const Cell& c,Vec p,Key bins) {
+    return {fractionalBin(dot(c.ra,p),bins.x),fractionalBin(dot(c.rb,p),bins.y),
+            fractionalBin(dot(c.rc,p),bins.z)};
+}
+__device__ inline int wrapBin(int& k,int n) {
+    if (k<0) {k+=n; return -1;}
+    if (k>=n) {k-=n; return 1;}
+    return 0;
+}
 struct Search {
     Spec spec;
     GridState* state;
@@ -30,6 +57,8 @@ struct Search {
     Vec *base,*shift;
     Image* candidates;
     Edge* active;
+    float* limits;
+    int* activeCounts;
     __device__ void candidate(const float* xyz,int i,int j,Vec tr,int& k) const {
         Vec offset=tr-shift[j];
         Vec v=load(xyz+3*j)-load(xyz+3*i)+offset;
@@ -43,24 +72,6 @@ struct Search {
         const Image& p=candidates[size_t(i)*stride+k];
         Vec v=load(xyz+3*p.src)-load(xyz+3*i)+p.shift;
         return dot(v,v);
-    }
-    // The non-strict source rule includes all ties through rank limit+1
-    // plus 0.01 square angstrom. Most rows never enter this branch.
-    __device__ float limit(int i,const float* xyz) const {
-        float cut=spec.cutoff*spec.cutoff;
-        if (counts[i]<=spec.maxNeighbors) return cut;
-        for (int k=0;k<counts[i];++k) {
-            float d=distance2(i,k,xyz);
-            if (!(d>0.f && d<=cut)) continue;
-            int less=0,equal=0;
-            for (int j=0;j<counts[i];j++) {
-                float x=distance2(i,j,xyz);
-                if (x>0.f && x<d) ++less;
-                if (x==d) ++equal;
-            }
-            if (less<=spec.maxNeighbors && less+equal>spec.maxNeighbors) return fminf(cut,d+0.01f);
-        }
-        return cut;
     }
 };
 __global__ void checkBox(Search g,const float* box) {
@@ -93,7 +104,10 @@ __global__ void binAtoms(Search g,const float* xyz) {
     g.base[i]=p;
     g.shift[i]=c.shift(int(floorf(dot(c.ra,p))),int(floorf(dot(c.rb,p))),int(floorf(dot(c.rc,p))));
     if (g.grid) {
-        int h=keyOf(p-g.shift[i],g.spec.cutoff+padding).hash(g.spec.n);
+        float radius=g.spec.cutoff+padding;
+        Key bins=dimensions(c,radius);
+        Key key=minimumImage(bins)?periodicKey(c,p,bins):keyOf(p-g.shift[i],radius);
+        int h=key.hash(g.spec.n);
         g.next[i]=atomicExch(g.first+h,i);
     }
 }
@@ -102,29 +116,103 @@ __global__ void buildCandidates(Search g,const float* xyz) {
     if (!g.state->rebuild || i>=g.spec.n || g.state->invalid) return;
     const Cell& c=g.state->cell;
     float r=g.spec.cutoff+padding;
-    int nx=int(ceilf(r*sqrtf(dot(c.ra,c.ra)))),ny=int(ceilf(r*sqrtf(dot(c.rb,c.rb))));
-    int nz=int(ceilf(r*sqrtf(dot(c.rc,c.rc)))),count=0;
-    for (int x=-nx;x<=nx;x++) for (int y=-ny;y<=ny;y++) for (int z=-nz;z<=nz;z++) {
-        Vec t=c.shift(x,y,z)+g.shift[i];
-        if (!g.grid) {
-            for (int j=0;j<g.spec.n;j++) if (i!=j || x || y || z) g.candidate(xyz,i,j,t,count);
-        } else {
-            Key center=keyOf(g.base[i]-t,r);
-            for (int a=-1;a<=1;a++) for(int b=-1;b<=1;b++) for (int h=-1;h<=1;h++) {
-                Key key={center.x+a,center.y+b,center.z+h};
+    int count=0;
+    Key bins=dimensions(c,r);
+    if (minimumImage(bins)) {
+        if (g.grid) {
+            Key center=periodicKey(c,g.base[i],bins);
+            for (int x=-1;x<=1;x++) for (int y=-1;y<=1;y++) for (int z=-1;z<=1;z++) {
+                Key key={center.x+x,center.y+y,center.z+z};
+                int a=wrapBin(key.x,bins.x),b=wrapBin(key.y,bins.y),h=wrapBin(key.z,bins.z);
+                Vec t=c.shift(a,b,h)+g.shift[i];
                 for (int j=g.first[key.hash(g.spec.n)];j>=0;j=g.next[j])
-                    if ((i!=j || x || y || z) && key.matches(keyOf(g.base[j]-g.shift[j],r)))
+                    if (j!=i && key.matches(periodicKey(c,g.base[j],bins)))
                         g.candidate(xyz,i,j,t,count);
+            }
+        } else {
+            Vec dst=g.base[i]-g.shift[i];
+            for (int j=0;j<g.spec.n;++j) if (j!=i) {
+                Vec d=dst-(g.base[j]-g.shift[j]);
+                Vec t=c.shift(int(nearbyintf(dot(c.ra,d))),int(nearbyintf(dot(c.rb,d))),
+                              int(nearbyintf(dot(c.rc,d))));
+                g.candidate(xyz,i,j,t+g.shift[i],count);
+            }
+        }
+    } else {
+        // Small periodic cells can contribute several images of the same atom.
+        // The nonperiodic case falls through here with all three extents zero.
+        int nx=int(ceilf(r*sqrtf(dot(c.ra,c.ra)))),ny=int(ceilf(r*sqrtf(dot(c.rb,c.rb))));
+        int nz=int(ceilf(r*sqrtf(dot(c.rc,c.rc))));
+        for (int x=-nx;x<=nx;x++) for (int y=-ny;y<=ny;y++) for (int z=-nz;z<=nz;z++) {
+            Vec t=c.shift(x,y,z)+g.shift[i];
+            if (!g.grid) {
+                for (int j=0;j<g.spec.n;j++) if (i!=j || x || y || z) g.candidate(xyz,i,j,t,count);
+            } else {
+                Key center=keyOf(g.base[i]-t,r);
+                for (int a=-1;a<=1;a++) for(int b=-1;b<=1;b++) for (int h=-1;h<=1;h++) {
+                    Key key={center.x+a,center.y+b,center.z+h};
+                    for (int j=g.first[key.hash(g.spec.n)];j>=0;j=g.next[j])
+                        if ((i!=j || x || y || z) && key.matches(keyOf(g.base[j]-g.shift[j],r)))
+                            g.candidate(xyz,i,j,t,count);
+                }
             }
         }
     }
     g.counts[i]=count;
     atomicMax(&g.state->degree,count);
 }
+// Select the zero-based rank maxNeighbors, with FAIR-Chem's 0.01 A^2
+// non-strict tie rule. Positive squared distances sort by unsigned IEEE bits.
+// A parallel 8-bit histogram per pass handles any row size with bounded
+// shared memory. Cache the common first 1024 distances across all four passes.
+__global__ void selectLimits(Search g,const float* xyz) {
+    const int i=blockIdx.x, lane=threadIdx.x;
+    if (i>=g.spec.n || g.state->degree>g.stride || g.state->invalid) return;
+    const int n=g.counts[i];
+    const float cut=g.spec.cutoff*g.spec.cutoff;
+    if (n<=g.spec.maxNeighbors) {
+        if (lane==0) g.limits[i]=cut;
+        return;
+    }
+    using Scan=cub::BlockScan<unsigned,256>;
+    __shared__ Scan::TempStorage scratch;
+    __shared__ unsigned histogram[256],cache[1024],rank,selected;
+    if (lane==0) {rank=g.spec.maxNeighbors; selected=0;}
+    unsigned mask=0;
+    for (int bit=24;bit>=0;bit-=8) {
+        histogram[lane]=0;
+        __syncthreads();
+        const unsigned want=rank, prefix=selected;
+        for (int k=lane;k<n;k+=256) {
+            unsigned key;
+            if (bit!=24 && k<1024) key=cache[k];
+            else {
+                float d=g.distance2(i,k,xyz);
+                key=__float_as_uint(d>0.f && d<=cut ? d : cut);
+                if (k<1024) cache[k]=key;
+            }
+            if ((key&mask)==prefix) atomicAdd(histogram+((key>>bit)&255u),1u);
+        }
+        __syncthreads();
+        unsigned count=histogram[lane],below;
+        Scan(scratch).ExclusiveSum(count,below);
+        if (below<=want && want<below+count) {
+            rank=want-below;
+            selected=prefix|(unsigned(lane)<<bit);
+        }
+        mask|=255u<<bit;
+        __syncthreads();
+    }
+    if (lane==0) g.limits[i]=fminf(cut,__uint_as_float(selected)+0.01f);
+}
 template<bool Write> __global__ void compact(Search g,const float* xyz) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=g.spec.n || g.state->degree>g.stride || g.state->invalid) return;
-    float cutoff=g.limit(i,xyz);
+    if (i>=g.spec.n) return;
+    if (g.state->degree>g.stride || g.state->invalid) {
+        if (!Write) g.activeCounts[i]=0;
+        return;
+    }
+    float cutoff=g.limits[i];
     int count=0;
     for (int j=0;j<g.counts[i];j++) {
         Image p=g.candidates[size_t(i)*g.stride+j];
@@ -138,17 +226,7 @@ template<bool Write> __global__ void compact(Search g,const float* xyz) {
             ++count;
         }
     }
-    if (!Write) g.offset[i]=count;
-}
-// Stable target-grouped edge order and no partially evaluated graph on overflow.
-__global__ void prefix(Search g) {
-    if (g.state->degree>g.stride || g.state->invalid) return;
-    int k=0;
-    for (int i=0;i<g.spec.n;i++) {
-        int count=g.offset[i];
-        g.offset[i]=k; k+=count;
-    }
-    g.state->total=k; g.state->rebuild=0;
+    if (!Write) g.activeCounts[i]=count;
 }
 }
 }
