@@ -1,0 +1,118 @@
+{
+  "sources": {
+    "5YJ8.pdb": {
+      "url": "https://files.rcsb.org/download/5YJ8.pdb",
+      "sha256": "acc62a08941c57026ad96bf59484dfdb2acb64402a10c7dc70b69af9c9e34c48"
+    },
+    "8W9.cif": {
+      "url": "https://files.rcsb.org/ligands/download/8W9.cif",
+      "sha256": "ad5f31feb533f952d8bf1d85d332f580a0059581b6582f0ef0c65b0535fc7627"
+    }
+  },
+  "chain": "A",
+  "altloc": "A",
+  "ligand": "8W9 A 701",
+  "protein_variants": [
+    "HID",
+    "HID",
+    "HID",
+    "HID",
+    "HID",
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    "HID",
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "protein_pH": 7.0,
+  "mm": [
+    "ff14SB",
+    "TIP3P",
+    "OpenFF Sage 2.2.1",
+    "AM1-BCC"
+  ],
+  "seed": 41,
+  "minimization_iterations_max": 40,
+  "position_unit": "angstrom",
+  "cases": {
+    "ligand": {
+      "atoms": 723,
+      "solute_atoms": 27,
+      "protein_residues": 0,
+      "waters": 232,
+      "ions": {},
+      "width_nm": 2.0,
+      "solute_diameter_nm": 0.9279685573315479,
+      "minimum_image_gap_lower_bound_nm": 1.072031442668452
+    },
+    "complex": {
+      "atoms": 8959,
+      "solute_atoms": 999,
+      "protein_residues": 60,
+      "waters": 2652,
+      "ions": {
+        "NA": 4
+      },
+      "width_nm": 5.18,
+      "solute_diameter_nm": 4.138144144766796,
+      "minimum_image_gap_lower_bound_nm": 1.0418558552332033
+    }
+  },
+  "sha256": {
+    "8w9.xml": "954f4a9c3182860969ade73e2de6ac7e9c5de1db6164fe5c70db29bde80cf8f6",
+    "complex.pdb.gz": "23de64876b953d4971899f46c022157392fb3a312c485b797a205f683168cc89",
+    "complex.xyz.gz": "630fb70a2df94b306940780d3424914a512bea98324844a4a85c5cda27fdab8e",
+    "ligand.pdb.gz": "3745f9004494529f58f59b1f5f08adead38e68792f55a18fa01517c91c79b0cf",
+    "ligand.xyz.gz": "5b0d9f4a924baac42bdd484ded0af53f8de60f945a3b4d2f00c05f358400295b"
+  }
+}
