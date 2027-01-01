@@ -35,6 +35,26 @@
       "expect": "Reference E/F for graph and eager with replay counters"
     },
     {
+      "id": "tests/gpu/test_native_gpu.py::test_separate_bias[fp32]",
+      "expect": "cuBLASLt separate-bias plan count survives reuse, FP32 parity and finite advisory TF32"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_separate_bias[tf32]",
+      "expect": "cuBLASLt separate-bias plan count survives reuse, FP32 parity and finite advisory TF32"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_invalid_coordinates_recover[False]",
+      "expect": "reject invalid coordinates without force contamination, recover same Context"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_invalid_coordinates_recover[True]",
+      "expect": "reject invalid coordinates without force contamination, recover same Context"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_isolated_lookup_recovery",
+      "expect": "synthetic nonperiodic UMA-M isolated lookup rejects invalid coordinates and recovers"
+    },
+    {
       "id": "tests/gpu/test_native_gpu.py::test_atom_reordering[single]",
       "expect": "real remap and invariant source atom forces"
     },
@@ -76,19 +96,23 @@
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[512]",
-      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[1024]",
-      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[2048]",
-      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[4096]",
-      "expect": "Reference agreement at edge chunk boundary and tail, graph and eager"
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_multichunk_geometry",
+      "expect": "full, partial and zero extra geometry budgets and forced recomputation match Reference and counters"
     },
     {
       "id": "tests/gpu/test_native_gpu.py::test_isolated_after_periodic",

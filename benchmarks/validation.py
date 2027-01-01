@@ -16,12 +16,16 @@ CHECKS = ("memcheck", "racecheck", "synccheck", "initcheck")
 EXPECTATIONS = {
     "test_official_ef": "official CPU E/F and matching checkpoint",
     "test_backend_graph": "Reference E/F for graph and eager with replay counters",
+    "test_separate_bias": "cuBLASLt separate-bias plan count survives reuse, FP32 parity and finite advisory TF32",
+    "test_invalid_coordinates_recover": "reject invalid coordinates without force contamination, recover same Context",
+    "test_isolated_lookup_recovery": "synthetic nonperiodic UMA-M isolated lookup rejects invalid coordinates and recovers",
     "test_atom_reordering": "real remap and invariant source atom forces",
     "test_capacity_and_neighbors": "overflow, minimum-image and multi-image search without lost edges",
     "test_partial_and_rollback": "ML/MM additivity and restoration after box trial",
     "test_dynamics": "conservation, constraints and restart",
     "test_context_isolation_and_xml": "independent graph state and serialized model identity",
-    "test_chunk_boundary": "Reference agreement at edge chunk boundary and tail, graph and eager",
+    "test_chunk_boundary": "active-edge reuse at the chunk boundary and zero edges, graph and eager",
+    "test_multichunk_geometry": "full, partial and zero extra geometry budgets and forced recomputation match Reference and counters",
     "test_isolated_after_periodic": "single atom retains no stale periodic images",
     "test_force_only_no_host_sync": "no steady force-only host synchronization, fallback or recapture",
     "test_generic_model_contexts": "one NETUMA02 model across compositions, task, charge and spin",
@@ -40,7 +44,7 @@ def inventory():
         cmd, text=True, env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     )
     ids = [s.strip() for s in result.splitlines() if "::" in s]
-    if len(ids) != 39 or len(set(ids)) != len(ids):
+    if len(ids) != 45 or len(set(ids)) != len(ids):
         raise ValueError("GPU inventory changed, audit the test catalog")
     return [{"id": i, "expect": EXPECTATIONS[i.split("::")[-1].split("[")[0]]} for i in ids]
 

@@ -33,6 +33,7 @@ potential = MLPotential("uma", checkpoint="build/examples/water.numa")
 info = potential.createMixedSystem(
     topology, mm_system, [0, 1, 2, 6, 7, 8], task="omol", charge=0, spin=1,
     forceGroup=5, mlLongRange=False, mm_backend="openmm", returnInfo=True,
+    geometry_cache_mib=256,
 )
 ```
 
@@ -70,6 +71,24 @@ XML を復元するプロセスでは最初に
 2048、4096 を指定できる。Reference は FP32 専用。CUDA の cuBLASLt に限り
 `math_mode="tf32"` も明示できるが、その測定は参考値で正式判定から外す。
 コマンドでは `--backend`、`--math-mode`、`--chunk-size` で指定する。
+
+`createSystem()` と `createMixedSystem()` には追加の保存容量を
+`geometry_cache_mib` で指定できる。0〜2,147,483,647 の整数を受け付け、
+既定は Force と Context の組ごとに 256 MiB。XML v2 に保存し、
+この設定を持たない既存の v2 は 256 MiB として復元する。同じ座標の評価内で
+Wigner 回転と両向きの CSR を共有し、収まらないチャンクを再計算する。
+0 でも実辺数が 1 チャンクに収まれば作業用の領域を共有する。
+`NETERO_RECOMPUTE=1` を Context 作成前に指定すると毎回再計算する。
+この上限の対象には通常の作業領域、近傍リスト、重みは含まれない。
+
+`UmaForce` の `getGeometryCacheMiB()` は設定した上限を返す。
+`getGeometryCacheBytes(context)` は実際の追加確保量をバイトで返す。
+`getGeometryCachedChunks(context)`、`getGeometryBuildCount(context)`、
+`getGeometryReuseCount(context)` は直近の評価の保存チャンク数、構築回数、
+再利用回数を返す。`getFallbackCount(context)` と `getSeparateBiasCount(context)`
+はそれぞれ専用積に切り替えた計画と cuBLASLt のバイアス別加算の計画の累計を返す。
+計測区間の前後の差からは、初期化時に選択された計画数を確認できない。
+CUDA 上の診断には同期待ちが発生し得るため、計測区間の外で取得する。
 
 ## オーナーが対象版の GPU 実行を明示承認した後のみ
 

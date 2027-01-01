@@ -12,6 +12,8 @@ def pytest_generate_tests(metafunc):
     cases = {
         "test_backend_graph": ("precision,backend", list(itertools.product(
             ("single", "mixed"), ("custom", "cublaslt", "cutlass")))),
+        "test_separate_bias": ("math_mode", ["fp32", "tf32"]),
+        "test_invalid_coordinates_recover": ("graph", [False, True]),
         "test_chunk_boundary": ("chunk_size", [512, 1024, 2048, 4096]),
         "test_atom_reordering": ("precision", ["single", "mixed"]),
         "test_capacity_and_neighbors": ("search", ["pairs", "cells"]),
@@ -63,10 +65,13 @@ def _build(env, *, mixed=False, graph=True, backend="cublaslt", link=False, box=
     return SimpleNamespace(top=top, system=system, force=force, x=x)
 
 
-def _context(env, case, precision="mixed", reference=False):
+def _context(env, case, precision="mixed", reference=False, *, evaluation_only=False):
     platform = env.mm.Platform.getPlatformByName("Reference" if reference else "CUDA")
     props = {} if reference else {"Precision": precision, "DeterministicForces": "true"}
-    ctx = env.mm.Context(case.system, env.mm.VerletIntegrator(0.0001), platform, props)
+    # Verlet's kinetic energy requests forces even for getState(getEnergy=True).
+    # Select a force-independent kinetic expression for flag-specific tests.
+    integrator = env.mm.CustomIntegrator if evaluation_only else env.mm.VerletIntegrator
+    ctx = env.mm.Context(case.system, integrator(0.0001), platform, props)
     _place(ctx, case.x)
     return ctx
 
@@ -107,6 +112,12 @@ def _diagnostics(force, ctx):
             "math_mode": force.getMathMode(), "chunk_size": force.getChunkSize(),
             "edges": force.getEdgeCount(ctx), "captures": force.getGraphCaptures(ctx),
             "fallbacks": force.getFallbackCount(ctx), "host_syncs": force.getHostSyncCount(ctx),
+            "separate_bias": force.getSeparateBiasCount(ctx),
+            "geometry_cache_mib": force.getGeometryCacheMiB(),
+            "geometry_cache_bytes": force.getGeometryCacheBytes(ctx),
+            "geometry_cached_chunks": force.getGeometryCachedChunks(ctx),
+            "geometry_builds": force.getGeometryBuildCount(ctx),
+            "geometry_reuses": force.getGeometryReuseCount(ctx),
             "recaptures": force.getGraphRecaptures(ctx),
             "replays": force.getGraphReplays(ctx), "remapped": force.getReorderedParticleCount(ctx)}
 
@@ -166,7 +177,7 @@ def test_backend_graph(precision, backend, record_property, monkeypatch):
         monkeypatch.setenv("NETERO_RECOMPUTE", recompute)
         case = _build(env, graph=graph, backend=backend)
         cpu = _context(env, case, reference=True)
-        ctx = _context(env, case, precision)
+        ctx = _context(env, case, precision, evaluation_only=True)
         expected = _values(env, cpu)
         for _ in range(5):
             actual = _values(env, ctx)
@@ -183,9 +194,104 @@ def test_backend_graph(precision, backend, record_property, monkeypatch):
         assert (counts["captures"] > 0) == graph
         assert (counts["replays"] > 0) == graph
         assert counts["math_mode"] == "fp32" and counts["chunk_size"] == 4096
+        if backend == "cutlass":
+            # The one-column energy projection must select the FP32 tile fallback.
+            assert counts["fallbacks"] > 0
         records.append(dict(counts, graph=graph, recompute=recompute))
         del cpu, ctx
     record_property("graphs", json.dumps(records))
+
+
+def test_separate_bias(math_mode, monkeypatch, record_property):
+    env = _approved()
+    monkeypatch.setenv("NETERO_SEPARATE_BIAS", "1")
+    base = _build(env)
+    cpu = _context(env, base, reference=True)
+    reference = _values(env, cpu)
+    records = []
+    for graph in (False, True):
+        case = _build(env, math_mode=math_mode, backend="cublaslt", graph=graph)
+        ctx = _context(env, case)
+        first = _values(env, ctx)
+        before = _diagnostics(case.force, ctx)
+        second = _values(env, ctx)
+        after = _diagnostics(case.force, ctx)
+        assert after["backend"] == "cublaslt" and after["math_mode"] == math_mode
+        assert after["separate_bias"] == before["separate_bias"] > 0
+        assert after["fallbacks"] == before["fallbacks"]
+        assert (after["replays"] > 0) == graph
+        for actual in (first, second):
+            if math_mode == "fp32":
+                _check(env, reference, actual)
+            else:
+                assert after["fallbacks"] == 0
+                assert env.np.isfinite(actual[0]) and env.np.isfinite(actual[1]).all()
+        records.append(dict(after, graph=graph, eligible=math_mode == "fp32",
+                            energy_abs_ev=abs(second[0] - reference[0]),
+                            force_max_ev_A=float(env.np.max(env.np.abs(second[1] - reference[1])))))
+        del ctx
+    record_property("separate_bias", json.dumps(records))
+
+
+def _recover(env, case, graph):
+    import pytest
+
+    cpu = _context(env, case, reference=True)
+    expected = _values(env, cpu)
+    ctx = _context(env, case, evaluation_only=True)
+    other = _context(env, case)
+    count = len(case.x)
+    _check(env, expected, _values(env, ctx), atoms=count)
+    broken = case.x.copy()
+    # Finite for OpenMM. Squaring this coordinate overflows FP32 in UMA.
+    broken[0, 0] = 1e20
+    for forces, energy in ((True, True), (False, True), (True, False)):
+        _place(ctx, broken)
+        if graph and not energy:
+            # Force-only execution may defer a fault until the next explicit
+            # status read. In the meantime no UMA force can reach OpenMM.
+            invalid = _values(env, ctx, {5}, energy=False)
+            env.np.testing.assert_array_equal(invalid[1], 0)
+            _check(env, expected, _values(env, other), atoms=count)
+            with pytest.raises(Exception, match="invalid UMA coordinates"):
+                case.force.getEdgeCount(ctx)
+        else:
+            with pytest.raises(Exception, match="invalid UMA coordinates"):
+                _values(env, ctx, forces=forces, energy=energy)
+            _check(env, expected, _values(env, other), atoms=count)
+        _place(ctx, case.x)
+        _check(env, expected, _values(env, ctx), atoms=count)
+        assert case.force.getEdgeCount(ctx) == case.force.getEdgeCount(cpu)
+    if graph:
+        # A valid frame must not silently clear an unreported force-only
+        # failure. This time consume the notification with an energy request.
+        _place(ctx, broken)
+        env.np.testing.assert_array_equal(_values(env, ctx, {5}, energy=False)[1], 0)
+        _place(ctx, case.x)
+        with pytest.raises(Exception, match="invalid UMA coordinates"):
+            _values(env, ctx, forces=False)
+        _check(env, expected, _values(env, ctx), atoms=count)
+
+
+def test_invalid_coordinates_recover(graph):
+    env = _approved()
+    _recover(env, _build(env, graph=graph), graph)
+
+
+def test_isolated_lookup_recovery(tmp_path, record_property):
+    env = _approved()
+    # The paired dimer checkpoint may lack the optional UMA-M isolated table.
+    # Exercise the fast path independently with a known synthetic table.
+    from openmm_uma import MLPotential
+    from tools.uma.fixture import MEDIUM, fixture
+
+    path = tmp_path / "isolated-m.numa"
+    fixture(path, MEDIUM, tiny=True)
+    env.potential = MLPotential("uma", checkpoint=path)
+    for graph in (False, True):
+        case = _atoms(env, [8], env.np.zeros((1, 3)), graph=graph)
+        _recover(env, case, graph)
+    record_property("isolated_synthetic_m_sha256", env.potential.sha256)
 
 
 def test_atom_reordering(precision, record_property):
@@ -358,7 +464,8 @@ def test_dynamics(ensemble, record_property):
         **_diagnostics(case.force, ctx)}))
 
 
-def _atoms(env, z, xyz, *, box=None, graph=True, chunk_size=4096, task="omol", charge=0, spin=1):
+def _atoms(env, z, xyz, *, box=None, graph=True, chunk_size=4096, task="omol", charge=0, spin=1,
+           geometry_cache_mib=256):
     top = env.app.Topology()
     residue = top.addResidue("ML", top.addChain())
     for i, number in enumerate(z):
@@ -366,7 +473,7 @@ def _atoms(env, z, xyz, *, box=None, graph=True, chunk_size=4096, task="omol", c
     if box is not None:
         top.setPeriodicBoxVectors(tuple(env.mm.Vec3(*v) for v in box))
     system = env.potential.createSystem(top, task=task, charge=charge, spin=spin, graph=graph,
-                                        chunk_size=chunk_size, forceGroup=5)
+                                        chunk_size=chunk_size, forceGroup=5, geometry_cache_mib=geometry_cache_mib)
     force, = (env.force.cast(f) for f in system.getForces() if env.force.isinstance(f))
     return SimpleNamespace(top=top, system=system, force=force, x=xyz)
 
@@ -393,13 +500,26 @@ def _chunk_frames(np, size):
         yield size - 2 + 2*count, frame
 
 
-def test_chunk_boundary(chunk_size, record_property):
+def _check_geometry(row, layers, chunks, stored, *, forces=True):
+    passes = (layers + 1) * (2 if forces else 1)
+    assert row["geometry_cached_chunks"] == stored, row
+    assert row["geometry_builds"] == stored + (chunks - stored)*passes, row
+    assert row["geometry_reuses"] == stored*(passes - 1), row
+    assert 0 <= row["geometry_cache_bytes"] <= row["geometry_cache_mib"] * 2**20
+
+
+def test_chunk_boundary(chunk_size, record_property, monkeypatch):
     env = _approved()
+    monkeypatch.setenv("NETERO_RECOMPUTE", "0")
+    model = json.loads(Path(str(env.potential.checkpoint) + ".json").read_text())["model"]
     frames = list(_chunk_frames(env.np, chunk_size))
     x = frames[0][1]
+    assert len(x)**2 > chunk_size
+    frames.append((0, env.np.arange(len(x))[:, None] * env.np.array([[.7, 0, 0]])))
+    frames.append(frames[0])
     expected, eager, records = {}, {}, []
     for graph in (False, True):
-        case = _atoms(env, [6]*len(x), x, graph=graph, chunk_size=chunk_size)
+        case = _atoms(env, [6]*len(x), x, graph=graph, chunk_size=chunk_size, geometry_cache_mib=0)
         assert case.force.getChunkSize() == chunk_size
         ctx = _context(env, case)
         if not graph:
@@ -418,14 +538,61 @@ def test_chunk_boundary(chunk_size, record_property):
                 eager[edges] = actual
             row = _diagnostics(case.force, ctx)
             assert row["edges"] == edges and (row["captures"] > 0) == graph
+            chunks = (edges + chunk_size - 1)//chunk_size
+            assert row["geometry_cache_mib"] == 0
+            _check_geometry(row, model["layers"], chunks, int(chunks == 1))
             records.append(row)
         if graph:
-            assert records[-1]["replays"] > records[-4]["replays"]
-            assert records[-1]["recaptures"] == records[-4]["recaptures"]
+            assert records[-1]["replays"] > records[-len(frames)]["replays"]
+            assert records[-1]["recaptures"] == records[-len(frames)]["recaptures"]
         else:
             del cpu
         del ctx
     record_property("chunks", json.dumps(records))
+
+
+def test_multichunk_geometry(monkeypatch, record_property):
+    env = _approved()
+    model = json.loads(Path(str(env.potential.checkpoint) + ".json").read_text())["model"]
+    n, width = 52, 512
+    x = env.np.array([(.1*(i % 4), .1*((i//4) % 4), .1*(i//16)) for i in range(n)])
+    x += env.np.random.default_rng(123).uniform(-.002, .002, size=x.shape)
+    count = n*(n-1)
+    chunks = (count + width - 1)//width
+    # One stored chunk holds Wigner jets, the source permutation and two CSR tables.
+    jets = {2: 35, 4: 115}[model["degree"]]
+    slot = ((width*(jets*16 + 4) + 8*(n+1) + 63)//64)*64
+    cpu_case = _atoms(env, [6]*n, x, chunk_size=width)
+    cpu = _context(env, cpu_case, reference=True)
+    expected = _values(env, cpu)
+    assert cpu_case.force.getEdgeCount(cpu) == count
+    records = []
+    for graph in (False, True):
+        for budget, recompute in ((0, "0"), (1, "0"), (256, "0"), (256, "1")):
+            monkeypatch.setenv("NETERO_RECOMPUTE", recompute)
+            case = _atoms(env, [6]*n, x, graph=graph, chunk_size=width, geometry_cache_mib=budget)
+            ctx = _context(env, case, evaluation_only=True)
+            for forces in (True, False, True):
+                actual = _values(env, ctx, forces=forces)
+                _check(env, expected, actual, atoms=n)
+                row = _diagnostics(case.force, ctx)
+                assert row["edges"] == count and row["geometry_cache_mib"] == budget
+                assert row["geometry_cache_bytes"] % slot == 0
+                if recompute == "1" or budget == 0:
+                    stored = 0
+                    assert row["geometry_cache_bytes"] == 0
+                elif budget == 1:
+                    stored = 2**20//slot
+                    assert 0 < stored < chunks - 1
+                    assert row["geometry_cache_bytes"] == stored*slot
+                else:
+                    stored = chunks
+                    assert row["geometry_cache_bytes"] >= (chunks-1)*slot
+                _check_geometry(row, model["layers"], chunks, stored, forces=forces)
+                records.append(dict(row, graph=graph, forces=forces, recompute=recompute))
+            assert (row["replays"] > 0) == graph
+            del ctx
+    record_property("geometry", json.dumps(records))
 
 
 def test_isolated_after_periodic(record_property):
@@ -462,7 +629,7 @@ def test_force_only_no_host_sync(record_property):
     # No state reads, energy requests or diagnostic calls inside the window.
     integrator.step(16)
     after = _diagnostics(case.force, ctx)
-    for key in ("host_syncs", "fallbacks", "recaptures", "captures"):
+    for key in ("host_syncs", "fallbacks", "separate_bias", "recaptures", "captures"):
         assert before[key] == after[key], (key, before, after)
     assert after["replays"] - before["replays"] >= 16
     xyz = ctx.getState(getPositions=True).getPositions(asNumpy=True)
