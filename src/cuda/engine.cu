@@ -2,6 +2,7 @@
 #include "graph.cuh"
 #include "chunks.cuh"
 #include "dense.cuh"
+#include "workspace.h"
 #include <array>
 #include <cstdlib>
 #include <utility>
@@ -28,7 +29,13 @@ template<class T> struct Device {
     ~Device(){if(p) cudaFree(p);}
     void allocate(size_t n) {
         if (p || n>SIZE_MAX/sizeof(T)) throw std::overflow_error("invalid UMA workspace size");
-        if (n) check(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));
+        if (!n) return;
+        auto result=cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T));
+        if (result==cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            throw DeviceOutOfMemory();
+        }
+        check(result);
     }
     void upload(const T* src,size_t n,cudaStream_t stream) {
         allocate(n);
@@ -36,7 +43,8 @@ template<class T> struct Device {
     }
 };
 // Allocation and all shape-dependent temporaries are committed as one unit.
-// On an allocation error the previous buffers and executable graphs survive.
+// Mandatory buffers survive a failed growth attempt. Graphs referring to
+// a reclaimed optional slab must be recaptured, even after a failed retry.
 struct Storage {
     int stride,capacity,rows;
     Device<Image> candidates;
@@ -149,15 +157,18 @@ struct GpuEngine::Impl {
         if (!(degree<=INT_MAX/m.n)) throw std::overflow_error("UMA image reserve exceeds 32-bit indices");
         return int(degree);
     }
+    void releaseCache() {
+        if (cache.p) check(cudaFree(cache.p));
+        cache.p=nullptr;
+        cacheBytes=0;
+    }
     void reserveCache() {
         // Optional memory is never duplicated during growth. The working
         // tile alone is sufficient even when no additional slab will fit.
         GeometryPlan plan(m.n,m.l,storage->rows,cacheMiB,reuse);
         int slots=plan.needed(storage->capacity);
         if (size_t(slots)*plan.stride<=cacheBytes) return;
-        if (cache.p) check(cudaFree(cache.p));
-        cache.p=nullptr;
-        cacheBytes=0;
+        releaseCache();
         for (;slots;slots/=2) {
             size_t bytes=size_t(slots)*plan.stride;
             void* memory=nullptr;
@@ -175,7 +186,12 @@ struct GpuEngine::Impl {
     void grow(int degree) {
         if (degree>INT_MAX/m.n) throw std::overflow_error("UMA candidate count exceeds 32-bit indices");
         if (storage && degree<=storage->stride) return;
-        auto next=std::make_unique<Storage>(*params,degree,chunk,queue);
+        auto next=growWorkspace(cache.p!=nullptr,
+            [&]{return std::make_unique<Storage>(*params,degree,chunk,queue);},
+            [&]{
+                for (auto& g:graphs) g.reset();
+                releaseCache();
+            });
         storage.swap(next);
         launch=queue;
         warm=true;
