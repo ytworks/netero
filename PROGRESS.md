@@ -8,6 +8,9 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
+[Solvated review work](docs/plans/2027-01-01-solvated-review.md) is in progress.
+The current CPU results below describe the previous revision.
+
 [Solvated examples](docs/solvated.md) use the same 27-atom 8W9 ligand in
 water (723 atoms) and bound to 5YJ8 (8,959 atoms). All four full-width
 synthetic comparisons passed the snapshot limits. Native Reference took
@@ -32,6 +35,11 @@ No GPU activity, including discovery, until the owner explicitly approves
 the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Start the solvated example review
+
+Plan [checkpoint and timestep options](docs/plans/2027-01-01-solvated-review.md) for
+both solvated cases and prioritize the nested graph checks after approval.
 
 ### 2027-01-01 — Measure solvated 8W9 on CPU
 
