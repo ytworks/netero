@@ -1,0 +1,72 @@
+# オーナー承認後の GPU 検収
+
+現時点の GPU 判定は全件 **未検証**。実行前にこのチャットでオーナーが
+対象コミットのレビューを通し、GPU 実行を明示する必要がある。
+対象は RTX PRO 6000 Blackwell 1 枚。通常の CI は試験名の収集だけを行う。
+
+## 承認前に CPU だけでできる準備
+
+[公式 CPU 参照の準備](model.md)を済ませ、モデルごとに入力を作る。
+次のコマンドは GPU 実行を含まない。
+
+```sh
+bash tests/uma/dimer.sh uma-s-1p2p1 build/dimer/s
+bash tests/uma/dimer.sh uma-m-1p1 build/dimer/m
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest --collect-only -q \
+  tests/gpu/test_native_gpu.py tests/cupo/test_gpu.py
+```
+
+参照用の `dimer.npz`、変換済みの `dimer.numa` と `dimer.numa.json` を同じ
+モデルの組で保管する。固定乱数は実重みと区別して報告する。
+[使用例](../examples/README.md)の NumPy 単体の入力には独立した公式予測と
+チェックポイントがないため、公式参照試験には使えない。
+
+## 承認後だけ実行する手順
+
+承認対象の CUDA wheel と ytworks 版を新しい検証環境に導入し、
+手動実行の承認確認を経たうえで `NETERO_GPU_FIXTURE` に `dimer.numa`、
+`NETERO_GPU_REFERENCE` に `dimer.npz` の絶対パスを設定する。
+次の手順で試験記録をモデルごとに分ける。
+
+```sh
+NETERO_GPU_FIXTURE="$PWD/build/dimer/s/dimer.numa" \
+  NETERO_GPU_REFERENCE="$PWD/build/dimer/s/dimer.npz" make test-gpu MODEL=uma-s-1p2p1
+NETERO_GPU_FIXTURE="$PWD/build/dimer/m/dimer.numa" \
+  NETERO_GPU_REFERENCE="$PWD/build/dimer/m/dimer.npz" make test-gpu MODEL=uma-m-1p1
+```
+
+各モデルの `build/validation/` 配下に環境情報、JUnit XML、Compute Sanitizer
+の memcheck、racecheck、synccheck、initcheck のログを保存する。
+全検査が完了した場合のみ `qualified.json` が生成される。
+改造版の検査項目と出所確認は [cuPotential 検証手順](cupotential.md) に従う。
+数値試験とメモリ・同期・競合検査の合格を確認した経路だけを性能比較に進める。
+
+## 試験名と判定
+
+[独自推論・接続試験](../tests/gpu/test_native_gpu.py) 17 件。
+各行の括弧内は pytest のパラメータで、完全な実行 ID は収集コマンドで確認できる。
+同一スナップショットのエネルギー絶対差と原子当たり差、力の成分 RMSE と
+最大誤差の全条件に [固定基準](../acceptance.json) を適用する。
+
+| 試験 | 期待する結果 |
+| --- | --- |
+| `test_official_ef` | 元ファイルと変換物の SHA-256、参照表、公式ソース、入力を照合。公式 CPU の未統合 FP32 出力と CUDA を直接比較し、3 幅の中心差分でも力の符号と大きさを確認 |
+| `test_backend_graph` (single・mixed × custom・cublaslt・cutlass) | 各候補の Graph 有無を同じ Reference 出力と比較。力だけ、エネルギーだけ、group 除外、実辺数を確認。有効時のみ捕捉と再生がともに正 |
+| `test_atom_reordering` (single・mixed) | カットオフで OpenMM の並べ替えを起こす。選択粒子の実際の移動件数が正で、並べ替え後も力の向きと原子順が一致 |
+| `test_capacity_and_neighbors` (pairs・cells) | 初期容量 2 で孤立状態から三斜晶の複数周期像へ移行。30 辺を超えても Reference と同数、Graph が再捕捉され、セル移動と孤立状態への復帰後にも一致 |
+| `test_partial_and_rollback` (noncontiguous・link) | ML–MM の力・エネルギーの加算性、非連続の選択と仮想サイト、セル変形と周期像移動、試行前の座標・セルへ復元したときの一致 |
+| `test_context_isolation_and_xml` | 複数 Context の座標と再生回数が独立。片方を破棄後も結果が保たれ、XML 復元後に再現 |
+| `test_dynamics` (NVE・NVT・NPT) | 11 フレームそれぞれで同じ座標の Reference と照合し、再開後もステップ数が一致。NVE は全エネルギーの回帰傾き、NVT は有限で正の運動エネルギー、NPT は体積変動と拘束相対誤差を確認 |
+
+[改造版 GPU 試験](../tests/cupo/test_gpu.py) 14 件。
+
+| 試験 | 期待する結果 |
+| --- | --- |
+| `test_ccma_boundary` (settle-shake・1024・1025 × single・mixed) | 単独 MM の拘束、再開と全ステップ Graph の境界を確認。1,025 件では捕捉・再生ともゼロ |
+| `test_constraints` (AllBonds・HAngles) | 設定ごとの拘束数、初回ステップと拘束誤差が基準内 |
+| `test_ccma_npt` (stock・plugin) | 体積が変化し、拘束と全ステップ Graph の再生が維持される |
+| `test_nonbonded` (PME・LJPME) | Ewald 分割、例外とオフセット込みで標準 MM に一致し、置換済み Force の評価回数が正 |
+| `test_combined_graph` (eager・graph) | 全ステップ Graph は無効。Graph 有効時には UMA 内部と改造版非結合の両方に再生実績があり、標準 MM と一致 |
+
+これらは小系で実装経路を調べる試験。長時間の物理量と実系の速度は
+[実装計画](plans/2027-01-01-openmm-uma.md)に沿って別に記録する。

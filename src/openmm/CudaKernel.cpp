@@ -5,6 +5,7 @@
 #include "openmm/OpenMMException.h"
 #include "openmm/common/ContextSelector.h"
 #include "openmm/cuda/CudaContext.h"
+#include <cuda_runtime_api.h>
 #include <memory>
 #include <mutex>
 
@@ -31,8 +32,31 @@ struct SelectionInfo final : ComputeForceInfo {
 };
 
 struct Workspace {
+    Workspace() { check(cudaEventCreateWithFlags(&complete, cudaEventDisableTiming)); }
+    ~Workspace() {
+        if (recorded)
+            cudaEventSynchronize(complete);
+        cudaEventDestroy(complete);
+    }
+    void begin(cudaStream_t stream) {
+        if (recorded && stream != previous)
+            check(cudaStreamWaitEvent(stream, complete, 0));
+    }
+    void finish(cudaStream_t stream) {
+        check(cudaEventRecord(complete, stream));
+        previous = stream;
+        recorded = true;
+    }
     CudaArray mlSlot, current, xyz, forces, box;
     std::unique_ptr<GpuEngine> engine;
+private:
+    static void check(cudaError_t status) {
+        if (status != cudaSuccess)
+            throw OpenMMException(std::string("UMA adapter event: ") + cudaGetErrorString(status));
+    }
+    cudaEvent_t complete = nullptr;
+    cudaStream_t previous = nullptr;
+    bool recorded = false;
 };
 
 class CudaUmaKernel final : public UmaKernel {
@@ -69,6 +93,9 @@ public:
     double execute(ContextImpl&, bool forces, bool energy) override {
         ContextSelector selector(cu);
         auto stream = cu.getCurrentStream();
+        // Include gather and scatter in the workspace lifetime across queue
+        // changes. The engine's internal event covers only its own tensors.
+        data->begin(stream);
         BoxVectors cell{};
         if (periodic) {
             // Barostat retries and rejected moves can restore a previous box.
@@ -90,6 +117,7 @@ public:
         if (forces)
             scatter(count, cu.getPaddedNumAtoms(), current, output, forceScale,
                     ptr<unsigned long long>(cu.getForce()), stream);
+        data->finish(stream);
         return energy ? value * energyScale : 0.0;
     }
     long long captures() const override { return data->engine->captures(); }
