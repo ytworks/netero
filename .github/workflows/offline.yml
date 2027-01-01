@@ -6,6 +6,10 @@ on:
       - "src/**"
       - "tools/toolkit.py"
       - "tools/offline.sh"
+      - "requirements-cpu.txt"
+      - "tools/dependencies.py"
+      - "tools/artifact.py"
+      - "python/openmm_uma/**"
       - "CMakeLists.txt"
       - "pyproject.toml"
 permissions:

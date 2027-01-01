@@ -153,28 +153,29 @@ def test_official_ef(record_property):
 def test_backend_graph(precision, backend, record_property, monkeypatch):
     env = _approved()
     records = []
-    for graph in (False, True):
-        monkeypatch.setenv("NETERO_RECOMPUTE", str(int(graph)))
-        case = _build(env, graph=graph, backend=backend)
-        cpu = _context(env, case, reference=True)
-        ctx = _context(env, case, precision)
-        expected = _values(env, cpu)
-        for _ in range(5):
-            actual = _values(env, ctx)
-            _check(env, expected, actual)
-        _check(env, actual, _values(env, ctx, {5}, forces=False))
-        _check(env, actual, _values(env, ctx, {5}, energy=False))
-        _check(env, (0.0, env.np.zeros_like(case.x)), _values(env, ctx, {0}))
-        if graph:
-            _check(env, eager, actual)
-        else:
-            eager = actual
-        counts = _diagnostics(case.force, ctx)
-        assert counts["edges"] == case.force.getEdgeCount(cpu) > 0
-        assert (counts["captures"] > 0) == graph
-        assert (counts["replays"] > 0) == graph
-        records.append(counts)
-        del cpu, ctx
+    for recompute in (False, True):
+        for graph in (False, True):
+            monkeypatch.setenv("NETERO_RECOMPUTE", str(int(recompute)))
+            case = _build(env, graph=graph, backend=backend)
+            cpu = _context(env, case, reference=True)
+            ctx = _context(env, case, precision)
+            expected = _values(env, cpu)
+            for _ in range(5):
+                actual = _values(env, ctx)
+                _check(env, expected, actual)
+            _check(env, actual, _values(env, ctx, {5}, forces=False))
+            _check(env, actual, _values(env, ctx, {5}, energy=False))
+            _check(env, (0.0, env.np.zeros_like(case.x)), _values(env, ctx, {0}))
+            if graph:
+                _check(env, eager, actual)
+            else:
+                eager = actual
+            counts = _diagnostics(case.force, ctx)
+            assert counts["edges"] == case.force.getEdgeCount(cpu) > 0
+            assert (counts["captures"] > 0) == graph
+            assert (counts["replays"] > 0) == graph
+            records.append(dict(counts, recompute=recompute, graph=graph))
+            del cpu, ctx
     record_property("graphs", json.dumps(records))
 
 

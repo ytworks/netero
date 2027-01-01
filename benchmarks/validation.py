@@ -8,7 +8,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-from .runner import LIMITS, hardware, authorize, environment
+from .runner import ROOT, LIMITS, hardware, authorize, environment
 from .manifest import sha
 
 SUITES = ("tests/gpu/test_native_gpu.py", "tests/cupo/test_gpu.py")
@@ -64,6 +64,11 @@ def native_hashes():
         for item in dist.files or []:
             if ".so" in item.name or item.suffix == ".py":
                 outputs[str(item)] = sha(dist.locate_file(item))
+    from tools.artifact import verify
+
+    record = json.loads((ROOT / "build/offline/provenance.json").read_text())
+    verify(record, outputs)
+    outputs["wheel_sha256"] = record["wheel_sha256"]
     return outputs
 
 
@@ -75,6 +80,7 @@ def validate(path):
     fixture = json.loads(Path(str(inputs["FIXTURE"]) + ".json").read_text())
     if sha(inputs["FIXTURE"]) != fixture["sha256"]:
         raise ValueError("Input hash changed")
+    native = native_hashes()
     hw = hardware()
     path.mkdir(parents=True, exist_ok=False)
     record = environment(hw)
@@ -82,7 +88,7 @@ def validate(path):
         model=fixture["model"]["model"],
         weights=fixture["provenance"]["checkpoint_sha256"],
         inputs={k: sha(v) for k, v in inputs.items()},
-        native=native_hashes(),
+        native=native,
     )
     (path / "environment.json").write_text(json.dumps(record, indent=2))
     plan = inventory()

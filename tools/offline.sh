@@ -9,6 +9,8 @@ trap 'rmdir "$OPENMM_PLUGIN_DIR"' EXIT
 export CMAKE_ARGS="-DNETERO_CUDA=ON -DCUDAToolkit_ROOT=$CUDA_HOME"
 export CMAKE_BUILD_PARALLEL_LEVEL=2
 mkdir -p build/offline
+python -m tools.dependencies offline > build/offline/dependencies.json
+python -c 'import json,sys; assert json.load(open(sys.argv[1]))["cuda"]["version"] == "13.4.3", "Use CUDA 13.4.3"' "$CUDA_HOME/version.json"
 python -m pip wheel --no-build-isolation --no-deps --no-index . -w build/offline
 python -m zipfile -e build/offline/openmm_uma-*.whl build/offline/unpacked
 lib=build/offline/unpacked/openmm_uma/libOpenMMUmaCUDA.so
@@ -17,3 +19,5 @@ cuobjdump --list-elf "$lib" > build/offline/cubins.txt
 grep -q sm_120 build/offline/cubins.txt
 cuobjdump --dump-resource-usage "$lib" > build/offline/resources.txt
 sha256sum build/offline/*.whl "$lib"
+python -m tools.artifact build/offline/openmm_uma-*.whl build/offline/provenance.json
+cat build/offline/provenance.json

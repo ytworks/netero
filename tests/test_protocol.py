@@ -163,6 +163,22 @@ runpy.run_module(module,run_name="__main__")
             self.assertEqual(len((path / "summary.csv").read_text().splitlines()), 5)
             self.assertIn("A/D", (path / "report.md").read_text())
 
+    def test_require_the_reviewed_native_build(self):
+        from tools.artifact import manifest, verify
+        from zipfile import ZipFile
+
+        with TemporaryDirectory() as tmp:
+            wheel = Path(tmp) / "synthetic.whl"
+            with ZipFile(wheel, "w") as archive:
+                for name in ("approval.py", "bindings.py", "libOpenMMUma.so", "libOpenMMUmaCUDA.so"):
+                    archive.writestr("openmm_uma/" + name, name)
+            record = manifest(wheel)
+            verify(record, record["files"])
+            with self.assertRaisesRegex(ValueError, "Installed native"):
+                verify(record, {})
+            with self.assertRaisesRegex(ValueError, "Rebuild"):
+                verify(dict(record, sources={}), record["files"])
+
     def test_mutated_checkpoint(self):
         with TemporaryDirectory() as d:
             base = Path(d)

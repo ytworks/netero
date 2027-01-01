@@ -54,3 +54,15 @@ bench-gpu profile-gpu:
 
 report:
 	$(PYTHON) -m benchmarks.report "$(RESULTS)"
+
+.PHONY: test-full-cpu
+test-full-cpu: export OPENMM_PLUGIN_DIR := $(abspath $(BUILD)/empty)
+test-full-cpu: export NETERO_RECOMPUTE := 1
+test-full-cpu:
+	mkdir -p $(BUILD)/empty
+	set -e; for family in uma-s-1p2p1 uma-m-1p1; do \
+	  model="$(abspath $(BUILD))/full-$$family.numa"; \
+	  $(PYTHON) -m tools.uma.fixture --model $$family --z 8,1,1,8,1,1 --out "$$model"; \
+	  $(PYTHON) examples/simulation.py "$$model" --mode full; \
+	  $(PYTHON) examples/simulation.py "$$model" --mode mixed; \
+	done
