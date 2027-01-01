@@ -9,9 +9,9 @@ from pathlib import Path
 from statistics import median, pstdev
 
 from .manifest import sha
+from .accuracy import MM_METRICS, validate_errors
 
 LIMITS = json.loads((Path(__file__).resolve().parents[1] / "acceptance.json").read_text())
-METRICS = ("energy_abs_ev", "energy_per_atom_ev", "force_rmse_ev_A", "force_max_ev_A")
 
 
 def summarize(samples):
@@ -19,6 +19,7 @@ def summarize(samples):
         raise ValueError("No timing samples")
     groups = defaultdict(list)
     key = None
+    native = None
     seen = set()
     for row in samples:
         current = tuple(
@@ -33,12 +34,38 @@ def summarize(samples):
                 "target",
                 "revision",
                 "precision",
+                "mixed",
+                "ml_group",
+                "mm_reference",
             )
         )
         if key is not None and key != current:
             raise ValueError("Mismatched conditions, checkpoint, hardware or revision")
         key = current
         label = row["case"]
+        if label not in ("A", "B", "C", "D", "S"):
+            raise ValueError("Unrecognized benchmark case")
+        if row["mixed"]:
+            if row["mm_reference"] not in ("A", "S") or not 1 <= row["ml_group"] <= 31:
+                raise ValueError("Invalid ML force group or stock reference")
+        elif label not in ("A", "B") or row["ml_group"] != -1 or row["mm_reference"] != "A":
+            raise ValueError("All-UMA trials cannot compare MM backends")
+        passed = validate_errors(row, LIMITS)
+        if row["passed"] != passed:
+            raise ValueError("Inconsistent numerical qualification")
+        if label in ("A", "S"):
+            if row["math_mode"] != "fp32" or row["backend"] != "single_point":
+                raise ValueError("The official reference must use FP32 single_point")
+        else:
+            if row["chunk_size"] not in (512, 1024, 2048, 4096):
+                raise ValueError("Invalid edge chunk size")
+            if row["backend"] not in ("custom", "cublaslt", "cutlass"):
+                raise ValueError("Unknown GEMM backend")
+            settings = tuple(row.get(k) for k in ("math_mode", "chunk_size", "backend", "graph",
+                                                   "search", "recompute"))
+            if native is not None and settings != native:
+                raise ValueError("Native execution settings differ between cases")
+            native = settings
         if (label, row["round"]) in seen:
             raise ValueError("Duplicate trial")
         seen.add((label, row["round"]))
@@ -62,11 +89,8 @@ def summarize(samples):
             )
         ):
             raise ValueError("Execution path changed between trials")
-        if label not in ("A", "B", "C", "D", "S") or not all(0 <= row[k] <= LIMITS[k] for k in METRICS):
-            raise ValueError("Unrecognized case or failed snapshot acceptance")
-        if not row["passed"]:
-            raise ValueError("Unqualified timing path " + label)
-        if label in ("C", "D") and not row.get("mm_evaluations"):
+        uses_cupo = label in ("C", "D") or (row["mm_reference"] == "S" and label != "S")
+        if uses_cupo and row.get("mm_evaluations", 0) <= 0:
             raise ValueError("No measured cuPotential contribution")
         groups[label].append(row)
     if "A" not in groups or "B" not in groups:
@@ -91,6 +115,13 @@ def summarize(samples):
             warmup_s=median(s.get("warmup_s", 0) for s in group),
             atoms=group[0].get("atoms"),
             ml_atoms=group[0].get("ml_atoms"),
+            backend=group[0]["backend"],
+            math_mode=group[0]["math_mode"],
+            chunk_size=group[0]["chunk_size"],
+            max_fallbacks=max(s.get("steady_counters", {}).get("fallbacks", 0) for s in group),
+            max_host_syncs=max(s.get("steady_counters", {}).get("host_syncs", 0) for s in group),
+            **{metric: max(s[metric] for s in group) if group[0]["mixed"] else None
+               for metric in MM_METRICS},
             edges=group[0].get("edges"),
             equivalent=all(s["equivalent"] for s in group),
         )
@@ -105,18 +136,27 @@ def summarize(samples):
         raise ValueError("No equivalent native path")
     best = min(eligible, key=lambda k: stats[k]["ms_step"])
     duration = stats[best]["ms_step"]
-    complete = all(
+    expected = {"A", "B"}
+    if samples[0]["mixed"]:
+        expected.update(("C", "D"))
+        if samples[0]["mm_reference"] == "S":
+            expected.add("S")
+    complete = set(groups) == expected and all(
         len(g) >= 5 and {r["round"] for r in g} == {r["round"] for r in groups["A"]}
         for g in groups.values()
     )
     allowed = (
-        key[6] == "production"
+        native[0] == "fp32"
+        and key[6] == "production"
         and complete
         and key[5] >= 1000
         and all(s["warmup"] >= 100 and s["real_weights"] and s["actual_baseline"] for s in samples)
     )
     return dict(
         model=key[1],
+        math_mode=native[0],
+        accuracy_passed=True if native[0] == "fp32" else None,
+        speed_goal=100,
         target=key[6],
         timings=stats,
         ratios=ratios,
@@ -157,9 +197,12 @@ def write(folder):
         writer.writeheader()
         for k, v in result["timings"].items():
             writer.writerow(dict(case=k, **v))
-    status = "参考測定" if not result["qualified"] else ("達成" if result["achieved_100x"] else "未達")
+    status = "FP32 数値検収合格" if result["accuracy_passed"] else "TF32 参考測定・検収対象外"
+    speed = "参考値" if not result["qualified"] else ("目標到達" if result["achieved_100x"] else "目標未達")
     text = [
         f"# {result['model']}  {status}",
+        "",
+        f"単一軌道 100 倍は速度目標。今回の速度判定は{speed}。",
         "",
         "| 構成 | ms/step | ns/day | 標準偏差 (ms) | peak MiB |",
         "|---|---:|---:|---:|---:|",
@@ -172,12 +215,12 @@ def write(folder):
         "",
         "、".join(f"{k} {v:.3f} 倍" for k, v in result["ratios"].items()),
         "",
-        f"最速の等価構成は {result['fastest']}。目標の {result['remaining_factor']:.3f} 倍の時間を要し、"
+        f"同じ積分条件での最速は {result['fastest']}。目標の {result['remaining_factor']:.3f} 倍の時間を要し、"
         f"必要な短縮は {result['reduction_us']:.3f} µs/step。",
     ]
     text += [
         "",
-        "| 構成 | 原子数 | ML 原子 | 最終実辺数 | 最大 ΔE (eV) | 力 RMSE (eV/Å) | 力の最大差 (eV/Å) | 初期化 (s) |",
+        "| 構成 | 原子数 | ML 原子 | 最終実辺数 | ML 最大 ΔE (eV) | ML 力 RMSE (eV/Å) | ML 力の最大差 (eV/Å) | 初期化 (s) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for k, v in result["timings"].items():
@@ -186,6 +229,17 @@ def write(folder):
         text.append(
             f"| {title} | {v['atoms']} | {v['ml_atoms']} | {edges} | {v['energy_abs_ev']:.3g} | {v['force_rmse_ev_A']:.3g} | {v['max_force_error']:.3g} | {v['init_s']:.3f} |"
         )
+    if rows[0]["mixed"]:
+        text += ["", f"ML 単独は group {rows[0]['ml_group']}。MM と全系の相対誤差は標準 MM の {rows[0]['mm_reference']} と比較。",
+                 "", "| 構成 | MM ΔE | MM 力 | 全系 ΔE | 全系 力 | 加算性 ΔE | 加算性 力 |",
+                 "|---|---:|---:|---:|---:|---:|---:|"]
+        for k, v in result["timings"].items():
+            text.append(f"| {k} | " + " | ".join(f"{v[name]:.3g}" for name in MM_METRICS) + " |")
+    text += ["", "| 構成 | 行列積 | 演算精度 | 辺チャンク | 定常時の代替経路回数の最大値 | ホスト同期回数の最大値 |",
+             "|---|---|---|---:|---:|---:|"]
+    for k, v in result["timings"].items():
+        text.append(f"| {k} | {v['backend']} | {v['math_mode']} | {v['chunk_size'] or '—'} | "
+                    f"{v['max_fallbacks']} | {v['max_host_syncs']} |")
     if "legacy" in result:
         old = result["legacy"]
         text += [

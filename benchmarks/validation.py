@@ -9,7 +9,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 from .runner import ROOT, LIMITS, hardware, authorize, environment
-from .manifest import sha
+from .manifest import sha, verify_model
 
 SUITES = ("tests/gpu/test_native_gpu.py", "tests/cupo/test_gpu.py")
 CHECKS = ("memcheck", "racecheck", "synccheck", "initcheck")
@@ -17,10 +17,15 @@ EXPECTATIONS = {
     "test_official_ef": "official CPU E/F and matching checkpoint",
     "test_backend_graph": "Reference E/F for graph and eager with replay counters",
     "test_atom_reordering": "real remap and invariant source atom forces",
-    "test_capacity_and_neighbors": "overflow growth, rebuild and re-capture without lost edges",
+    "test_capacity_and_neighbors": "overflow, minimum-image and multi-image search without lost edges",
     "test_partial_and_rollback": "ML/MM additivity and restoration after box trial",
     "test_dynamics": "conservation, constraints and restart",
     "test_context_isolation_and_xml": "independent graph state and serialized model identity",
+    "test_chunk_boundary": "Reference agreement at edge chunk boundary and tail, graph and eager",
+    "test_isolated_after_periodic": "single atom retains no stale periodic images",
+    "test_force_only_no_host_sync": "no steady force-only host synchronization, fallback or recapture",
+    "test_generic_model_contexts": "one NETUMA02 model across compositions, task, charge and spin",
+    "test_tf32_advisory": "explicit cuBLASLt TF32, report finite differences separately",
     "test_ccma_boundary": "checkpoint restore and replay boundary at 1024",
     "test_constraints": "equivalent constrained integration and error per bond",
     "test_ccma_npt": "volume moves and constraint tolerance",
@@ -35,7 +40,7 @@ def inventory():
         cmd, text=True, env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     )
     ids = [s.strip() for s in result.splitlines() if "::" in s]
-    if len(ids) != 31 or len(set(ids)) != len(ids):
+    if len(ids) != 39 or len(set(ids)) != len(ids):
         raise ValueError("GPU inventory changed, audit the test catalog")
     return [{"id": i, "expect": EXPECTATIONS[i.split("::")[-1].split("[")[0]]} for i in ids]
 
@@ -77,7 +82,9 @@ def validate(path):
     inputs = {
         k: Path(os.environ["NETERO_GPU_" + k]).resolve(strict=True) for k in ("FIXTURE", "REFERENCE")
     }
-    fixture = json.loads(Path(str(inputs["FIXTURE"]) + ".json").read_text())
+    inputs["MANIFEST"] = Path(str(inputs["FIXTURE"]) + ".json")
+    fixture = json.loads(inputs["MANIFEST"].read_text())
+    verify_model(inputs["FIXTURE"], fixture)
     if sha(inputs["FIXTURE"]) != fixture["sha256"]:
         raise ValueError("Input hash changed")
     native = native_hashes()
@@ -130,6 +137,8 @@ def qualified(path, cfg, hw):
         and proof["hardware"]["uuid"] == hw["uuid"]
         and proof["model"] == cfg["model"]
         and proof["weights"] == cfg["checkpoint"]["sha256"]
+        and proof["inputs"]["FIXTURE"] == cfg["converted"]["sha256"]
+        and proof["inputs"]["MANIFEST"] == cfg["model_manifest"]["sha256"]
         and proof["native"] == native_hashes()
         and proof["limits_sha256"] == sha(LIMITS)
         and proof["sanitizers"] == list(CHECKS)

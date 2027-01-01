@@ -3,7 +3,9 @@ BUILD ?= build
 MODEL ?= uma-s-1p2p1
 OUT ?= $(BUILD)/validation/$(MODEL)
 MANIFEST ?= $(BUILD)/$(MODEL)/manifest.json
-BACKEND ?= custom
+BACKEND ?= cublaslt
+MATH_MODE ?= fp32
+CHUNK_SIZE ?= 4096
 RESULTS ?= $(BUILD)/benchmark/$(MODEL)/$(BACKEND)
 CUPO_SOURCE ?= ../cuPotential
 .PHONY: build-cpu build-offline build-cupo test-cpu test-reference gpu-plan test-gpu bench-gpu profile-gpu report
@@ -33,7 +35,7 @@ test-cpu:
 	$(PYTHON) -m unittest discover -s tests/native -v
 	set -e; for family in uma-s-1p2p1 uma-m-1p1; do \
 	  export NETERO_TEST_MODEL="$(abspath $(BUILD))/$$family.numa"; \
-	  $(PYTHON) -m tools.uma.fixture --tiny --model $$family --z 8,1,1,8,1,1 --out "$$NETERO_TEST_MODEL"; \
+	  $(PYTHON) -m tools.uma.fixture --tiny --model $$family --out "$$NETERO_TEST_MODEL"; \
 	  $(PYTHON) -m unittest discover -s tests/openmm -v; \
 	  $(PYTHON) examples/simulation.py "$$NETERO_TEST_MODEL" --mode full; \
 	  $(PYTHON) examples/simulation.py "$$NETERO_TEST_MODEL" --mode mixed; \
@@ -50,19 +52,18 @@ test-gpu:
 	$(PYTHON) -m benchmarks.validation test --out "$(OUT)"
 
 bench-gpu profile-gpu:
-	$(PYTHON) -m benchmarks.runner --manifest "$(MANIFEST)" --qualification "$(OUT)/qualified.json" --backend "$(BACKEND)" --out "$(RESULTS)" $(if $(filter profile-gpu,$@),--profile $(PROFILE))
+	$(PYTHON) -m benchmarks.runner --manifest "$(MANIFEST)" --qualification "$(OUT)/qualified.json" --backend "$(BACKEND)" --math-mode "$(MATH_MODE)" --chunk-size "$(CHUNK_SIZE)" --out "$(RESULTS)" $(if $(filter profile-gpu,$@),--profile $(PROFILE))
 
 report:
 	$(PYTHON) -m benchmarks.report "$(RESULTS)"
 
 .PHONY: test-full-cpu
 test-full-cpu: export OPENMM_PLUGIN_DIR := $(abspath $(BUILD)/empty)
-test-full-cpu: export NETERO_RECOMPUTE := 1
 test-full-cpu:
 	mkdir -p $(BUILD)/empty
 	set -e; for family in uma-s-1p2p1 uma-m-1p1; do \
 	  model="$(abspath $(BUILD))/full-$$family.numa"; \
-	  $(PYTHON) -m tools.uma.fixture --model $$family --z 8,1,1,8,1,1 --out "$$model"; \
+	  $(PYTHON) -m tools.uma.fixture --model $$family --out "$$model"; \
 	  $(PYTHON) examples/simulation.py "$$model" --mode full; \
 	  $(PYTHON) examples/simulation.py "$$model" --mode mixed; \
 	done

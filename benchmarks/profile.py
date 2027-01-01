@@ -127,6 +127,8 @@ def analyze(folder, profile):
         "gpu_uuid",
         "steps",
         "backend",
+        "math_mode",
+        "chunk_size",
         "graph",
         "search",
         "recompute",

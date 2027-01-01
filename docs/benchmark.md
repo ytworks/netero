@@ -4,10 +4,12 @@
 このリポジトリで再現できる A は OpenMM-ML の ASE モデル、FAIR-Chem の
 `single_point` と LangevinMiddle の組み合わせ。実際の運用と異なる場合は対照測定として扱う。
 モデルごと、構造ごと、精度ごとに出力先を分ける。
+正式な数値検収は FP32 で行う。100 倍は単一軌道での速度目標で、
+数値検収の合否と分けて報告する。明示的に指定した TF32 は参考測定に限る。
 
 ## CPU で入力を固定する
 
-[公式 CPU 比較環境](model.md) で構造ごとのモデルを作る。
+[公式 CPU 比較環境](model.md) でモデルごとに汎用の `model.numa` を一度だけ作る。
 `build/dimer/` にはチェックポイントを含むので公開しない。
 
 ```sh
@@ -21,7 +23,9 @@ done
 
 水単量体 `monomer.json`、二量体 `dimer.json`、八量体 `octamer.json` は全系。
 `mixed.json` は水 3 分子のうち 2 分子を UMA、中央の 1 分子を MM で扱う。
-同じ元ファイルから組成ごとに変換する。GPU 検収の公式 E/F 照合には別途
+4 系とも同じ NETUMA02 ファイルを使う。組成と計算条件の確定は Context ごとに行う。
+旧モデルと旧 XML は使用できない。元のチェックポイントから再変換して System を作り直す。
+GPU 検収の公式 E/F 照合には別途
 同一重みの二量体を使い、各測定では対象構造の初期座標でも A と照合する。
 
 実系では [比較設定の例](../benchmarks/water.json) を作業領域にコピーして編集する。
@@ -33,7 +37,8 @@ python -m benchmarks.manifest build/run/settings.json build/run/manifest.json
 
 | 設定 | 意味 |
 | --- | --- |
-| `checkpoint`、`converted` | 信頼できる元の .pt と同じ重みから変換した .numa。隣接 JSON のモデル名・原子順・タスク・電荷・多重度・出所と SHA-256 を使う |
+| `checkpoint`、`converted` | 信頼できる元の .pt と同じ重みから変換した .numa。バイナリ先頭のモデル名・公式ソース・元ファイルの SHA-256 を隣接 JSON と照合し、両ファイルのハッシュを記録する |
+| `task`、`charge`、`spin` | モデルが対応するタスク、ML 領域の総電荷とスピン多重度。水の例は omol、0、1 |
 | `atom_refs`、`form_refs` | 変換時に用いた参照表と同じファイル。使用しなかった場合は省略 |
 | `structure`、`positions` | トポロジーを含む PDB と、必要ならより高精度な N×3 の初期座標 .npy。単位は Å |
 | `ml_atoms`、`mm_xml` | 空配列は全系。部分系は順序付き 0 始まりの原子番号リストと分割前の OpenMM System XML。周期セルは XML の値を両経路に適用 |
@@ -46,8 +51,39 @@ python -m benchmarks.manifest build/run/settings.json build/run/manifest.json
 | `d_equivalent` | 積分設定の同等性を確認した場合のみ true。既定では D を参考値とする |
 | `legacy_result` | 旧 OpenMM のログがある場合は openmm、checkpoint_sha256、ms_step を含む JSON を指定。representative を使い、8.6.1 で元の推論を動かす対照と旧結果を分ける |
 
-変換物の形状やタスクが異なる場合、現行の推論や積分器がこの手順で再現できない場合、
+現行の推論や積分器をこの手順で再現できない場合は代表系として扱う。
 代表系の結果には本番比の判定を付けない。元の呼び出しを意図的に遅くする設定変更を行わない。
+
+## 同じ座標で ML と MM を検収する
+
+判定値は [acceptance.json](../acceptance.json) に固定してある。
+[比較処理](../benchmarks/accuracy.py) は初期座標を設定して仮想サイトを計算した後、
+予熱前の同じ座標でスナップショットを取得する。速度測定中にグループ別の評価は行わない。
+
+部分系では元の MM のすべての force group と別指定の逆空間 group を調べ、
+1〜31 の空き番号を一つだけ ASE の PythonForce または UmaForce に割り当てる。
+OpenMM-ML 1.9 が加える PME 差し引き用の CustomCVForce は既定の group 0 に残す。
+この補正は残余 MM に一度だけ含む。改造版への置換後にも ML の粒子順と group の
+独立性を確認する。空きがない場合と、別の Force が同じ group を使った場合は停止する。
+積分では全 group を有効にする。
+
+| 対象 | 対照 | 判定 |
+| --- | --- | --- |
+| ML 単独 | A の ML 単独 | エネルギー絶対差 10⁻⁴ eV 以下、原子当たり 3 × 10⁻⁵ eV 以下、力の成分 RMSE 3 × 10⁻⁵ eV/Å 以下、最大差 2 × 10⁻⁴ eV/Å 以下 |
+| 残余 MM と ML–MM 相互作用 | 標準 MM の同じ寄与 | 相対エネルギー差 10⁻⁴ 以下、相対力 RMSE 10⁻³ 以下 |
+| 部分系を含む全系 | 標準 MM と公式 ML の和 | 同じ相対基準 |
+| 加算性 | 各構成の全系と ML 単独＋残余 MM | 同じ相対基準 |
+
+ML エネルギーの分母にはリンク水素も含める。力の比較は選択された実原子と、
+リンク仮想サイトの力を受け取る親原子に限定する。ML 領域外の溶媒で RMSE を
+薄めず、親に分配した力と仮想サイトの行を二重に数えない。それ以外の実原子に
+ML 力がある場合は停止する。全系 UMA の場合は ML の基準だけを用いる。
+
+残余と全系の基準は [ytworks 版の比較試験](../tests/cupo/test_gpu.py) にそろえた。
+エネルギーは kJ/mol で `|ΔE| / max(1, |E_ref|)`、力は kJ/(mol·nm) で
+実原子の全成分から `RMS(ΔF) / max(1, RMS(F_ref))` を計算する。
+分母の下限 1 によって対照がゼロに近い系でも絶対誤差で判定できる。
+全系のエネルギーや力の大きさで ML 単独の誤差を許容することはない。
 
 ## オーナー承認後に限る手動実行
 
@@ -66,8 +102,11 @@ python -m benchmarks.manifest build/run/settings.json build/run/manifest.json
 
 全系は A、B のみ。S は A が既に改造版 MM の場合に追加する。
 標準 MM と比較する場合も C、D では実際の置換と計測区間内の評価を要求する。
-単一 GPU で 1 プロセスずつ実行し、A の最初のスナップショットを保存する。
-各試行の E、F を同じスナップショットで検収してから 100 ステップ以上を予熱し、
+単一 GPU で 1 プロセスずつ実行し、A の初回を `snapshot.npz` に保存する。
+標準 MM の対照は通常 A を使う。A が改造版なら初回に限り S を先に取得し、
+`stock.npz` を標準 MM の対照とする。両ファイルには OpenMM 単位での各寄与、
+ML の group、粒子順と力を受け取る実原子の配列を含める。
+各試行の E、F を照合してから 100 ステップ以上を予熱し、
 16 ステップで Graph の安定を確認する。初期化時間と予熱時間は別集計。
 各 1,000 ステップ以上を原則 5 回、初回以降の順序を固定 seed で入れ替える。
 計測区間の直前と最後に同じ OpenMM Context の座標を読み、完了を保証する。
@@ -76,19 +115,34 @@ python -m benchmarks.manifest build/run/settings.json build/run/manifest.json
 
 ```sh
 make bench-gpu MODEL=uma-s-1p2p1 MANIFEST=build/dimer/s/mixed.json \
-  BACKEND=custom RESULTS=build/timing/s/mixed/custom
-make report RESULTS=build/timing/s/mixed/custom
+  BACKEND=cublaslt RESULTS=build/timing/s/mixed/fp32-cublaslt
+make report RESULTS=build/timing/s/mixed/fp32-cublaslt
 ```
 
 M では `MODEL=uma-m-1p1` と `build/dimer/m/` を指定する。各構造について
-`custom`、`cublaslt`、`cutlass` を個別に測る。全て FP32 で、候補の自動選択は行わない。
-`NETERO_SEARCH=pairs` または `cells` で探索を指定できる。未指定では 64 原子からセルリスト。
-`NETERO_RECOMPUTE=1` で辺ブロックを逆伝播時に再計算する。Graph 無効化は
+`custom`、`cublaslt`、`cutlass` を FP32 で個別に測る。既定は cuBLASLt で、
+候補の自動選択は行わない。辺のチャンクサイズは `--chunk-size` で
+512、1024、2048、4096 から選ぶ。既定は 4096。
+`NETERO_SEARCH=pairs` または `cells` で探索を指定できる。Graph 無効化は
 `python -m benchmarks.runner --no-graph --qualification ... --manifest ... --out ...` で指定する。
 再実行は毎回新規の出力先を使う。
 
+TF32 は別の出力先で次のように測定する。A と S は FP32 のまま、
+独自推論にだけ明示的な cuBLASLt の TF32 を使う。ML と全系の数値差を記録し、
+残余 MM の精度と出力の有限性を確認する。FP32 の検収合格や本番比 100 倍の判定には含めない。
+
+```sh
+python -m benchmarks.runner --manifest build/dimer/s/mixed.json \
+  --qualification build/validation/uma-s-1p2p1/qualified.json \
+  --math-mode tf32 --backend cublaslt --chunk-size 4096 \
+  --out build/timing/s/mixed/tf32-cublaslt
+```
+
 結果は `manifest.json`、`environment.json`、`snapshot.npz`、各試行の JSON、
 `samples.jsonl`、`summary.csv`、`summary.json`、`report.md` に残る。
+定常区間のグラフ捕捉・再生、代替経路、ホスト同期、改造版 MM 評価の回数を
+各試行の `steady_counters` に保存する。数値検収と速度目標の到達はそれぞれ
+`accuracy_passed` と `achieved_100x` で確認する。
 所要時間の中央値の比を A/B、B/C、C/D、A/C、A/D として直接求める。
 ns/day は 86.4 × fs ÷ (ms/step)。実系と等価な条件の単一軌道だけで判定し、
 100 倍に必要な残りの µs/step と目標所要時間に対する比を示す。
@@ -99,10 +153,10 @@ Nsight Systems と Nsight Compute は本計測の出力を共有しない。
 
 ```sh
 make profile-gpu MODEL=uma-s-1p2p1 MANIFEST=build/dimer/s/mixed.json \
-  PROFILE=nsys RESULTS=build/nsys/s/mixed/custom
+  PROFILE=nsys RESULTS=build/nsys/s/mixed/fp32-cublaslt
 make profile-gpu MODEL=uma-s-1p2p1 MANIFEST=build/dimer/s/mixed.json \
-  PROFILE=ncu RESULTS=build/ncu/s/mixed/custom
-python -m benchmarks.profile build/timing/s/mixed/custom build/nsys/s/mixed/custom
+  PROFILE=ncu RESULTS=build/ncu/s/mixed/fp32-cublaslt
+python -m benchmarks.profile build/timing/s/mixed/fp32-cublaslt build/nsys/s/mixed/fp32-cublaslt
 ```
 
 最後のコマンドは [Nsight Systems の SQLite 出力](https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html)

@@ -1,7 +1,10 @@
 {
   "target": "representative",
   "checkpoint": "fixture.pt",
-  "converted": "dimer.numa",
+  "converted": "model.numa",
+  "task": "omol",
+  "charge": 0,
+  "spin": 1,
   "actual_baseline": false,
   "inference": "single_point",
   "mm_backend": "openmm",

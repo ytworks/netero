@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import platform
 import random
-import runpy
 import shlex
 import subprocess
 import sys
@@ -19,6 +18,8 @@ import time
 
 from .manifest import load, sha
 from .report import write
+from .accuracy import choose_group, verify_selection, snapshot, compare, validate_errors
+from tools.approval import require_gpu
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMITS = ROOT / "acceptance.json"
@@ -27,7 +28,7 @@ LIMITS = ROOT / "acceptance.json"
 def authorize():
     if Path(os.environ.get("NETERO_REVIEWED_TREE", ".")).resolve() != ROOT:
         raise RuntimeError("Run the benchmark from the reviewed checkout")
-    runpy.run_path(str(ROOT / "python/openmm_uma/approval.py"))["require_gpu"]()
+    require_gpu()
 
 
 def counter_delta(before, after, require_cupo, require_graph):
@@ -88,8 +89,7 @@ def simulation(cfg, case, args):
             topology.setPeriodicBoxVectors(mm.getDefaultPeriodicBoxVectors())
         elif topology.getPeriodicBoxVectors() is not None:
             raise ValueError("Periodic topology supplied with nonperiodic MM")
-    state = cfg["system"]
-    info = dict(charge=state["charge"], spin=state["spin"])
+    info = dict(charge=cfg["charge"], spin=cfg["spin"])
     baseline = case in ("A", "S")
     if baseline:
         from tools.uma.checkpoint import verify_reference_source
@@ -119,15 +119,21 @@ def simulation(cfg, case, args):
         if model.inference_settings.tf32:
             raise ValueError("Unexpected lower precision in the source model")
         potential = Registered("ase")
-        options = dict(calculator=FAIRChemCalculator(model, task_name=state["task"]), info=info)
+        options = dict(calculator=FAIRChemCalculator(model, task_name=cfg["task"]), info=info)
     else:
         from openmm_uma import load_cuda_plugin
 
         load_cuda_plugin()
         potential = MLPotential("uma", checkpoint=cfg["converted"]["path"])
-        options = dict(**info, task=state["task"], backend=args.backend, graph=args.graph)
+        options = dict(
+            **info, task=cfg["task"], backend=args.backend, graph=args.graph,
+            math_mode=args.math_mode, chunk_size=args.chunk_size,
+        )
+    group = None
     if ml:
+        group = choose_group(mm.getForces())
         options.update(
+            forceGroup=group,
             mlLongRange=cfg["mlLongRange"],
             returnInfo=True,
             removeConstraints=cfg.get("removeConstraints", True),
@@ -140,6 +146,9 @@ def simulation(cfg, case, args):
         else:
             split = potential.createMixedSystem(topology, mm, ml, **options)
         topology, system = split["topology"], split["system"]
+        original = set(split["oldToNew"])
+        particles = [split["oldToNew"][i] for i in ml]
+        particles.extend(i for i in range(system.getNumParticles()) if i not in original)
         if baseline and cfg["mlLongRange"] and len(split["oldToNew"]) < system.getNumParticles():
             from openmm_uma.ml import fix_link_pme
 
@@ -149,11 +158,14 @@ def simulation(cfg, case, args):
         positions = xyz * unit.nanometer
     else:
         system = potential.createSystem(topology, removeCMMotion=True, **options)
+        particles = list(range(system.getNumParticles()))
     use_cupo = bool(ml) and (
         case in ("C", "D") or (case in ("A", "B") and cfg["mm_backend"] == "cupotential")
     )
     if use_cupo:
         apply_cupotential(system)
+    if ml:
+        verify_selection(system, group, particles, baseline)
     integrator = create_integrator(
         cfg["temperature_K"] * unit.kelvin,
         cfg["friction_ps"] / unit.picosecond,
@@ -162,6 +174,8 @@ def simulation(cfg, case, args):
         seed=cfg["seed"],
         constraint_tolerance=cfg["constraint_tolerance"],
     )
+    if integrator.getIntegrationForceGroups() & 0xffffffff != 0xffffffff:
+        raise ValueError("Benchmark integration must evaluate all force groups every step")
     sim = app.Simulation(
         topology,
         system,
@@ -182,47 +196,59 @@ def simulation(cfg, case, args):
                 temperature=True,
             )
         )
-    return sim, use_cupo
+    return sim, use_cupo, group, particles
 
 
 def trial(cfg, case, args, hw):
     authorize()
     import numpy as np
     import openmm as mm
-    import ase.units
     from openmm import unit
-    from tools.uma.compare import metrics
 
     if mm.Platform.getOpenMMVersion() != "8.6.1":
         raise ValueError("Use the pinned OpenMM ABI")
     started = time.perf_counter()
-    sim, cupo = simulation(cfg, case, args)
+    sim, cupo, group, particles = simulation(cfg, case, args)
     initialization = time.perf_counter() - started
     context = sim.context
-    snapshot = context.getState(getEnergy=True, getForces=True)
     kj = unit.kilojoules_per_mole
-    factor = ase.units.kJ / ase.units.mol
-    measured = dict(
-        energy=snapshot.getPotentialEnergy().value_in_unit(kj) * factor,
-        forces=snapshot.getForces(asNumpy=True).value_in_unit(kj / unit.nanometer) * factor / 10,
-    )
+    measured = snapshot(context, group, particles)
+    stock_case = "S" if cfg["mm_backend"] == "cupotential" else "A"
     ref = args.out / "snapshot.npz"
-    if not ref.exists():
-        if case != "A":
-            raise RuntimeError("Measure A first")
+    stock = args.out / "stock.npz" if stock_case == "S" else ref
+    if case == stock_case and not stock.exists():
+        np.savez(stock, **measured)
+    if case == "A" and not ref.exists():
         np.savez(ref, **measured)
-    with np.load(ref, allow_pickle=False) as archive:
-        errors, ok = metrics(measured, archive, json.loads(LIMITS.read_text()))
-    if not ok:
-        (args.out / f"rejected-{case}-{args.index}.json").write_text(json.dumps(errors))
-        raise RuntimeError(f"{case} failed snapshot comparison {errors}")
+    # S is the same official model with stock MM, measured before A if A
+    # uses cuPotential. Its first ML reference is then its own stock result.
+    if case == "S" and not ref.exists():
+        ref = stock
+    if not ref.exists() or not stock.exists():
+        raise RuntimeError("Capture the stock and baseline snapshots first")
+    with np.load(ref, allow_pickle=False) as a, np.load(stock, allow_pickle=False) as std:
+        errors = compare(measured, a, std)
+    baseline = case in ("A", "S")
+    checks = dict(
+        mixed=bool(cfg["ml_atoms"]), ml_group=measured["ml_group"], mm_reference=stock_case,
+        math_mode="fp32" if baseline else args.math_mode,
+        chunk_size=None if baseline else args.chunk_size,
+        backend=cfg["inference"] if baseline else args.backend, **errors,
+    )
+    try:
+        eligible = validate_errors(checks, json.loads(LIMITS.read_text()))
+    except ValueError:
+        (args.out / f"rejected-{case}-{args.index}.json").write_text(json.dumps(checks))
+        raise
     force = None
     if case not in ("A", "S"):
         from openmm_uma import UmaForce
 
         force = next(UmaForce.cast(f) for f in sim.system.getForces() if UmaForce.isinstance(f))
-        if force.getBackend() != args.backend:
-            raise RuntimeError("Wrong backend")
+        if (force.getBackend(), force.getMathMode(), force.getChunkSize(), force.getUseGraph()) != (
+            args.backend, args.math_mode, args.chunk_size, args.graph
+        ):
+            raise RuntimeError("Wrong native inference settings")
     start = time.perf_counter()
     sim.step(cfg["warmup"])
     warmup = time.perf_counter() - start
@@ -246,6 +272,8 @@ def trial(cfg, case, args, hw):
         result = dict(
             captures=force.getGraphCaptures(context) if force else 0,
             replays=force.getGraphReplays(context) if force else 0,
+            fallbacks=force.getFallbackCount(context) if force else 0,
+            host_syncs=force.getHostSyncCount(context) if force else 0,
             evaluations=0,
         )
         if cupo:
@@ -313,12 +341,11 @@ def trial(cfg, case, args, hw):
         target=cfg["target"],
         actual_baseline=cfg["actual_baseline"],
         real_weights=cfg["real_weights"],
-        backend=args.backend if force else cfg["inference"],
         graph=args.graph if force else None,
         search=os.environ.get("NETERO_SEARCH", "auto"),
         recompute=os.environ.get("NETERO_RECOMPUTE", "0"),
         atoms=sim.system.getNumParticles(),
-        ml_atoms=len(cfg["system"]["z"]),
+        ml_atoms=len(particles),
         edges=force.getEdgeCount(context) if force else None,
         captures=force.getGraphCaptures(context) if force else 0,
         replays=force.getGraphReplays(context) if force else 0,
@@ -332,9 +359,9 @@ def trial(cfg, case, args, hw):
         peak_mib=max(samples) / 2**20,
         ms_step=elapsed / 1e6 / cfg["steps"],
         elapsed_ns=elapsed,
-        passed=True,
+        passed=eligible,
         equivalent=case != "D" or cfg.get("d_equivalent", False),
-        **errors,
+        **checks,
     )
 
 
@@ -344,12 +371,16 @@ def main():
     p.add_argument("--qualification", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--backend", choices=("custom", "cublaslt", "cutlass"), default="custom")
+    p.add_argument("--backend", choices=("custom", "cublaslt", "cutlass"), default="cublaslt")
+    p.add_argument("--math-mode", choices=("fp32", "tf32"), default="fp32")
+    p.add_argument("--chunk-size", type=int, choices=(512, 1024, 2048, 4096), default=4096)
     p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--profile", choices=("nsys", "ncu"))
     p.add_argument("--trial", choices=tuple("ABCDS"))
     p.add_argument("--index", type=int)
     args = p.parse_args()
+    if args.math_mode == "tf32" and args.backend != "cublaslt":
+        p.error("TF32 reference timing requires --backend cublaslt")
     record = load(args.manifest)
     cfg = record["settings"]
     hw = hardware()
@@ -370,7 +401,7 @@ def main():
     if cfg["ml_atoms"]:
         cases.extend(["C", "D"])
         if cfg["mm_backend"] == "cupotential":
-            cases.append("S")
+            cases.insert(0, "S")
     rng = random.Random(cfg["seed"])
     # Independent processes isolate allocators and ensure no replica overlap.
     for i in range(1 if args.profile else cfg["repeats"]):
@@ -389,6 +420,10 @@ def main():
                 str(args.out),
                 "--backend",
                 args.backend,
+                "--math-mode",
+                args.math_mode,
+                "--chunk-size",
+                str(args.chunk_size),
                 "--trial",
                 case,
                 "--index",

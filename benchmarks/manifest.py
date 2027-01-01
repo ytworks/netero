@@ -20,6 +20,23 @@ def identity(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def verify_model(path, details):
+    """Match the on-disk model ID, FAIR-Chem revision and checkpoint to the JSON."""
+    if details["source"] != SOURCE:
+        raise ValueError("Unexpected FAIR-Chem source")
+    checkpoint = details["provenance"].get("checkpoint_sha256")
+    if not checkpoint:
+        raise ValueError("A benchmark needs a paired FAIR-Chem checkpoint")
+    with Path(path).open("rb") as artifact:
+        if artifact.read(8) != b"NETUMA02" or details.get("format") != "NETUMA02":
+            raise ValueError("Expected NETUMA02. Reconvert the original model.")
+        for field in (details["model"]["model"], SOURCE, checkpoint):
+            encoded = field.encode("ascii")
+            if (artifact.read(4) != len(encoded).to_bytes(4, "little") or
+                    artifact.read(len(encoded)) != encoded):
+                raise ValueError("NETUMA02 header disagrees with sidecar metadata")
+
+
 def freeze(settings, base=Path(".")):
     config = dict(settings)
     for k in (
@@ -42,8 +59,21 @@ def freeze(settings, base=Path(".")):
         )
     manifest = Path(config["converted"]["path"] + ".json")
     details = json.loads(manifest.read_text())
-    if details["source"] != SOURCE:
-        raise ValueError("Unexpected FAIR-Chem source")
+    verify_model(config["converted"]["path"], details)
+    if "system" in details or "system" in config:
+        raise ValueError("Supply task, charge and spin in the benchmark settings")
+    if config.get("task") not in details["tasks"]:
+        raise ValueError("Unknown model task")
+    for name, low in (("charge", -100), ("spin", 0)):
+        if type(config.get(name)) is not int or not low <= config[name] <= 100:
+            raise ValueError("Invalid benchmark " + name)
+    atoms = config["ml_atoms"]
+    if (not isinstance(atoms, list) or any(type(i) is not int or i < 0 for i in atoms)
+            or len(set(atoms)) != len(atoms)):
+        raise ValueError("Invalid ML particle selection")
+    if atoms and type(config.get("mlLongRange")) is not bool:
+        raise ValueError("Use an explicit mlLongRange flag")
+    config["model_manifest"] = dict(path=str(manifest), sha256=sha(manifest))
     if config["converted"]["sha256"] != details["sha256"]:
         raise ValueError("Converted artifact hash mismatch")
     if config["checkpoint"]["sha256"] != details["provenance"].get("checkpoint_sha256"):
@@ -51,7 +81,6 @@ def freeze(settings, base=Path(".")):
     config.update(
         model=details["model"]["model"],
         real_weights=details["provenance"]["kind"] == "checkpoint",
-        system=details["system"],
         source=details["source"],
     )
     tables = {

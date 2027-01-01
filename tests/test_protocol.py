@@ -31,6 +31,18 @@ def trials():
             precision="mixed",
             target="production",
             passed=True,
+            math_mode="fp32",
+            chunk_size=4096,
+            backend="single_point" if label == "A" else "cublaslt",
+            mixed=True,
+            ml_group=2,
+            mm_reference="A",
+            mm_energy_relative=0,
+            mm_force_relative=0,
+            total_energy_relative=0,
+            total_force_relative=0,
+            split_energy_relative=0,
+            split_force_relative=0,
             equivalent=True,
             real_weights=True,
             actual_baseline=True,
@@ -48,6 +60,127 @@ def trials():
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_pme_helper_can_be_imported_before_ml_registry_discovery(self):
+        code = """
+import sys
+sys.path.insert(0, 'python')
+from openmm_uma.ml import fix_link_pme
+assert 'openmmml' not in sys.modules and 'openmm' not in sys.modules
+"""
+        with TemporaryDirectory() as temp:
+            subprocess.run([sys.executable, "-S", "-c", code], check=True,
+                           env={"PATH": os.environ["PATH"], "OPENMM_PLUGIN_DIR": temp})
+
+    def test_uma_accuracy_is_independent_of_the_speed_goal(self):
+        rows = trials()
+        for row in rows:
+            if row["case"] == "D":
+                row.update(ms_step=1.1, elapsed_ns=1100000000)
+        result = summarize(rows)
+        self.assertTrue(result["accuracy_passed"])
+        self.assertFalse(result["achieved_100x"])
+        self.assertGreater(result["remaining_factor"], 1)
+
+    def test_tf32_measurement_is_ineligible_even_when_errors_are_small(self):
+        rows = [dict(r, math_mode="tf32", passed=False) if r["case"] != "A" else r for r in trials()]
+        result = summarize(rows)
+        self.assertFalse(result["qualified"])
+        self.assertFalse(result["achieved_100x"])
+        self.assertEqual(result["math_mode"], "tf32")
+        self.assertIsNone(result["accuracy_passed"])
+        # Large TF32 ML deviations are reported without granting qualification.
+        rows[-1]["energy_abs_ev"] = 0.04
+        self.assertEqual(summarize(rows)["timings"]["D"]["energy_abs_ev"], 0.04)
+        rows[-1]["math_mode"] = "fp32"
+        with self.assertRaises(ValueError):
+            summarize(rows)
+
+    def test_missing_or_inaccurate_mm_data_cannot_pass(self):
+        for name in ("mm_force_relative", "mm_energy_relative", "total_energy_relative",
+                     "total_force_relative", "split_energy_relative", "split_force_relative"):
+            rows = trials()
+            rows[-1][name] = 0.05
+            with self.assertRaises(ValueError):
+                summarize(rows)
+            del rows[-1][name]
+            with self.assertRaises(ValueError):
+                summarize(rows)
+
+    def test_stock_control_required_when_baseline_already_uses_cupotential(self):
+        rows = [dict(r, mm_reference="S") for r in trials()]
+        self.assertFalse(summarize(rows)["qualified"])
+        rows.extend([dict(r, case="S", mm_evaluations=0) for r in rows if r["case"] == "A"])
+        self.assertTrue(summarize(rows)["qualified"])
+        rows[0]["mm_evaluations"] = 0
+        with self.assertRaisesRegex(ValueError, "cuPotential"):
+            summarize(rows)
+
+    def test_fully_ml_system_has_no_mm_screen(self):
+        rows = [dict(r, mixed=False, ml_group=-1) for r in trials() if r["case"] in ("A", "B")]
+        from benchmarks.accuracy import MM_METRICS
+
+        for row in rows:
+            for metric in MM_METRICS:
+                del row[metric]
+        self.assertTrue(summarize(rows)["qualified"])
+        rows[2]["force_max_ev_A"] = 1
+        with self.assertRaisesRegex(ValueError, "force_max"):
+            summarize(rows)
+
+    def test_free_group_excludes_pme_subtraction_and_reciprocal_space(self):
+        from benchmarks.accuracy import choose_group
+
+        class Force:
+            def __init__(self, direct, reciprocal=-1):
+                self.direct = direct
+                self.reciprocal = reciprocal
+
+            def getForceGroup(self):
+                return self.direct
+
+            def getReciprocalSpaceForceGroup(self):
+                return self.reciprocal
+
+        self.assertEqual(choose_group([Force(1, 2), Force(31)]), 3)
+        with self.assertRaisesRegex(ValueError, "force group"):
+            choose_group([Force(i) for i in range(1, 32)])
+
+    def test_link_force_projection_and_solvent_do_not_hide_ml_errors(self):
+        from benchmarks.accuracy import compare, physical_support
+        from benchmarks.report import LIMITS
+
+        class Site:
+            def getNumParticles(self):
+                return 2
+
+            def getParticle(self, i):
+                return [0, 1][i]
+
+        class System:
+            def isVirtualSite(self, i):
+                return i == 2
+
+            def getVirtualSite(self, i):
+                return Site()
+
+        self.assertEqual(physical_support(System(), [0, 2]), [0, 1])
+        zeros = [(0., 0., 0.)] * 1000
+        ref = dict(ml_particles=[0, 2], ml_support=[0, 1], physical=[0, 1, *range(3, 1000)],
+                   ml_group=4, ml_energy=2., mm_energy=0., total_energy=2.,
+                   ml_forces=zeros, mm_forces=zeros, total_forces=zeros)
+        # 0.1 kJ/mol/nm on a link parent is below the maximum threshold,
+        # but would incorrectly pass the RMSE test if diluted by the solvent.
+        wrong = zeros[:]
+        wrong[1] = (0.1, 0., 0.)
+        errors = compare(dict(ref, ml_forces=wrong, total_forces=wrong), ref, ref)
+        self.assertGreater(errors["force_rmse_ev_A"], LIMITS["force_rmse_ev_A"])
+        self.assertLess(errors["force_max_ev_A"], LIMITS["force_max_ev_A"])
+        errors = compare(dict(ref, mm_energy=8e-5, total_energy=2.00008), ref, ref)
+        self.assertEqual(errors["energy_abs_ev"], 0.)
+        self.assertEqual(errors["mm_energy_relative"], 8e-5)
+        self.assertLess(errors["total_energy_relative"], LIMITS["total_energy_relative"])
+        self.assertAlmostEqual(errors["split_energy_relative"], 0.)
+
     def test_refusal_before_any_probes(self):
         # Register the audit hook before importing the GPU launcher. Refuse
         # process execution or loading any compute stack, including torch.
@@ -170,7 +303,7 @@ runpy.run_module(module,run_name="__main__")
         with TemporaryDirectory() as tmp:
             wheel = Path(tmp) / "synthetic.whl"
             with ZipFile(wheel, "w") as archive:
-                for name in ("approval.py", "bindings.py", "libOpenMMUma.so", "libOpenMMUmaCUDA.so"):
+                for name in ("__init__.py", "api.py", "bindings.py", "libOpenMMUma.so", "libOpenMMUmaCUDA.so"):
                     archive.writestr("openmm_uma/" + name, name)
             record = manifest(wheel)
             verify(record, record["files"])
@@ -180,17 +313,23 @@ runpy.run_module(module,run_name="__main__")
                 verify(dict(record, sources={}), record["files"])
 
     def test_mutated_checkpoint(self):
+        from benchmarks.prepare import prepare
+
         with TemporaryDirectory() as d:
             base = Path(d)
             weights = base / "fixture.pt"
             weights.write_bytes(b"test")
-            native = base / "dimer.numa"
-            native.write_bytes(b"native")
-            (base / "dimer.numa.json").write_text(
+            native = base / "model.numa"
+            header = b"NETUMA02" + b"".join(
+                len(x).to_bytes(4, "little") + x.encode("ascii")
+                for x in ("uma-s-1p2p1", SOURCE, sha(weights))
+            )
+            native.write_bytes(header)
+            (base / "model.numa.json").write_text(
                 json.dumps(
                     dict(
                         model={"model": "uma-s-1p2p1"},
-                        system={},
+                        format="NETUMA02", tasks=["omol"],
                         source=SOURCE,
                         sha256=sha(native),
                         provenance={"kind": "synthetic", "checkpoint_sha256": sha(weights)},
@@ -198,11 +337,30 @@ runpy.run_module(module,run_name="__main__")
                 )
             )
             config = json.loads(Path("benchmarks/water.json").read_text())
+            for prefix in (b"NETUMA01", header[:-1] + b"!"):
+                native.write_bytes(prefix)
+                with self.assertRaisesRegex(ValueError, "NETUMA02"):
+                    freeze(config, base)
+            native.write_bytes(header)
+            prepare(base)
+            for case in ("mixed", "dimer", "monomer", "octamer"):
+                config_case = load(base / (case + ".json"))["settings"]
+                self.assertEqual(config_case["converted"]["sha256"], sha(native))
+                self.assertNotIn("system", config_case)
+            with self.assertRaisesRegex(ValueError, "task"):
+                freeze(dict(config, task="unknown"), base)
+            with self.assertRaisesRegex(ValueError, "spin"):
+                freeze(dict(config, spin=1.5), base)
+            changed = freeze(dict(config, charge=1), base)
+            self.assertEqual(changed["settings"]["charge"], 1)
+            self.assertEqual(changed["settings"]["converted"]["sha256"], sha(native))
             file = base / "frozen.json"
             file.write_text(json.dumps(freeze(config, base)))
             self.assertFalse(load(file)["settings"]["real_weights"])
             meta = Path(str(native) + ".json")
             meta.write_text(json.dumps(dict(json.loads(meta.read_text()), source="unrelated")))
+            with self.assertRaisesRegex(ValueError, "File changed"):
+                load(file)
             with self.assertRaisesRegex(ValueError, "source"):
                 freeze(config, base)
             weights.write_bytes(b"changed")
