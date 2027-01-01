@@ -129,39 +129,20 @@ public:
         data->finish(stream);
         return energy ? value * energyScale : 0.0;
     }
-    long long captures() const override { return data->engine->captures(); }
-    long long replays() const override { return data->engine->replays(); }
-    long long recaptures() const override { return data->engine->recaptures(); }
-    long long fallbacks() const override {
-        ContextSelector selector(cu);
-        return data->engine->fallbacks();
-    }
-    long long separateBiasCount() const override {
-        ContextSelector selector(cu);
-        return data->engine->separateBiasCount();
-    }
-    long long geometryCacheBytes() const override {
-        ContextSelector selector(cu);
-        return data->engine->geometryCacheBytes();
-    }
-    long long geometryCachedChunks() const override {
-        ContextSelector selector(cu);
-        return data->engine->geometryCachedChunks();
-    }
-    long long geometryBuildCount() const override {
-        ContextSelector selector(cu);
-        return data->engine->geometryBuildCount();
-    }
-    long long geometryReuseCount() const override {
-        ContextSelector selector(cu);
-        return data->engine->geometryReuseCount();
-    }
-    long long syncs() const override { return data->engine->syncs(); }
-    long long edges() const override {
-        ContextSelector selector(cu);
-        return data->engine->edges();
-    }
+    long long captures() const override { return diagnostic(&GpuEngine::captures); }
+    long long replays() const override { return diagnostic(&GpuEngine::replays); }
+    long long recaptures() const override { return diagnostic(&GpuEngine::recaptures); }
+    long long fallbacks() const override { return diagnostic(&GpuEngine::fallbacks); }
+    long long separateBiasCount() const override { return diagnostic(&GpuEngine::separateBiasCount); }
+    long long geometryCacheBytes() const override { return diagnostic(&GpuEngine::geometryCacheBytes); }
+    long long geometryCachedChunks() const override { return diagnostic(&GpuEngine::geometryCachedChunks); }
+    long long geometryBuildCount() const override { return diagnostic(&GpuEngine::geometryBuildCount); }
+    long long geometryReuseCount() const override { return diagnostic(&GpuEngine::geometryReuseCount); }
+    long long syncs() const override { return diagnostic(&GpuEngine::syncs); }
+    long long edges() const override { return diagnostic(&GpuEngine::edges); }
     int reordered(const UmaForce& force) const override {
+        ContextSelector selector(cu);
+        data->engine->checkCompletion();
         const auto& mapping = cu.getAtomIndex();
         int remapped = 0;
         for (int m = 0; m < count; ++m) {
@@ -172,6 +153,13 @@ public:
     }
 
 private:
+    // Explicit counter reads, including host-only counters, acknowledge a
+    // pending force-only failure. No such wait occurs on the execute path.
+    long long diagnostic(long long (GpuEngine::*query)() const) const {
+        ContextSelector selector(cu);
+        data->engine->checkCompletion();
+        return (data->engine.get()->*query)();
+    }
     CudaContext& cu;
     int total, count;
     bool periodic;

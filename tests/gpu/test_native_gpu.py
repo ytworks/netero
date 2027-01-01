@@ -263,6 +263,15 @@ def _recover(env, case, graph):
         _check(env, expected, _values(env, ctx), atoms=count)
         assert case.force.getEdgeCount(ctx) == case.force.getEdgeCount(cpu)
     if graph:
+        # A host-side counter is also a diagnostic boundary. This input
+        # fits FP32 squared distances but exceeds the grid integer range.
+        broken[0, 0] = 1e12
+        _place(ctx, broken)
+        env.np.testing.assert_array_equal(_values(env, ctx, {5}, energy=False)[1], 0)
+        with pytest.raises(Exception, match="invalid UMA coordinates"):
+            case.force.getGraphReplays(ctx)
+        _place(ctx, case.x)
+        _check(env, expected, _values(env, ctx), atoms=count)
         # A valid frame must not silently clear an unreported force-only
         # failure. This time consume the notification with an energy request.
         _place(ctx, broken)

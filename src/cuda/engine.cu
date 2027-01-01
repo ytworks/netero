@@ -378,6 +378,10 @@ GpuEngine::GpuEngine(const std::string& path,const std::vector<int>& atoms,const
                      const std::string& math,int chunk,int geometryCacheMiB)
   :state(new Impl(path,atoms,task,q,spin,queue,graph,backend,math,chunk,geometryCacheMiB)) {}
 GpuEngine::~GpuEngine()=default;
+void GpuEngine::checkCompletion() const {
+    check(cudaEventSynchronize(state->ready));
+    state->reportFault();
+}
 long long GpuEngine::captures() const {return state->captures;}
 long long GpuEngine::replays() const {return state->replays;}
 long long GpuEngine::recaptures() const {return state->recaptures;}

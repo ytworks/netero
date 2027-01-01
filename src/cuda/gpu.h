@@ -12,6 +12,7 @@ public:
               void* stream, bool graph, const std::string& backend,
               const std::string& mathMode, int chunkSize, int geometryCacheMiB);
     ~GpuEngine();
+    void checkCompletion() const;
     double evaluate(const float* xyz, const float* box, float* forces, void* stream, bool energy, const float* hostBox);
     long long captures() const;
     long long replays() const;

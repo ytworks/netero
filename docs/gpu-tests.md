@@ -93,7 +93,7 @@ NETERO_GPU_FIXTURE="$PWD/build/dimer/m/model.numa" \
 | `test_official_ef` | 元ファイルと変換物の SHA-256、参照表、公式ソース、入力を照合。公式 CPU の未統合 FP32 出力と CUDA を直接比較し、3 幅の中心差分でも力の符号と大きさを確認 |
 | `test_backend_graph` (single・mixed × custom・cublaslt・cutlass) | 各候補の FP32 で Graph 有無を同じ Reference 出力と比較。力だけ、エネルギーだけ、group 除外、実辺数を確認。有効時のみ捕捉と再生がともに正 |
 | `test_separate_bias` (fp32・tf32) | `NETERO_SEPARATE_BIAS=1` で cuBLASLt のバイアス別加算を強制。通常実行と Graph で計画数が正で安定。FP32 の E・F は Reference と照合し、TF32 は代替経路なし、有限性と誤差を別記 |
-| `test_invalid_coordinates_recover` (通常実行・Graph) | FP32 の二乗であふれる値を入力。通常実行とエネルギー要求時は例外、Graph の力のみでは不正な力を一切加えず次の辺数またはエネルギー取得で例外。別 Context が影響を受けず、通知後に正常座標で同じ Context が Reference に一致 |
+| `test_invalid_coordinates_recover` (通常実行・Graph) | FP32 の二乗や格子の整数変換であふれる値を入力。通常実行とエネルギー要求時は例外、Graph の力のみでは不正な力を一切加えず次の辺数・再生回数・エネルギー取得で例外。別 Context が影響を受けず、通知後に正常座標で同じ Context が Reference に一致 |
 | `test_isolated_lookup_recovery` | 非周期単原子の参照表を含む独立の縮小 UMA-M を固定乱数で用意し、通常実行と Graph 設定の両方で異常座標の通知と復帰を確認。二量体用の重みと区別し SHA-256 を記録 |
 | `test_chunk_boundary` (512・1024・2048・4096) | 上限 K に対して辺数を K−2、K、K+2、K−2、0、K−2 に変化。追加容量ゼロ、予約量が K 超でも実辺数が 1 チャンクなら回転と両向き CSR を 1 回だけ構築。通常実行と Graph の辺数・E・F が Reference と一致し、辺数変動で再捕捉しない |
 | `test_multichunk_geometry` | 52 原子、2,652 辺を 512 辺ずつ 6 チャンクで処理。追加容量 0、1、256 MiB と強制再計算で E・F、エネルギーのみの結果、確保量、保存数、構築・再利用回数を両経路で確認 |

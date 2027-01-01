@@ -131,7 +131,8 @@ M では `MODEL=uma-m-1p1` と `build/dimer/m/` を指定する。各構造に�
 `edge_checkpointing=recompute_per_chunk` は逆伝播の際に辺の中間値を
 チャンクごとに再計算する設定で、独自推論では常に有効。
 `NETERO_RECOMPUTE=0`（既定）では、同じ座標評価内で Wigner 回転とその微分、
-辺の順序と両方向の索引を共有する。実辺数が 1 チャンクに収まれば追加確保は不要。
+辺の順序と両方向の索引を共有する。実辺数が 1 チャンクに収まれば通常の作業領域だけで共有できる。
+CUDA の追加確保量は有効辺数が決まる前に[近傍の予約容量から決める](layout.md)。
 複数チャンクでは `--geometry-cache-mib`（Make では `GEOMETRY_CACHE_MIB`）で
 指定した追加容量内に保存し、収まらない部分を再計算する。上限は Force ごと、
 Context ごとに既定 256 MiB。0 を指定すると追加保存を行わない。
