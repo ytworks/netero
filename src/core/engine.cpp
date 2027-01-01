@@ -67,7 +67,7 @@ struct Neighbors {
         for (const auto& e:candidates) {
             Vec d=xyz[e.src]-xyz[e.dst]+e.shift;
             float d2=dot(d,d);
-            if (d2>0.0001f && d2<=model.cutoff*model.cutoff)
+            if (d2>0.f && d2<=model.cutoff*model.cutoff)
                 edges.push_back({e.src,e.dst,(1/sqrtf(d2))*d,d2});
         }
         std::stable_sort(edges.begin(),edges.end(),[](auto& a,auto& b){
@@ -99,6 +99,12 @@ struct Engine::Impl {
         model(path,atoms,task,q,s),xyz(atoms.size()),force(atoms.size()) {}
     double run(const double* pos,const double* pbc,double* f) {
         const int n=model.n, count=int(model.ops.size());
+        if (n==1 && !pbc && model.ops[0].code==Constant && model.ops[0].p) {
+            if (model.ops[0].p!=1) throw std::runtime_error("isolated atom reference unavailable");
+            if (f) std::fill_n(f,3,0.0);
+            pairs.clear();
+            return model.ops[0].coeff;
+        }
         for (int i=0;i<n;i++) {
             xyz[i]={float(pos[3*i]),float(pos[3*i+1]),float(pos[3*i+2])};
             if (!std::isfinite(dot(xyz[i],xyz[i]))) throw std::runtime_error("nonfinite coordinate");

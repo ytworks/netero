@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .lower import Program, SHAPES, SMALL, System, Weights
+from .lower import MEDIUM, Program, SHAPES, SMALL, System, Weights
 
 
 class RandomWeights(Weights):
@@ -24,11 +24,10 @@ class RandomWeights(Weights):
         rng = np.random.Generator(np.random.PCG64(int.from_bytes(seed[:16], "little")))
         x = rng.random(shape, dtype=np.float32)
         x -= 0.5
-        if name.endswith(("affine_weight", ".1.weight", ".4.weight")) and len(shape) <= 2 and shape[-1] != 1:
-            if "affine_weight" in name or len(shape) == 1:
-                x *= 0.1
-                x += 1
-                return x
+        if name.endswith("affine_weight") or (len(shape) == 1 and name.endswith(".weight")):
+            x *= 0.1
+            x += 1
+            return x
         if "embedding" in name and "rad_func" not in name:
             x *= 0.3
         elif name.endswith("bias"):
@@ -46,7 +45,8 @@ def fixture(out, model, system, tiny=False, seed=41):
     refs = [0.1*z for z in system.z]
     return program.write(out, float(np.float32(1.342)), sum(refs),
                          dict(kind="tiny" if tiny else "synthetic", seed=seed,
-                              element_refs=refs, physical=False))
+                              element_refs=refs, physical=False),
+                         isolated_lookup=model == MEDIUM, atom_energy=refs[0])
 
 
 def add_system_args(parser):

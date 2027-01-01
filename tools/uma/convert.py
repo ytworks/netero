@@ -113,7 +113,17 @@ def task_parameters(tasks, system, model):
     return scale, mean + sum(atoms), dict(element_refs=atoms, normalizer_mean=mean, rmsd=scale)
 
 
-def convert(path, sha256, model, system, out, tiny=False, reference_tables=()):
+def atom_lookup(data, system):
+    """FAIR-Chem's older isolated-atom branch indexes by atomic number and charge."""
+    key = system.task
+    refs = data.get(key + "_elem_refs", data.get(key, {}))
+    value = refs.get(system.z[0]) if isinstance(refs, dict) else refs[system.z[0]]
+    if isinstance(value, dict):
+        value = value.get(system.charge)
+    return value
+
+
+def convert(path, sha256, model, system, out, tiny=False, atom_refs=None, form_refs=None):
     verify(path, sha256)
     system.validate(model)
     torch = cpu_torch()
@@ -149,11 +159,17 @@ def convert(path, sha256, model, system, out, tiny=False, reference_tables=()):
     basis_buffers = weights.pending
     weights.pending = []
     program = Program(shape, system, weights).build()
+    isolated = not config.get("supports_single_atoms", False)
+    atom_energy = None
+    if isolated and len(system.z) == 1 and atom_refs is not None:
+        import yaml
+        atom_energy = atom_lookup(yaml.safe_load(atom_refs.read_text()), system)
     provenance = dict(kind=("tiny" if tiny else "synthetic") if seed is not None else "checkpoint",
                       seed=seed, checkpoint_sha256=sha256, weights="ema_state_dict",
                       config=config, constants=constants, basis_buffers=basis_buffers,
-                      reference_tables={Path(r).name: digest(r) for r in reference_tables})
-    return program.write(out, scale, offset, provenance)
+                      reference_tables={p.name: digest(p) for p in (atom_refs, form_refs) if p})
+    return program.write(out, scale, offset, provenance,
+                         isolated_lookup=isolated, atom_energy=atom_energy)
 
 
 def add_checkpoint_args(parser):
@@ -169,9 +185,8 @@ def main():
     add_checkpoint_args(parser)
     parser.add_argument("--tiny", action="store_true")
     args = parser.parse_args()
-    tables = [p for p in (args.atom_refs, args.form_refs) if p is not None]
     manifest = convert(args.checkpoint, args.sha256, args.model, system_args(args),
-                       args.out, args.tiny, tables)
+                       args.out, args.tiny, args.atom_refs, args.form_refs)
     print(json.dumps({k: manifest[k] for k in ("model", "sha256", "scale", "offset")}))
 
 

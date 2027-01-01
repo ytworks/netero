@@ -53,8 +53,10 @@ def compare(exe, model, reference, limits):
     system, xyz, cell = load_system(frame)
     manifest = json.loads(Path(str(model) + ".json").read_text())
     if (manifest["sha256"] != digest(model) or manifest["source"] != meta["source"] or
-            meta["source"] != SOURCE or manifest["provenance"]["checkpoint_sha256"] != meta["checkpoint_sha256"]):
+            meta["source"] != SOURCE or manifest["provenance"]["checkpoint_sha256"] != meta["checkpoint_sha256"]
+            or manifest["provenance"]["reference_tables"] != meta["tables"]):
         raise ValueError("model/reference/manifest version mismatch")
+    isolated = len(system.z) == 1 and cell is None and manifest["ops"][0]["p"] == 1
     with TemporaryDirectory() as tmp:
         trace = Path(tmp)
         data = xyz.flatten() if cell is None else np.concatenate((xyz.flatten(), cell.flatten()))
@@ -62,10 +64,11 @@ def compare(exe, model, reference, limits):
                               str(system.charge), str(system.spin), tmp], check=True, capture_output=True,
                              input=" ".join(map(str, data)) + "\n", text=True)
         actual = json.loads(run.stdout)
-        check_edges(trace, reference)
+        if not isolated:
+            check_edges(trace, reference)
         errors, ok = metrics(actual, reference, limits)
         layer_errors = {}
-        for name, i in manifest["outputs"].items():
+        for name, i in (() if isolated else manifest["outputs"].items()):
             expected = reference[name]
             values = np.fromfile(trace / f"{i}.f32", "<f4").reshape(expected.shape)
             layer_errors[name] = float(np.max(np.abs(values - expected)))

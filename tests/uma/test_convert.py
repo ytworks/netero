@@ -1,0 +1,123 @@
+"""Parameter accounting, input binding and acceptance checks without PyTorch."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from tools.uma.checkpoint import cpu_torch, synthetic_config, synthetic_tasks
+from tools.uma.compare import check_edges, metrics
+from tools.uma.convert import atom_lookup, check_config, task_parameters, verify
+from tools.uma.fixture import fixture
+from tools.uma.lower import MEDIUM, SHAPES, SMALL, System, Weights, digest
+
+
+WATER = System((8, 1, 1), "omol", 0, 1)
+
+
+class TestConversion(unittest.TestCase):
+    def test_cpu_wheel_check_precedes_torch_import(self):
+        with patch("tools.uma.checkpoint.version", return_value="2.13.0+cu130"):
+            with self.assertRaisesRegex(RuntimeError, "CPU"):
+                cpu_torch()
+
+    def test_reject_unknown_architecture_and_head(self):
+        for model in (SMALL, MEDIUM):
+            shape = SHAPES[model]
+            config = synthetic_config(shape)
+            check_config(config, shape)
+            for key, value in (("num_experts", 2), ("direct_forces", True), ("mmax", 1),
+                               ("unknown_weight", 1), ("use_quaternion_wigner", False)):
+                with self.subTest(model=model, field=key), self.assertRaises(ValueError):
+                    check_config(dict(config, backbone=dict(config["backbone"], **{key: value})), shape)
+            with self.assertRaisesRegex(ValueError, "heads"):
+                check_config(dict(config, heads={}), shape)
+
+    def test_must_reject_missing_extra_or_malformed_weights(self):
+        for x in (np.zeros((4, 3), "f4"), np.zeros((3, 4), "f2"), np.full((3, 4), np.nan, "f4")):
+            with self.assertRaises(ValueError):
+                Weights({"matrix": x}).take("matrix", 3, 4)
+        with self.assertRaises(KeyError):
+            Weights({}).take("missing", 1)
+        with self.assertRaisesRegex(ValueError, "unhandled"):
+            Weights({"extra": np.ones(2, "f4")}).check()
+
+    def test_task_references_and_force_scale(self):
+        tasks = synthetic_tasks(SMALL)
+        scale, offset, _ = task_parameters(tasks, WATER, SMALL)
+        self.assertAlmostEqual(scale, 1.342)
+        self.assertEqual(offset, 1.)
+        next(t for t in tasks if t["name"] == "omol_forces")["normalizer"]["rmsd"] = 2.
+        with self.assertRaisesRegex(ValueError, "coordinate derivative"):
+            task_parameters(tasks, WATER, SMALL)
+
+    def test_legacy_medium_uses_its_own_five_tasks(self):
+        for t in ("oc22", "oc25"):
+            system = System((8, 1, 1), t, 0, 0)
+            system.validate(SMALL)
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                system.validate(MEDIUM)
+
+    def test_monoatomic_lookup_is_charge_specific(self):
+        table = {"omol_elem_refs": {8: {0: -10.0, -1: -20.0}}}
+        self.assertEqual(atom_lookup(table, System((8,), "omol", -1, 2)), -20.)
+        self.assertIsNone(atom_lookup(table, System((8,), "omol", 1, 2)))
+        with tempfile.TemporaryDirectory() as tmp:
+            for model, marker in ((MEDIUM, 1), (SMALL, 0)):
+                record = fixture(Path(tmp) / "atom.numa", model, System((8,), "omol", 0, 1), tiny=True)
+                self.assertEqual(record["ops"][0]["p"], marker)
+
+    def test_reproducible_and_auditable_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "fixture.numa"
+            for model in (SMALL, MEDIUM):
+                data = fixture(out, model, WATER, tiny=True)
+                self.assertEqual(data["sha256"], digest(out))
+                self.assertEqual(data["sha256"], fixture(out, model, WATER, tiny=True)["sha256"])
+                self.assertEqual(len(data["outputs"]), 3 + SHAPES[model].layers)
+                self.assertAlmostEqual(sum(data["routing"]), 1.02, places=5)
+                self.assertEqual(out.read_bytes()[:8], b"NETUMA01")
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    verify(out, "0"*64)
+                # One explicit complex-pair block uses identical real weights
+                # and opposite imaginary parts, with a zero bias.
+                op = next(o for o in data["ops"] if
+                          "backbone.blocks.0.edge_wise.so2_conv_1.so2_m_conv.0.fc.weights" in o["source"])
+                rows = op["width"]
+                blob = np.fromfile(out, dtype="<f4", count=op["shape"][0], offset=op["offset_bytes"])
+                w = blob[:-rows].reshape(rows, -1)
+                np.testing.assert_array_equal(blob[-rows:], 0)
+                rr, ri = np.split(w[:rows//2], 2, axis=1)
+                ir, ii = np.split(w[rows//2:], 2, axis=1)
+                np.testing.assert_array_equal(rr, ii)
+                np.testing.assert_array_equal(ri, -ir)
+
+    def test_charge_spin_and_composition_bind_static_routing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "cache.numa"
+            original = fixture(out, SMALL, WATER, tiny=True)
+            for variant in (System(WATER.z, "omol", 1, 1), System(WATER.z, "omol", 0, 3),
+                            System((6, 1, 1), "omol", 0, 1), System(WATER.z, "omat", 0, 0)):
+                after = fixture(out, SMALL, variant, tiny=True)
+                self.assertNotEqual(original["sha256"], after["sha256"])
+                self.assertNotEqual(original["routing"], after["routing"])
+                self.assertEqual(original["parameters"], after["parameters"])
+
+    def test_missing_or_repeated_periodic_image_is_detected(self):
+        ref = {"edge_index": [[0, 0], [0, 0]], "edge_vec": [[-3, 0, 0], [3, 0, 0]]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "edges.tsv"
+            path.write_text("0 0 3 0 0\n0 0 -3 0 0\n")
+            check_edges(path.parent, ref)
+            path.write_text("0 0 3 0 0\n0 0 3 0 0\n")
+            with self.assertRaisesRegex(ValueError, "unmatched"):
+                check_edges(path.parent, ref)
+
+    def test_absolute_and_per_atom_limits_apply_concurrently(self):
+        limits = json.loads(Path("acceptance.json").read_text())
+        ref = {"energy": 0., "forces": [0., 0., 0.]}
+        self.assertTrue(metrics(ref, ref, limits)[1])
+        self.assertFalse(metrics(dict(ref, energy=0.9*limits["energy_abs_ev"]), ref, limits)[1])
+        self.assertFalse(metrics(dict(ref, forces=[0, np.nan, 0]), ref, limits)[1])

@@ -144,9 +144,9 @@ class Program:
         return self.gemm(x, w, bias)
 
     def radial(self, path, out):
-        c = self.c
+        x, c = self.edge, self.c
         for k in (0, 3):
-            x = self.linear(self.edge if not k else x, path + f".net.{k}", c)
+            x = self.linear(x, path + f".net.{k}", c)
             w = self.weights.take(path + f".net.{k+1}.weight", c)
             b = self.weights.take(path + f".net.{k+1}.bias", c)
             x = self.op("silu", self.op("ln", x, coeff=1e-5, data=(w, b)))
@@ -245,10 +245,13 @@ class Program:
         c = self.c
         weights = self.weights.take(path + ".weight", self.l+1, c, c)
         bias = self.weights.take(path + ".bias", c)
+        sources = self.weights.pending
+        self.weights.pending = []
         blocks = []
         for l, w in enumerate(weights):
             r = 2*l + 1
             block = self.op("slice", x, p=l*l*c, width=r*c)
+            self.weights.pending = sources[:1] if l else sources
             blocks.append(self.gemm(block, w, None if l else bias, r))
         return self.cat(*blocks)
 
@@ -303,13 +306,23 @@ class Program:
         self.weights.check()
         return self
 
-    def write(self, path, scale, offset, provenance):
+    def write(self, path, scale, offset, provenance, *, isolated_lookup=False, atom_energy=None):
         path = Path(path)
         n = len(self.system.z)
         task = self.system.task.encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
         if not math.isfinite(scale) or not math.isfinite(offset) or scale <= 0:
             raise ValueError("invalid energy scale/offset")
+        # Only older checkpoints need a lookup for a single nonperiodic atom.
+        # Periodic single atoms always use their (possibly nonempty) graph.
+        if n == 1 and isolated_lookup:
+            if atom_energy is None:
+                self.ops[0].update(p=2)
+            else:
+                value = float(np.float32(atom_energy))
+                if not math.isfinite(value):
+                    raise ValueError("nonfinite single-atom reference")
+                self.ops[0].update(p=1, coeff=value)
         with path.open("wb") as f:
             f.write(struct.pack("<8s5Ifdd", b"NETUMA01", n, self.l, self.c, 300,
                                 len(self.ops), 6.0, scale, offset))

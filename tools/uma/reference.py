@@ -32,6 +32,7 @@ def capture(checkpoint, sha256, frame, out, *, seed=41, fp64=False, atom_refs=No
     torch = cpu_torch()
     import yaml
     from ase import Atoms
+    from ase.calculators.calculator import all_changes
     from fairchem.core import FAIRChemCalculator
     from fairchem.core.models.uma import escn_md
     from fairchem.core.units.mlip_unit import load_predict_unit
@@ -57,7 +58,7 @@ def capture(checkpoint, sha256, frame, out, *, seed=41, fp64=False, atom_refs=No
     settings = unit.inference_settings
     if settings.merge_mole or settings.nitro or settings.compile or settings.tf32:
         raise ValueError("expected the unmerged CPU eager reference")
-    calc = FAIRChemCalculator(unit, task_name=system.task, seed=seed)
+    calc = FAIRChemCalculator(unit, task_name=system.task)
     native = unit.model.module
     backbone = native.backbone
     values = {}
@@ -84,7 +85,7 @@ def capture(checkpoint, sha256, frame, out, *, seed=41, fp64=False, atom_refs=No
 
     try:
         with patch.object(escn_md, "generate_graph", traced_graph):
-            calc.calculate(atoms, properties=["energy", "forces"])
+            calc.calculate(atoms, properties=["energy", "forces"], system_changes=all_changes)
     finally:
         for hook in hooks:
             hook.remove()
