@@ -8,8 +8,11 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-[Solvated examples](docs/plans/2027-01-01-solvated.md) are in progress. The
-same neutral ligand will be timed in water and in a small protein complex.
+[Solvated examples](docs/solvated.md) use the same 27-atom 8W9 ligand in
+water (723 atoms) and bound to 5YJ8 (8,959 atoms). All four full-width
+synthetic comparisons passed the snapshot limits. Native Reference took
+5.96 to 16.70 times as long per step as FAIR-Chem with ASE on the same core.
+See the [recorded windows](benchmarks/results/solvated-cpu.csv).
 
 [Round two](docs/plans/2027-01-01-uma-recovery.md) is implemented in
 [Draft PR #2](https://github.com/ytworks/netero/pull/2) and awaits owner review.
@@ -17,18 +20,25 @@ FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
 XML v2 remain compatible with the previous revision. Each Force can reserve
 up to 256 MiB of extra geometry by default in each Context.
 
-All 147 CPU checks passed without skips. Both full-width synthetic models
+All 174 CPU checks passed without skips. Both full-width synthetic models
 ran full and mixed Reference MD. The [FAIR-Chem CPU comparisons](tests/uma/cpu-results.json)
 covered 18 cases and two repeatability checks. Both SM120 wheels linked
 offline. See the [kernel resource report](docs/sm120-resources.tsv).
 All 45 GPU tests per model were collected only. Licensed checkpoints,
 production systems and current execution logs are unavailable. CUDA correctness,
-memory consumption and single-trajectory speed remain unmeasured.
+GPU memory consumption and GPU trajectory speed remain unmeasured.
 
 No GPU activity, including discovery, until the owner explicitly approves
 the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Measure solvated 8W9 on CPU
+
+Completed the [solvated plan](docs/plans/2027-01-01-solvated.md). Repeated all
+four cases after an interrupted run and removed the benchmark callback's
+unnecessary model serialization. Saved [measurements](benchmarks/results/solvated-cpu.json)
+and kept GPU comparisons behind explicit owner approval.
 
 ### 2027-01-01 — Plan two matched solvated examples
 

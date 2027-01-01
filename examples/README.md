@@ -1,4 +1,10 @@
-# 水二量体の Reference MD
+# OpenMM の実行例
+
+水溶液中の小分子には `make example-cpu CASE=ligand`、同じ小分子とタンパク質の
+複合体には `make example-cpu CASE=complex` を使う。どちらもリガンドの 27 原子を
+UMA で扱う。[入力、文献、CPU 比較](../docs/solvated.md)を参照。
+
+## 水二量体の Reference MD
 
 リポジトリ直下から、Python 3.12、OpenMM 8.6.1 とビルド済みの
 `openmm-uma` wheel を入れた専用環境で実行する。混合系には

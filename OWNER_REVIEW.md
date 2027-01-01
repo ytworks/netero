@@ -9,8 +9,8 @@
 指示するまで、GPU の割り当て、予約、検出、初期化、実行は行わない。
 
 - PR 全体のベースは `5eb438d487520e3c512a4d22ebf222b280507ba8`。
-  [今回の差分](https://github.com/ytworks/netero/compare/077c46ad91f3eefbe006ac80339afbbe121a39a4...aa6ee9e72de46a1de35c78df1032cb7243ecfe56) は
-  `077c46a` から実装・試験の `aa6ee9e` まで。後続は資料と検証記録。
+  [第 2 回レビューへの対応差分](https://github.com/ytworks/netero/compare/077c46ad91f3eefbe006ac80339afbbe121a39a4...aa6ee9e72de46a1de35c78df1032cb7243ecfe56) は
+  `077c46a` から実装・試験の `aa6ee9e` まで。
   承認対象はそれらを含む PR の最終 HEAD。
 - `NETUMA02` と XML v2 を維持した。追加容量の属性がない v2 では 256 MiB を使う。
   初回ドラフトの `NETUMA01` と旧 XML は[元の重みから再作成](docs/model.md)する。
@@ -19,6 +19,32 @@
 git diff --binary --no-ext-diff 077c46a..aa6ee9e | shasum -a 256
 # b22e3fa68577e96d0ead7889d7a0d8e393bebf9d3679e1227f4075d705c594c4
 ```
+
+## 追加の明示溶媒例
+
+[追加の実装差分](https://github.com/ytworks/netero/compare/5637d481f45667073f2d86426152d4eb3fe165f6...7bbdcf38e18e2ada8e4a1621b8b57b067605db14)
+は `5637d48` から `7bbdcf3` まで。後続は資料と計測記録。承認は PR の最終 HEAD に対して行う。
+
+```sh
+git diff --binary --no-ext-diff 5637d48..7bbdcf3 | shasum -a 256
+# d5f3607f6c24c7f24abe462514dbfda9bd81f92e6277a1b90c34afbee389ccf6
+```
+
+- [入力と文献](docs/solvated.md)を参照。8W9 の水溶液は 723 原子、5YJ8 の複合体は
+  60 残基を含む 8,959 原子。どちらもリガンドの 27 原子だけを UMA に渡す。
+- [再生成](tools/rebuild_solvated.py)で配布した 6 ファイルの一致を確認した。
+  [接続試験](tests/openmm/test_solvated.py)は両モデルで周期セル、拘束、351 対の除外、
+  加算性、XML 復元、ハッシュ変更の拒否と [Reference MD](examples/solvated.py) を確認した。
+- [比較の実装](benchmarks/solvated_cpu.py)は 1 論理 CPU で A と B を順次実行。
+  CPU の A は公式 FAIR-Chem と ASE。計測用の A だけは XML 用の重みの複製を避けるため
+  コールバックの直列化を無効にした。モデル、精度、力の評価頻度は維持した。
+- [CPU 計測 4 件](https://github.com/ytworks/netero/actions/runs/53104807838)は通常幅の
+  固定乱数重みで全件精度合格。ML の力の成分 RMSE は最大 7.073 × 10⁻⁶ eV/Å。
+  独自 CPU 検算版の時間は公式版の 5.96〜16.70 倍。初回の一部中断を受け、
+  初期化を修正して全条件を取り直した。[数値と限界](docs/solvated.md#cpu-実測結果)、
+  [生データ](benchmarks/results/solvated-cpu.csv)、[比較結果](benchmarks/results/solvated-cpu.json)を参照。
+- [検証後の A–D 手順](docs/solvated.md#承認後の-gpu-比較への接続)は未実行。
+  2 系 × 2 モデルで末尾の A–D 一組の見積もりの 4 倍を目安とする。
 
 ## 今回の修正と検証
 
@@ -86,8 +112,8 @@ FP32 の積和順は MoLE 統合、回転、辺の集約と行列積で変わり
 
 | コマンドまたは記録 | 結果 |
 | --- | --- |
-| `python -m tools.dependencies cpu`、`make build-cpu` | macOS arm64、Python 3.12.12、CMake 3.31.10、SWIG 4.5.1。C++ と wheel をビルドし、専用環境に導入。wheel SHA-256 は `98018acbd58885653582e6cf8902f22c4d779860d67212a904142ceb6933c32b` |
-| `make test-cpu` | 標準ライブラリ 63 件、変換 22 件、計算コア 16 件、S・M 各 23 件の接続で計 147 件合格。スキップ 0。縮小構成で全系・部分系を各 3 ステップ |
+| `python -m tools.dependencies cpu`、`make build-cpu` | macOS arm64、Python 3.12.12、CMake 3.31.10、SWIG 4.5.1。C++ と wheel をビルドし、専用環境に導入。wheel SHA-256 は `034d62c6dfd99d7862a4b4a6cb1b62e0ee7f3694199bf2f1e1b7398b71c2b20e` |
+| `make test-cpu` | 標準ライブラリ 72 件、変換 22 件、計算コア 16 件、S・M 各 32 件の接続で計 174 件合格。スキップ 0。縮小構成で全系・部分系を各 3 ステップ |
 | `clang++ -O1 -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all` で構築した単体実行ファイル | 計算コアの 16 件が合格。集約行、行列積の経路選択の単体プログラムも同じ検査設定で別途実行して合格 |
 | `make test-full-cpu` | NumPy 固定乱数、通常幅。3 ステップ後の全系・部分系のエネルギーは S で 80.486694・64.017959、M で 193.848432・177.266600 kJ/mol。動作確認用 |
 | `make gpu-plan` と pytest の収集 | [45 件の一意な ID と判定](docs/gpu-plan.json) を照合。[Linux Reference](https://github.com/ytworks/netero/actions/runs/53100294019) でも収集。GPU 実行 0 件 |
@@ -95,7 +121,7 @@ FP32 の積和順は MoLE 統合、回転、辺の集約と行列積で変わり
 | `make build-offline` 相当の [SM120 ビルド](https://github.com/ytworks/netero/actions/runs/53100293966) | コンパイル・リンク・readelf・cuobjdump 成功。libOpenMMUmaCUDA.so の SHA-256 は `0c74b925d8f9e0435573538a87db1e377acec07da134eefc328130254f614c6e` |
 | `make build-cupo CUPO_SOURCE=build/cupo-source` 相当の [改造版ビルド](https://github.com/ytworks/netero/actions/runs/53100293905) | ソース、差分、ビルド、wheel 導入の確認に合格。wheel SHA-256 は `78edf5df23db0d51f944a7c338c4b742103dbcefbdb455d1e25680e231270cec` |
 
-上の Linux ログとハッシュは実装 `aa6ee9e` の記録。
+表末尾の Linux ログとビルドハッシュは実装 `aa6ee9e` の記録。
 最終 HEAD の再検査は [PR の Checks](https://github.com/ytworks/netero/pull/2/checks) に残る。
 実行時はそのビルド自身の `provenance.json` と照合する。
 

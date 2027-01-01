@@ -41,6 +41,7 @@ Reference MD を実行する。`make test-full-cpu` は通常の幅と層数で�
 
 | 作業 | 手順 |
 | --- | --- |
+| 水溶液中の 8W9 と 5YJ8 複合体で試す | [小さな 2 系の実行と CPU 速度比較](docs/solvated.md) |
 | 水二量体と溶媒で動かす、既存コードに組み込む | [例と Python API](examples/README.md) |
 | 許諾済み重みの変換、公式 CPU 予測と各層の検算 | [モデル・数値基準](docs/model.md) |
 | 辺のチャンク幅、計算量、作業メモリを比較する | [静的見積もりと算出根拠](docs/layout.md) |
