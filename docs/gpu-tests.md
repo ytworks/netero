@@ -75,6 +75,15 @@ NETERO_GPU_FIXTURE="$PWD/build/dimer/m/model.numa" \
 
 検収の実行前に `NETERO_SEPARATE_BIAS` と `NETERO_RECOMPUTE` の外部指定を解除する。
 強制分離や強制再計算が必要な試験では、対象の Context を作る前に試験内で指定する。
+
+`make test-gpu` は最初に `test_official_ef` を単独実行し、公式 CPU 参照との
+不一致があれば停止する。通過後は [検証順序](../benchmarks/validation.py) に従い、
+全 45 件の先頭で `test_chunk_boundary`（512、1024、2048、4096）と
+`test_multichunk_geometry` を実行する。これは [WHILE 内の IF](../src/cuda/engine.cu#L309)
+で子グラフに作る条件ハンドルの動作を早く確認するためである。
+通常実行との数値一致、再生・再記録回数、保存と再計算の切り替えを確認する。
+残りの 40 件には記録用の公式照合も含む。いずれかが失敗した場合は性能比較に進まない。
+
 各モデルの `build/validation/` 配下に環境情報、JUnit XML、Compute Sanitizer
 の memcheck、racecheck、synccheck、initcheck のログを保存する。
 全検査が完了した場合のみ `qualified.json` が生成される。

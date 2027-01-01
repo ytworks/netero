@@ -12,6 +12,7 @@ from .runner import ROOT, LIMITS, hardware, authorize, environment
 from .manifest import sha, verify_model
 
 SUITES = ("tests/gpu/test_native_gpu.py", "tests/cupo/test_gpu.py")
+OFFICIAL = SUITES[0] + "::test_official_ef"
 CHECKS = ("memcheck", "racecheck", "synccheck", "initcheck")
 EXPECTATIONS = {
     "test_official_ef": "official CPU E/F and matching checkpoint",
@@ -47,6 +48,17 @@ def inventory():
     if len(ids) != 45 or len(set(ids)) != len(ids):
         raise ValueError("GPU inventory changed, audit the test catalog")
     return [{"id": i, "expect": EXPECTATIONS[i.split("::")[-1].split("[")[0]]} for i in ids]
+
+
+def execution_order(plan):
+    """Exercise the nested WHILE/IF graphs immediately after the official preflight."""
+    ids = [row["id"] for row in plan]
+    first = [f"{SUITES[0]}::test_chunk_boundary[{k}]" for k in (512, 1024, 2048, 4096)]
+    first.append(SUITES[0] + "::test_multichunk_geometry")
+    for node in [OFFICIAL, *first]:
+        if node not in ids:
+            raise ValueError(f"Missing priority GPU test: {node}")
+    return first + [node for node in ids if node not in first]
 
 
 def native_hashes():
@@ -103,12 +115,13 @@ def validate(path):
     )
     (path / "environment.json").write_text(json.dumps(record, indent=2))
     plan = inventory()
+    ordered = execution_order(plan)
     command = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-x"]
     # Fail before all other validation if the independent reference disagrees.
     env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
-    subprocess.run([*command, SUITES[0] + "::test_official_ef"], check=True, env=env)
+    subprocess.run([*command, OFFICIAL], check=True, env=env)
     xml = path / "results.xml"
-    subprocess.run([*command, *SUITES, "--junitxml", str(xml)], check=True, env=env)
+    subprocess.run([*command, *ordered, "--junitxml", str(xml)], check=True, env=env)
     results = ET.parse(xml)
     if len(results.findall(".//testcase")) != len(plan) or results.findall(".//skipped"):
         raise ValueError("Incomplete GPU tests")
