@@ -52,7 +52,7 @@ if(NETERO_CUDA)
     # that enumerates devices, even with an explicit CMAKE_CUDA_ARCHITECTURES.
     set(adapter "${CMAKE_CURRENT_BINARY_DIR}/Adapter.o")
     add_custom_command(OUTPUT "${adapter}"
-        COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -std=c++17 -Xcompiler=-fPIC
+        COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -std=c++17 -Xcompiler=-fPIC --ptxas-options=-v
             -gencode=arch=compute_120,code=sm_120 -O3 -c "${CMAKE_CURRENT_SOURCE_DIR}/Adapter.cu"
             -o "${adapter}"
         DEPENDS Adapter.cu Adapter.h VERBATIM)

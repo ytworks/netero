@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def sources(root=ROOT):
     inputs = [
-        root / p for p in ("CMakeLists.txt", "pyproject.toml", "tools/offline.sh", "tools/toolkit.py")
+        root / p for p in ("CMakeLists.txt", "pyproject.toml", "tools/offline.sh", "tools/toolkit.py",
+                           "tools/resources.py")
     ]
     inputs.extend((root / "python/openmm_uma").glob("*.py"))
     inputs.extend(p for p in (root / "src").rglob("*") if p.is_file())
@@ -28,10 +29,13 @@ def manifest(wheel):
     if not {
         "openmm_uma/libOpenMMUma.so",
         "openmm_uma/libOpenMMUmaCUDA.so",
-        "openmm_uma/approval.py",
+        "openmm_uma/__init__.py",
+        "openmm_uma/api.py",
         "openmm_uma/bindings.py",
     } <= set(files):
-        raise ValueError("Missing CUDA plugin, Python bindings or manual approval check")
+        raise ValueError("Missing CUDA plugin, Python API or bindings")
+    if "openmm_uma/approval.py" in files:
+        raise ValueError("The development GPU gate must stay outside the runtime wheel")
     return dict(
         wheel=wheel.name,
         wheel_sha256=sha256(wheel.read_bytes()).hexdigest(),

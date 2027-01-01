@@ -6,6 +6,8 @@ on:
       - "src/**"
       - "tools/toolkit.py"
       - "tools/offline.sh"
+      - "tools/resources.py"
+      - "tests/test_resources.py"
       - "requirements-cpu.txt"
       - "tools/dependencies.py"
       - "tools/artifact.py"
