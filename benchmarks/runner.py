@@ -17,7 +17,7 @@ import threading
 import time
 
 from .manifest import load, sha
-from .report import write
+from .report import EDGE_CHECKPOINTING, GEOMETRY_POLICIES, write
 from .accuracy import choose_group, verify_selection, snapshot, compare, validate_errors
 from tools.approval import require_gpu
 
@@ -38,6 +38,14 @@ def counter_delta(before, after, require_cupo, require_graph):
     if require_graph and (delta["replays"] <= 0 or delta["captures"]):
         raise ValueError("UMA graph was inactive or unstable during steady timing")
     return delta
+
+
+def checkpoint_policy(baseline, mode):
+    if baseline:
+        return dict(edge_checkpointing=None, geometry_policy=None)
+    if mode not in GEOMETRY_POLICIES:
+        raise ValueError("NETERO_RECOMPUTE must be 0 or 1")
+    return dict(edge_checkpointing=EDGE_CHECKPOINTING, geometry_policy=GEOMETRY_POLICIES[mode])
 
 
 def hardware():
@@ -201,6 +209,8 @@ def simulation(cfg, case, args):
 
 def trial(cfg, case, args, hw):
     authorize()
+    baseline = case in ("A", "S")
+    policy = checkpoint_policy(baseline, os.environ.get("NETERO_RECOMPUTE", "0"))
     import numpy as np
     import openmm as mm
     from openmm import unit
@@ -228,8 +238,8 @@ def trial(cfg, case, args, hw):
         raise RuntimeError("Capture the stock and baseline snapshots first")
     with np.load(ref, allow_pickle=False) as a, np.load(stock, allow_pickle=False) as std:
         errors = compare(measured, a, std)
-    baseline = case in ("A", "S")
     checks = dict(
+        case=case,
         mixed=bool(cfg["ml_atoms"]), ml_group=measured["ml_group"], mm_reference=stock_case,
         math_mode="fp32" if baseline else args.math_mode,
         chunk_size=None if baseline else args.chunk_size,
@@ -241,7 +251,7 @@ def trial(cfg, case, args, hw):
         (args.out / f"rejected-{case}-{args.index}.json").write_text(json.dumps(checks))
         raise
     force = None
-    if case not in ("A", "S"):
+    if not baseline:
         from openmm_uma import UmaForce
 
         force = next(UmaForce.cast(f) for f in sim.system.getForces() if UmaForce.isinstance(f))
@@ -328,7 +338,6 @@ def trial(cfg, case, args, hw):
     if not math.isfinite(final.getPotentialEnergy().value_in_unit(kj)):
         raise RuntimeError("Nonfinite trajectory")
     return dict(
-        case=case,
         round=args.index,
         model=cfg["model"],
         weights=cfg["checkpoint"]["sha256"],
@@ -343,7 +352,7 @@ def trial(cfg, case, args, hw):
         real_weights=cfg["real_weights"],
         graph=args.graph if force else None,
         search=os.environ.get("NETERO_SEARCH", "auto"),
-        recompute=os.environ.get("NETERO_RECOMPUTE", "0"),
+        **policy,
         atoms=sim.system.getNumParticles(),
         ml_atoms=len(particles),
         edges=force.getEdgeCount(context) if force else None,

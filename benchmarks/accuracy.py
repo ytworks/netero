@@ -11,6 +11,7 @@ import math
 # OpenMM-ML 1.9 asepotential.py: 1 / (ase.units.kJ / ase.units.mol).
 KJ_PER_EV = 96.48533288249877
 ML_METRICS = ("energy_abs_ev", "energy_per_atom_ev", "force_rmse_ev_A", "force_max_ev_A")
+TOTAL_ABS_METRICS = tuple("total_" + name for name in ML_METRICS)
 MM_METRICS = (
     "mm_energy_relative", "mm_force_relative",
     "total_energy_relative", "total_force_relative",
@@ -120,8 +121,22 @@ def _relative(energy, forces, ref_energy, ref_forces):
     return energy_error, force_error
 
 
+def _absolute(actual, baseline, name, support, count):
+    e, f = name + "_energy", name + "_forces"
+    energy = abs(float(actual[e]) - float(baseline[e])) / KJ_PER_EV
+    observed = _components(actual[f], support)
+    target = _components(baseline[f], support)
+    diff = [(x-y) / (10 * KJ_PER_EV) for x, y in zip(observed, target)]
+    return dict(
+        energy_abs_ev=energy,
+        energy_per_atom_ev=energy / count,
+        force_rmse_ev_A=_rms(diff),
+        force_max_ev_A=max(map(abs, diff)),
+    )
+
+
 def compare(actual, baseline, stock):
-    """Compare ML to A and both the residual and the combined system to stock MM."""
+    """Use A for absolute errors and stock MM for relative comparisons."""
     for ref in (baseline, stock):
         if (int(actual["ml_group"]) != int(ref["ml_group"]) or
                 any(list(actual[k]) != list(ref[k]) for k in ("ml_particles", "ml_support", "physical"))):
@@ -132,17 +147,10 @@ def compare(actual, baseline, stock):
     outside = set(physical) - set(support)
     if any(x != 0 for x in _components(actual["ml_forces"], outside)):
         raise ValueError("ML force outside the selection and link parents")
-    energy = abs(float(actual["ml_energy"]) - float(baseline["ml_energy"])) / KJ_PER_EV
-    observed = _components(actual["ml_forces"], support)
-    target = _components(baseline["ml_forces"], support)
-    diff = [(x-y) / (10 * KJ_PER_EV) for x, y in zip(observed, target)]
-    errors = dict(
-        energy_abs_ev=energy,
-        energy_per_atom_ev=energy / len(actual["ml_particles"]),
-        force_rmse_ev_A=_rms(diff),
-        force_max_ev_A=max(map(abs, diff)),
-    )
+    errors = _absolute(actual, baseline, "ml", support, len(actual["ml_particles"]))
     if int(actual["ml_group"]) >= 0:
+        total = _absolute(actual, baseline, "total", physical, len(physical))
+        errors.update(("total_" + k, v) for k, v in total.items())
         for name in ("mm", "total"):
             e, f = name + "_energy", name + "_forces"
             errors[name + "_energy_relative"], errors[name + "_force_relative"] = _relative(
@@ -167,10 +175,17 @@ def validate_errors(row, limits):
     mode = row.get("math_mode")
     if mode not in ("fp32", "tf32") or (mode == "tf32" and row["backend"] != "cublaslt"):
         raise ValueError("Unsupported UMA arithmetic or backend")
-    for name in ML_METRICS + (MM_METRICS if row["mixed"] else ()):
+    for name in ML_METRICS + (MM_METRICS + TOTAL_ABS_METRICS if row["mixed"] else ()):
         value = row.get(name)
         if value is None or not math.isfinite(value) or value < 0:
             raise ValueError(f"Missing or nonfinite snapshot error {name}")
-        if value > limits[name] and (mode == "fp32" or name.startswith("mm_")):
+        if name in TOTAL_ABS_METRICS:
+            # Only B keeps A's MM path. C and D use the stock relative total limits.
+            if row.get("case") != "B":
+                continue
+            limit = limits[name.removeprefix("total_")]
+        else:
+            limit = limits[name]
+        if value > limit and (mode == "fp32" or name.startswith("mm_")):
             raise ValueError(f"Snapshot error {name} exceeds the fixed limit")
     return mode == "fp32"

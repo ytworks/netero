@@ -70,8 +70,9 @@ OpenMM-ML 1.9 が加える PME 差し引き用の CustomCVForce は既定の gro
 | 対象 | 対照 | 判定 |
 | --- | --- | --- |
 | ML 単独 | A の ML 単独 | エネルギー絶対差 10⁻⁴ eV 以下、原子当たり 3 × 10⁻⁵ eV 以下、力の成分 RMSE 3 × 10⁻⁵ eV/Å 以下、最大差 2 × 10⁻⁴ eV/Å 以下 |
+| B の全系（ML＋MM） | MM が同じ A の全系 | ML 単独と同じ 4 つの絶対誤差基準 |
 | 残余 MM と ML–MM 相互作用 | 標準 MM の同じ寄与 | 相対エネルギー差 10⁻⁴ 以下、相対力 RMSE 10⁻³ 以下 |
-| 部分系を含む全系 | 標準 MM と公式 ML の和 | 同じ相対基準 |
+| 部分系を含む全系（B、C、D を含む全構成） | 標準 MM と公式 ML の和 | 同じ相対基準 |
 | 加算性 | 各構成の全系と ML 単独＋残余 MM | 同じ相対基準 |
 
 ML エネルギーの分母にはリンク水素も含める。力の比較は選択された実原子と、
@@ -79,7 +80,11 @@ ML エネルギーの分母にはリンク水素も含める。力の比較は�
 薄めず、親に分配した力と仮想サイトの行を二重に数えない。それ以外の実原子に
 ML 力がある場合は停止する。全系 UMA の場合は ML の基準だけを用いる。
 
-残余と全系の基準は [ytworks 版の比較試験](../tests/cupo/test_gpu.py) にそろえた。
+B では全系の原子当たりの差と力の誤差を全実原子で計算する。標準 MM の対照を
+S にした場合も B の全系の絶対差は A に対して判定する。C、D でも A との差は
+記録し、全系の合否には標準 MM に対する相対基準を使う。
+
+残余と全系の相対基準は [ytworks 版の比較試験](../tests/cupo/test_gpu.py) にそろえた。
 エネルギーは kJ/mol で `|ΔE| / max(1, |E_ref|)`、力は kJ/(mol·nm) で
 実原子の全成分から `RMS(ΔF) / max(1, RMS(F_ref))` を計算する。
 分母の下限 1 によって対照がゼロに近い系でも絶対誤差で判定できる。
@@ -123,6 +128,15 @@ M では `MODEL=uma-m-1p1` と `build/dimer/m/` を指定する。各構造に�
 `custom`、`cublaslt`、`cutlass` を FP32 で個別に測る。既定は cuBLASLt で、
 候補の自動選択は行わない。辺のチャンクサイズは `--chunk-size` で
 512、1024、2048、4096 から選ぶ。既定は 4096。
+`edge_checkpointing=recompute_per_chunk` は逆伝播の際に辺の中間値を
+チャンクごとに再計算する設定で、独自推論では常に有効。
+`NETERO_RECOMPUTE=0`（既定）では、確保した辺の容量が 1 チャンクに収まるときだけ
+同じ座標評価内で Wigner 回転とその微分、辺の順序と索引を各層で共有する。
+`NETERO_RECOMPUTE=1` では常に層ごとに計算する。
+各試行と集計の `geometry_policy` はそれぞれ `cache_if_single_chunk` と
+`recompute_per_layer` で、前者は実際にキャッシュを使用した回数を表さない。
+A と S では両項目を空欄にする。
+
 `NETERO_SEARCH=pairs` または `cells` で探索を指定できる。Graph 無効化は
 `python -m benchmarks.runner --no-graph --qualification ... --manifest ... --out ...` で指定する。
 再実行は毎回新規の出力先を使う。
@@ -162,5 +176,14 @@ python -m benchmarks.profile build/timing/s/mixed/fp32-cublaslt build/nsys/s/mix
 最後のコマンドは [Nsight Systems の SQLite 出力](https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html)
 を CPU で読み、最速の等価構成の steady 区間を分類する。重なる異種処理は overlap に一度だけ数える。
 gap は GPU イベントが記録されなかった時間で、CPU 側の待機や発行間隔はタイムラインで確かめる。
-カーネル名による分類は概算であり、不明分も保持する。工程別の短縮目標は合計不足時間を
+本計測と異なる辺の再計算方式やキャッシュ設定のプロファイルは集計しない。
+
+カーネル名による分類は概算であり、不明分も保持する。`bulk` と `perRow` は
+テンプレート引数から距離基底、回転、集約、微分などを判別する。
+`backward` は微分専用の処理と `tiled<true>` の時間に限る。順逆で名前が共通の
+行列積、正規化、ゲート、集約はそれぞれの工程に含まれる。CUB の scan は近傍探索、
+radix sort は辺の整列に算入するため、MM 側も同じ処理を使う場合はタイムラインで確認する。
+`control` は条件分岐やチャンク範囲を設定するカーネル、`adapter` は OpenMM と
+独自推論の間で座標を取り出し、力を加算するカーネルを指す。
+工程別の短縮目標は合計不足時間を
 所要時間の比で配分した見積もり。Nsight Compute は同区間の最初の 50 起動を調べる。

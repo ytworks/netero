@@ -1,12 +1,14 @@
 """Synthetic trace accounting tests, independent of the CUDA installation."""
 
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from benchmarks.profile import partition, stage, trace
+from benchmarks.profile import analyze, partition, stage, trace
 
 
 class ProfileTests(unittest.TestCase):
@@ -15,9 +17,56 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(
             partition(intervals, 0, 10), {"mm": 5, "overlap": 2, "gemm": 1, "gap": 1, "transfer": 1}
         )
-        self.assertEqual(stage("netero::cuda_native::customGemm<true>"), "backward")
-        self.assertEqual(stage("netero::cuda_native::compute<false, 11>"), "rotation")
-        self.assertEqual(stage("unclassified"), "unknown")
+
+    def test_names_from_chunked_cuda_execution(self):
+        for label, names in {
+            "neighbors": ("selectLimits", "compact<false>", "finishSearch", "buildCandidates"),
+            "control": ("setRebuild", "setWindow", "eagerWindow"),
+            "edge_sort": ("boundaries",),
+            "rotation": ("rotations", "bulk<struct netero::GatherRadial>"),
+            "features": ("bulk<netero::Features>",),
+            "aggregation": ("bulk<netero::Segments>",),
+            "backward": ("perRow<netero::ScatterGrad>", "perRow<netero::GatherGrad>",
+                         "perRow<netero::FeatureGrad>", "bulk<netero::PairForce>",
+                         "bulk<netero::Seed>", "tiled<true>"),
+            "gemm": ("tiled<false>", "addBias"),
+            "other_uma": ("bulk<netero::Gate>", "perRow<netero::Normalize>", "reduceEnergy"),
+        }.items():
+            for name in names:
+                with self.subTest(kernel=name):
+                    self.assertEqual(stage(f"void netero::cuda_native::{name}(int, ...)"), label)
+
+    def test_device_library_and_adapter_names(self):
+        for name, label in {
+            "void cub::CUB_300::DeviceScanKernel<...>": "neighbors",
+            "void cub::detail::scan::DeviceScanInitKernel<...>": "neighbors",
+            "cub::DeviceRadixSortUpsweepKernel<...>": "edge_sort",
+            "netero::(anonymous namespace)::gatherPositions<double>(...)": "adapter",
+            "netero::(anonymous namespace)::addForces(...)": "adapter",
+            "cutlass::Kernel<gemm::...>": "gemm",
+            "cupotential::CudaLangevinMiddleKernel": "integration",
+            "cupotential::NonbondedKernel": "mm",
+            "third_party::tiled<true>": "unknown",
+            "third_party::DeviceScanKernel<...>": "unknown",
+        }.items():
+            with self.subTest(kernel=name):
+                self.assertEqual(stage(name), label)
+
+    def test_profile_must_use_same_geometry_and_edge_policies(self):
+        trial = dict(case="D", conditions="same", revision="same", gpu_uuid="same", steps=1000,
+                     backend="custom", math_mode="fp32", chunk_size=512, graph=True, search="auto",
+                     geometry_policy="cache_if_single_chunk", edge_checkpointing="recompute_per_chunk")
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "benchmarks.profile.write", return_value={"fastest": "D"}
+        ):
+            folder = Path(tmp)
+            profile = folder / "profile"
+            profile.mkdir()
+            (folder / "D-0.json").write_text(json.dumps(trial))
+            for key in ("geometry_policy", "edge_checkpointing"):
+                (profile / "D-0.json").write_text(json.dumps(dict(trial, **{key: "mismatch"})))
+                with self.assertRaisesRegex(ValueError, key):
+                    analyze(folder, profile)
 
     def test_ignore_warmup_and_count_gpu_gaps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -25,7 +74,8 @@ class ProfileTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as conn:
                 conn.executescript("""
                     CREATE TABLE StringIds(id, value);
-                    INSERT INTO StringIds VALUES(1, 'steady'),(2,'buildCandidates'),(3,'customGemm<false>');
+                    INSERT INTO StringIds VALUES(1, 'steady'),(2,'netero::cuda_native::buildCandidates'),
+                        (3,'void netero::cuda_native::tiled<false>(...)');
                     CREATE TABLE NVTX_EVENTS(start, end, text, textId);
                     INSERT INTO NVTX_EVENTS VALUES(10000,30000,NULL,1);
                     CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start, end, demangledName);

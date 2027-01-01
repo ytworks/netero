@@ -33,6 +33,8 @@ def trials():
             passed=True,
             math_mode="fp32",
             chunk_size=4096,
+            edge_checkpointing=None if label == "A" else "recompute_per_chunk",
+            geometry_policy=None if label == "A" else "cache_if_single_chunk",
             backend="single_point" if label == "A" else "cublaslt",
             mixed=True,
             ml_group=2,
@@ -41,6 +43,10 @@ def trials():
             mm_force_relative=0,
             total_energy_relative=0,
             total_force_relative=0,
+            total_energy_abs_ev=0,
+            total_energy_per_atom_ev=0,
+            total_force_rmse_ev_A=0,
+            total_force_max_ev_A=0,
             split_energy_relative=0,
             split_force_relative=0,
             equivalent=True,
@@ -60,6 +66,21 @@ def trials():
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_geometry_and_edge_checkpointing_are_separate(self):
+        from benchmarks.runner import checkpoint_policy
+
+        for mode, policy in (("0", "cache_if_single_chunk"), ("1", "recompute_per_layer")):
+            settings = checkpoint_policy(False, mode)
+            self.assertEqual(settings, dict(edge_checkpointing="recompute_per_chunk", geometry_policy=policy))
+            rows = [dict(row, **settings) if row["case"] != "A" else row for row in trials()]
+            stats = summarize(rows)["timings"]
+            for key in settings:
+                self.assertEqual(stats["C"][key], settings[key])
+                self.assertIsNone(stats["A"][key])
+                self.assertIsNone(checkpoint_policy(True, mode)[key])
+        with self.assertRaisesRegex(ValueError, "NETERO_RECOMPUTE"):
+            checkpoint_policy(False, "auto")
+
     def test_pme_helper_can_be_imported_before_ml_registry_discovery(self):
         code = """
 import sys
@@ -104,6 +125,42 @@ assert 'openmmml' not in sys.modules and 'openmm' not in sys.modules
                 summarize(rows)
             del rows[-1][name]
             with self.assertRaises(ValueError):
+                summarize(rows)
+
+    def test_b_total_must_match_a_in_absolute_units_even_if_stock_is_s(self):
+        from benchmarks.accuracy import compare, validate_errors
+        from benchmarks.report import LIMITS
+
+        zero = [(0., 0., 0.)] * 3
+        forces = [(1e5, 0., 0.), (0., 0., 0.), (1e8, 0., 0.)]
+        ref = dict(ml_particles=[0], ml_support=[0], physical=[0, 1], ml_group=4,
+                   ml_energy=0., mm_energy=1e6, total_energy=1e6, ml_forces=zero,
+                   mm_forces=forces, total_forces=forces)
+        shifted = [forces[0], (0.3, 0., 0.), (0., 0., 0.)]
+        candidate = dict(ref, mm_energy=1e6 + .03, total_energy=1e6 + .03,
+                         mm_forces=shifted, total_forces=shifted)
+        # Absolute errors compare to A, even when the stock relative errors vanish.
+        errors = compare(candidate, ref, candidate)
+        self.assertEqual(errors["total_force_relative"], 0.)
+        self.assertEqual(errors["total_energy_relative"], 0.)
+        self.assertGreater(errors["total_energy_abs_ev"], LIMITS["energy_abs_ev"])
+        self.assertEqual(errors["total_energy_per_atom_ev"], errors["total_energy_abs_ev"] / 2)
+        self.assertGreater(errors["total_force_max_ev_A"], LIMITS["force_max_ev_A"])
+        self.assertAlmostEqual(errors["total_force_rmse_ev_A"],
+                               errors["total_force_max_ev_A"] / 6**0.5)
+        settings = dict(mixed=True, math_mode="fp32", **errors)
+        with self.assertRaisesRegex(ValueError, "total_energy_abs_ev"):
+            validate_errors(dict(case="B", **settings), LIMITS)
+        for case in ("C", "D"):
+            self.assertTrue(validate_errors(dict(case=case, **settings), LIMITS))
+        for field in ("total_energy_abs_ev", "total_energy_per_atom_ev",
+                      "total_force_max_ev_A", "total_force_rmse_ev_A"):
+            rows = trials()
+            rows[1][field] = 1.
+            with self.assertRaisesRegex(ValueError, field):
+                summarize(rows)
+            del rows[1][field]
+            with self.assertRaisesRegex(ValueError, field):
                 summarize(rows)
 
     def test_stock_control_required_when_baseline_already_uses_cupotential(self):
@@ -259,6 +316,8 @@ runpy.run_module(module,run_name="__main__")
             ("passed", False),
             ("fs", 4),
             ("backend", "other"),
+            ("geometry_policy", "recompute_per_layer"),
+            ("edge_checkpointing", "store"),
             ("elapsed_ns", 1),
         ):
             data = trials()

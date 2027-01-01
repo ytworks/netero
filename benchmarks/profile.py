@@ -6,6 +6,7 @@ from contextlib import closing
 import heapq
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 from .report import write
@@ -14,34 +15,42 @@ from .report import write
 def stage(name):
     """Classify demangled kernels conservatively. Unknown time stays visible."""
     name = name.lower()
-    if any(
-        x in name
-        for x in (
-            "checkmove",
-            "check box",
-            "checkbox",
-            "cleargrid",
-            "binatoms",
-            "buildcandidates",
-            "compact<",
-            "prefix(",
-        )
-    ):
-        return "neighbors"
-    if any(x in name for x in ("compute<true", "customgemm<true", "backward")):
-        return "backward"
-    if any(x in name for x in ("rotations(", "compute<false, 11", "compute<false, 12")):
-        return "rotation"
-    if any(x in name for x in ("gemm", "cublas", "cutlass", "addbias")):
+    native = re.search(r"\bnetero::cuda_native::(\w+)(?:<([^>]+)>)?", name)
+    if native:
+        kernel, param = native.groups()
+        if kernel in ("bulk", "perrow") and param:
+            # CUDA may print "struct netero::GatherRadial" or "netero::GatherRadial".
+            functor = param.rsplit("::", 1)[-1].strip()
+            if functor in ("gathergrad", "scattergrad", "featuregrad", "pairforce", "seed"):
+                return "backward"
+            return {"gatherradial": "rotation", "features": "features",
+                    "segments": "aggregation"}.get(functor, "other_uma")
+        if kernel in ("checkbox", "checkmove", "cleargrid", "binatoms", "buildcandidates",
+                      "resetstate", "selectlimits", "compact", "finishsearch"):
+            return "neighbors"
+        if kernel in ("setwindow", "eagerwindow", "setrebuild"):
+            return "control"
+        if kernel == "tiled":
+            return "backward" if param and param.strip() == "true" else "gemm"
+        return {"rotations": "rotation", "boundaries": "edge_sort",
+                "addbias": "gemm"}.get(kernel, "other_uma")
+    if "netero::" in name:
+        if "::gatherpositions" in name or "::addforces" in name:
+            return "adapter"
+        return "other_uma"
+    if "cub::" in name:
+        if "deviceradixsort" in name or "::radix_sort::" in name:
+            return "edge_sort"
+        if "devicescan" in name or "::scan::" in name:
+            return "neighbors"
+    if any(x in name for x in ("gemm", "cublas", "cutlass")):
         return "gemm"
-    if any(x in name for x in ("pme", "nonbonded", "bonded", "cupo", "ewald", "cufft")):
-        return "mm"
     if any(
         x in name for x in ("langevin", "verlet", "settle", "shake", "ccma", "constraint", "integrat")
     ):
         return "integration"
-    if "netero::" in name:
-        return "other_uma"
+    if any(x in name for x in ("pme", "nonbonded", "bonded", "cupo", "ewald", "cufft")):
+        return "mm"
     return "unknown"
 
 
@@ -131,7 +140,8 @@ def analyze(folder, profile):
         "chunk_size",
         "graph",
         "search",
-        "recompute",
+        "edge_checkpointing",
+        "geometry_policy",
     ):
         if trial[key] != profiled[key]:
             raise ValueError(f"Different profile and timing inputs for {key}")

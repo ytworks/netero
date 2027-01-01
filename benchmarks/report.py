@@ -9,9 +9,11 @@ from pathlib import Path
 from statistics import median, pstdev
 
 from .manifest import sha
-from .accuracy import MM_METRICS, validate_errors
+from .accuracy import MM_METRICS, TOTAL_ABS_METRICS, validate_errors
 
 LIMITS = json.loads((Path(__file__).resolve().parents[1] / "acceptance.json").read_text())
+EDGE_CHECKPOINTING = "recompute_per_chunk"
+GEOMETRY_POLICIES = {"0": "cache_if_single_chunk", "1": "recompute_per_layer"}
 
 
 def summarize(samples):
@@ -56,13 +58,18 @@ def summarize(samples):
         if label in ("A", "S"):
             if row["math_mode"] != "fp32" or row["backend"] != "single_point":
                 raise ValueError("The official reference must use FP32 single_point")
+            if row.get("edge_checkpointing") is not None or row.get("geometry_policy") is not None:
+                raise ValueError("Native checkpoint policies do not apply to the official reference")
         else:
             if row["chunk_size"] not in (512, 1024, 2048, 4096):
                 raise ValueError("Invalid edge chunk size")
             if row["backend"] not in ("custom", "cublaslt", "cutlass"):
                 raise ValueError("Unknown GEMM backend")
+            if (row.get("edge_checkpointing") != EDGE_CHECKPOINTING
+                    or row.get("geometry_policy") not in GEOMETRY_POLICIES.values()):
+                raise ValueError("Unknown edge checkpointing or geometry policy")
             settings = tuple(row.get(k) for k in ("math_mode", "chunk_size", "backend", "graph",
-                                                   "search", "recompute"))
+                                                   "search", "edge_checkpointing", "geometry_policy"))
             if native is not None and settings != native:
                 raise ValueError("Native execution settings differ between cases")
             native = settings
@@ -80,7 +87,6 @@ def summarize(samples):
             for k in (
                 "backend",
                 "graph",
-                "recompute",
                 "search",
                 "integrator",
                 "warmup",
@@ -118,10 +124,12 @@ def summarize(samples):
             backend=group[0]["backend"],
             math_mode=group[0]["math_mode"],
             chunk_size=group[0]["chunk_size"],
+            edge_checkpointing=group[0].get("edge_checkpointing"),
+            geometry_policy=group[0].get("geometry_policy"),
             max_fallbacks=max(s.get("steady_counters", {}).get("fallbacks", 0) for s in group),
             max_host_syncs=max(s.get("steady_counters", {}).get("host_syncs", 0) for s in group),
             **{metric: max(s[metric] for s in group) if group[0]["mixed"] else None
-               for metric in MM_METRICS},
+               for metric in MM_METRICS + TOTAL_ABS_METRICS},
             edges=group[0].get("edges"),
             equivalent=all(s["equivalent"] for s in group),
         )
@@ -230,12 +238,19 @@ def write(folder):
             f"| {title} | {v['atoms']} | {v['ml_atoms']} | {edges} | {v['energy_abs_ev']:.3g} | {v['force_rmse_ev_A']:.3g} | {v['max_force_error']:.3g} | {v['init_s']:.3f} |"
         )
     if rows[0]["mixed"]:
-        text += ["", f"ML 単独は group {rows[0]['ml_group']}。MM と全系の相対誤差は標準 MM の {rows[0]['mm_reference']} と比較。",
+        b = result["timings"]["B"]
+        text += ["", f"B 全系の A に対する絶対差はエネルギー {b['total_energy_abs_ev']:.3g} eV"
+                 f"（原子当たり {b['total_energy_per_atom_ev']:.3g} eV）、"
+                 f"力の成分 RMSE {b['total_force_rmse_ev_A']:.3g} eV/Å、"
+                 f"最大差 {b['total_force_max_ev_A']:.3g} eV/Å。",
+                 "", f"ML 単独は group {rows[0]['ml_group']}。MM と全系の相対誤差は標準 MM の {rows[0]['mm_reference']} と比較。",
                  "", "| 構成 | MM ΔE | MM 力 | 全系 ΔE | 全系 力 | 加算性 ΔE | 加算性 力 |",
                  "|---|---:|---:|---:|---:|---:|---:|"]
         for k, v in result["timings"].items():
             text.append(f"| {k} | " + " | ".join(f"{v[name]:.3g}" for name in MM_METRICS) + " |")
-    text += ["", "| 構成 | 行列積 | 演算精度 | 辺チャンク | 定常時の代替経路回数の最大値 | ホスト同期回数の最大値 |",
+    text += ["", f"独自推論の辺の中間値は {result['timings']['B']['edge_checkpointing']}、"
+             f"回転と整列の設定は {result['timings']['B']['geometry_policy']}。",
+             "", "| 構成 | 行列積 | 演算精度 | 辺チャンク | 定常時の代替経路回数の最大値 | ホスト同期回数の最大値 |",
              "|---|---|---|---:|---:|---:|"]
     for k, v in result["timings"].items():
         text.append(f"| {k} | {v['backend']} | {v['math_mode']} | {v['chunk_size'] or '—'} | "
@@ -260,13 +275,18 @@ def write(folder):
             "rotation": "回転行列の再計算と保存を比較",
             "gemm": "同精度の行列積候補を比較",
             "neighbors": "セルリストと余白を調整",
+            "control": "条件分岐とチャンク数を確認",
+            "edge_sort": "辺の整列とチャンク内の索引再利用を確認",
+            "features": "距離基底と原子特徴量の読み出しを確認",
+            "aggregation": "区間ごとの辺の集約を確認",
+            "adapter": "OpenMM との座標変換と力の加算を確認",
             "backward": "逆伝播の融合を検討",
             "mm": "置換可能な項を確認",
             "integration": "拘束と再生回数を確認",
             "transfer": "同期と転送を確認",
             "gap": "GPU 活動の空白。CPU 待機と発行間隔をタイムラインで確認",
             "overlap": "並行区間の依存関係を確認",
-            "other_uma": "正規化、ゲートと集約を確認",
+            "other_uma": "正規化、ゲートとエネルギーの集計を確認",
             "unknown": "カーネルの所属を確認",
         }
         for k, val in sorted(stages.items(), key=lambda item: -item[1]):
