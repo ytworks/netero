@@ -8,6 +8,9 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
+[Solvated examples](docs/plans/2027-01-01-solvated.md) are in progress. The
+same neutral ligand will be timed in water and in a small protein complex.
+
 [Round two](docs/plans/2027-01-01-uma-recovery.md) is implemented in
 [Draft PR #2](https://github.com/ytworks/netero/pull/2) and awaits owner review.
 FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
@@ -26,6 +29,11 @@ No GPU activity, including discovery, until the owner explicitly approves
 the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Plan two matched solvated examples
+
+Use the 60-residue 5YJ8 structure for a short [CPU comparison](docs/plans/2027-01-01-solvated.md)
+of both UMA families and reuse the inputs for the manual performance suite.
 
 ### 2027-01-01 — Submit the second PR 2 revision
 
