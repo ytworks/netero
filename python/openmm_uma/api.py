@@ -13,6 +13,19 @@ def _selection(atoms, count):
     return selected
 
 
+def _cache_budget(value):
+    message = "geometry_cache_mib must be an integer from 0 through 2147483647"
+    if isinstance(value, bool):
+        raise ValueError(message)
+    try:
+        mib = index(value)
+    except TypeError as exc:
+        raise ValueError(message) from exc
+    if not 0 <= mib <= 2**31-1:
+        raise ValueError(message)
+    return mib
+
+
 def split_with_virtual_sites(potential, topology, system, atoms, *, returnInfo=True, **options):
     """Run OpenMM-ML 1.9 mechanical embedding with MM-only extra particles.
 
@@ -75,7 +88,8 @@ class MLPotential:
             self.sha256 = file_digest(model, "sha256").hexdigest()
 
     def _add_force(self, topology, system, atoms, group, *, task, charge, spin,
-                   graph=True, backend="cublaslt", periodic=None, math_mode="fp32", chunk_size=4096):
+                   graph=True, backend="cublaslt", periodic=None, math_mode="fp32", chunk_size=4096,
+                   geometry_cache_mib=256):
         from .native import UmaForce
 
         ordered = list(topology.atoms())
@@ -89,14 +103,19 @@ class MLPotential:
             raise ValueError("Periodic MM cannot be combined with nonperiodic UMA. "
                              "Provide a periodic topology and enable periodic UMA.")
         force = UmaForce(str(self.checkpoint), numbers, particles, task, index(charge), index(spin),
-                         periodic, graph, backend, self.sha256, math_mode, index(chunk_size))
+                         periodic, graph, backend, self.sha256, math_mode, index(chunk_size),
+                         _cache_budget(geometry_cache_mib))
         force.setForceGroup(index(group))
         system.addForce(force)
 
     def createSystem(self, topology, removeCMMotion=True, *, task, charge, spin,
                      graph=True, backend="cublaslt", forceGroup=0, periodic=None,
-                     math_mode="fp32", chunk_size=4096):
-        """Create an all-UMA System in OpenMM units. TF32 is an explicit CUDA-only option."""
+                     math_mode="fp32", chunk_size=4096, geometry_cache_mib=256):
+        """Create an all-UMA System in OpenMM units. TF32 is an explicit CUDA-only option.
+
+        geometry_cache_mib bounds extra per-Context geometry storage for this
+        Force. A zero budget still allows reuse within a single edge chunk.
+        """
         import openmm
 
         system = openmm.System()
@@ -111,7 +130,7 @@ class MLPotential:
             system.addParticle(atom.element.mass)
         self._add_force(topology, system, None, forceGroup, task=task, charge=charge, spin=spin,
                         graph=graph, backend=backend, periodic=periodic, math_mode=math_mode,
-                        chunk_size=chunk_size)
+                        chunk_size=chunk_size, geometry_cache_mib=geometry_cache_mib)
         if removeCMMotion:
             system.addForce(openmm.CMMotionRemover())
         return system
@@ -119,13 +138,14 @@ class MLPotential:
     def createMixedSystem(self, topology, system, atoms, removeConstraints=True, forceGroup=0,
                           *, task, charge, spin, mlLongRange=None, mm_backend="openmm",
                           graph=True, backend="cublaslt", periodic=None,
-                          math_mode="fp32", chunk_size=4096,
+                          math_mode="fp32", chunk_size=4096, geometry_cache_mib=256,
                           linkAtomDistances=(), returnInfo=False):
         """Apply OpenMM-ML 1.9 mechanical embedding before optional MM replacement.
 
         Use returnInfo=True to obtain the new topology and oldToNew atom map
         when crossing a covalent boundary. Link hydrogens follow the selected
-        atoms in the native model input.
+        atoms in the native model input. geometry_cache_mib has the same
+        per-Force, per-Context meaning as in createSystem().
         """
         if mm_backend not in ("openmm", "cupotential"):
             raise ValueError("mm_backend must be 'openmm' or 'cupotential'")
@@ -140,7 +160,7 @@ class MLPotential:
             forceGroup=forceGroup, returnInfo=True,
             task=task, charge=charge, spin=spin, mlLongRange=mlLongRange,
             graph=graph, backend=backend, periodic=periodic, linkAtomDistances=linkAtomDistances,
-            math_mode=math_mode, chunk_size=chunk_size)
+            math_mode=math_mode, chunk_size=chunk_size, geometry_cache_mib=geometry_cache_mib)
         if mm_backend == "cupotential":
             from .cupotential import apply_cupotential
             info["cupotential_report"] = apply_cupotential(info["system"])

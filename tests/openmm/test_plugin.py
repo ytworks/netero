@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 # The host runner sets this before Python starts. Fail closed before any import
@@ -84,8 +85,11 @@ class TestNativeForce(unittest.TestCase):
         self.assertEqual(uma(system).getBackend(), "cublaslt")
         self.assertEqual(uma(system).getMathMode(), "fp32")
         self.assertEqual(uma(system).getChunkSize(), 4096)
+        self.assertEqual(uma(system).getGeometryCacheMiB(), 256)
         self.assertEqual(uma(system).getHostSyncCount(context), 0)
         self.assertEqual(uma(system).getFallbackCount(context), 0)
+        self.assertEqual(uma(system).getSeparateBiasCount(context), 0)
+        self.assertEqual(uma(system).getGeometryCacheBytes(context), 0)
         self.assertEqual(uma(system).getEdgeCount(context), edges)
         self.assertEqual(uma(system).getGraphCaptures(context), 0)
         self.assertEqual(uma(system).getGraphReplays(context), 0)
@@ -105,8 +109,9 @@ class TestNativeForce(unittest.TestCase):
 
         self.assertIsInstance(RegisteredPotential("ase")._impl, ASEPotentialImpl)
         potential = RegisteredPotential("netero-uma", checkpoint=MODEL)
-        direct = self.potential.createSystem(self.top, **OPTIONS)
-        registered = potential.createSystem(self.top, **OPTIONS)
+        direct = self.potential.createSystem(self.top, **OPTIONS, geometry_cache_mib=0)
+        registered = potential.createSystem(self.top, **OPTIONS, geometry_cache_mib=0)
+        self.assertEqual(uma(direct).getGeometryCacheMiB(), 0)
         self.assertEqual(mm.XmlSerializer.serialize(registered), mm.XmlSerializer.serialize(direct))
 
     def test_xml_round_trip_and_model_replaced_on_disk(self):
@@ -115,7 +120,8 @@ class TestNativeForce(unittest.TestCase):
             path.write_bytes(MODEL.read_bytes())
             potential = MLPotential("uma", checkpoint=path)
             system = potential.createSystem(self.top, **OPTIONS, forceGroup=17,
-                                            backend="cutlass", graph=False, chunk_size=1024)
+                                            backend="cutlass", graph=False, chunk_size=1024,
+                                            geometry_cache_mib=31)
             uma(system).setName("water ML")
             xml = mm.XmlSerializer.serialize(system)
             restored = mm.XmlSerializer.deserialize(xml)
@@ -127,11 +133,66 @@ class TestNativeForce(unittest.TestCase):
             self.assertEqual(uma(restored).getBackend(), "cutlass")
             self.assertEqual(uma(restored).getMathMode(), "fp32")
             self.assertEqual(uma(restored).getChunkSize(), 1024)
+            self.assertEqual(uma(restored).getGeometryCacheMiB(), 31)
             self.assertEqual(evaluate(context_for(system, self.pos))[0],
                              evaluate(context_for(restored, self.pos))[0])
             path.write_bytes(b"changed")
             with self.assertRaisesRegex(Exception, "SHA-256 mismatch"):
                 context_for(restored, self.pos)
+
+    def test_xml_v2_uses_default_budget_for_previous_versions(self):
+        system = self.potential.createSystem(self.top, **OPTIONS, geometry_cache_mib=0)
+        tree = ElementTree.fromstring(mm.XmlSerializer.serialize(system))
+        node = tree.find(".//Force[@type='NeteroUmaForce']")
+        self.assertEqual(node.attrib["version"], "2")
+        self.assertEqual(node.attrib.pop("geometryCacheMiB"), "0")
+        restored = mm.XmlSerializer.deserialize(ElementTree.tostring(tree, encoding="unicode"))
+        self.assertEqual(uma(restored).getGeometryCacheMiB(), 256)
+        self.assertEqual(evaluate(context_for(system, self.pos))[0],
+                         evaluate(context_for(restored, self.pos))[0])
+        for value in ("-1", "2.5", "bogus", str(2**31)):
+            node.set("geometryCacheMiB", value)
+            with self.subTest(value=value), self.assertRaisesRegex(Exception, "geometry cache"):
+                mm.XmlSerializer.deserialize(ElementTree.tostring(tree, encoding="unicode"))
+
+    def test_geometry_budget_domain(self):
+        for value in (-1, 2**31, True, 1.5, "256"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "geometry_cache_mib"):
+                self.potential.createSystem(self.top, **OPTIONS, geometry_cache_mib=value)
+        maximum = self.potential.createSystem(self.top, **OPTIONS, geometry_cache_mib=np.int64(2**31-1))
+        self.assertEqual(uma(maximum).getGeometryCacheMiB(), 2**31-1)
+
+    @patch.dict(os.environ, NETERO_RECOMPUTE="0")
+    def test_geometry_metrics_are_isolated_per_context_and_evaluation(self):
+        top = app.Topology()
+        residue = top.addResidue("ML", top.addChain())
+        for i in range(24):
+            top.addAtom(f"C{i}", app.element.carbon, residue)
+        x = np.random.default_rng(390).uniform(0, .25, (24, 3))
+        system = self.potential.createSystem(top, **OPTIONS, chunk_size=512, geometry_cache_mib=1)
+        force = uma(system)
+        # Verlet's kinetic energy also requests forces. A custom integrator
+        # with its default kinetic expression exercises true energy-only work.
+        ctx = mm.Context(system, mm.CustomIntegrator(0.0001), REFERENCE)
+        ctx.setPositions(x)
+        other = context_for(system, x)
+        evaluate(ctx)
+        self.assertEqual(force.getEdgeCount(ctx), 552)
+        self.assertTrue(0 < force.getGeometryCacheBytes(ctx) <= 2**20)
+        self.assertEqual(force.getGeometryCachedChunks(ctx), 2)
+        self.assertEqual(force.getGeometryBuildCount(ctx), 2)
+        reuses = force.getGeometryReuseCount(ctx)
+        self.assertGreater(reuses, 0)
+        self.assertEqual(force.getGeometryCacheBytes(other), 0)
+        self.assertEqual(force.getGeometryBuildCount(other), 0)
+        other.setPositions(np.arange(24)[:, None] * np.array([[1., 0, 0]]))
+        evaluate(other)
+        self.assertEqual(force.getGeometryCachedChunks(other), 0)
+        self.assertEqual(force.getGeometryReuseCount(other), 0)
+        self.assertEqual(force.getGeometryReuseCount(ctx), reuses)
+        ctx.getState(getEnergy=True)
+        self.assertEqual(force.getGeometryBuildCount(ctx), 2)
+        self.assertEqual(2*(force.getGeometryReuseCount(ctx)+2), reuses+2)
 
     def test_multiple_contexts_reinitialization_and_checkpoint_replay(self):
         system = self.potential.createSystem(self.top, **OPTIONS)
@@ -246,6 +307,12 @@ class TestMechanicalEmbedding(unittest.TestCase):
     def build(self, atoms=ML_ATOMS, **options):
         return self.potential.createMixedSystem(self.top, self.mm, atoms, forceGroup=5,
                                                 **OPTIONS, **options)
+
+    def test_geometry_budget_reaches_mixed_force(self):
+        for mib in (0, 17):
+            with self.subTest(mib=mib):
+                system = self.build(mlLongRange=False, geometry_cache_mib=mib)
+                self.assertEqual(uma(system).getGeometryCacheMiB(), mib)
 
     def add_mm_site(self):
         # Transfer the MM oxygen's charge to a massless three-parent site,

@@ -87,7 +87,7 @@ public:
         data->engine = std::make_unique<GpuEngine>(
             force.getModelPath(), force.getAtomicNumbers(), force.getTask(), force.getCharge(),
             force.getSpin(), cu.getCurrentStream(), force.getUseGraph(), force.getBackend(),
-            force.getMathMode(), force.getChunkSize());
+            force.getMathMode(), force.getChunkSize(), force.getGeometryCacheMiB());
         cu.addForce(new SelectionInfo(system, force));
     }
 
@@ -135,6 +135,26 @@ public:
     long long fallbacks() const override {
         ContextSelector selector(cu);
         return data->engine->fallbacks();
+    }
+    long long separateBiasCount() const override {
+        ContextSelector selector(cu);
+        return data->engine->separateBiasCount();
+    }
+    long long geometryCacheBytes() const override {
+        ContextSelector selector(cu);
+        return data->engine->geometryCacheBytes();
+    }
+    long long geometryCachedChunks() const override {
+        ContextSelector selector(cu);
+        return data->engine->geometryCachedChunks();
+    }
+    long long geometryBuildCount() const override {
+        ContextSelector selector(cu);
+        return data->engine->geometryBuildCount();
+    }
+    long long geometryReuseCount() const override {
+        ContextSelector selector(cu);
+        return data->engine->geometryReuseCount();
     }
     long long syncs() const override { return data->engine->syncs(); }
     long long edges() const override {

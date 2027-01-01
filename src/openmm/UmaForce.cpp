@@ -5,6 +5,7 @@
 #include "openmm/serialization/SerializationNode.h"
 #include "openmm/serialization/SerializationProxy.h"
 #include <array>
+#include <charconv>
 #include <fstream>
 #include <memory>
 #include <set>
@@ -101,6 +102,7 @@ public:
         node.setIntProperty("version", 2).setStringProperty("name", force.getName())
             .setStringProperty("mathMode", force.getMathMode())
             .setIntProperty("chunkSize", force.getChunkSize())
+            .setIntProperty("geometryCacheMiB", force.getGeometryCacheMiB())
             .setIntProperty("forceGroup", force.getForceGroup())
             .setStringProperty("model", force.getModelPath())
             .setStringProperty("sha256", force.getModelSha256())
@@ -116,6 +118,14 @@ public:
     void* deserialize(const SerializationNode& node) const override {
         if (node.getIntProperty("version") != 2 || node.getStringProperty("sha256").size() != 64)
             throw OpenMMException("Invalid NeteroUmaForce XML version or model digest");
+        // Older v2 documents omitted this setting. Reject malformed values
+        // rather than silently truncating a non-integral or oversized budget.
+        const auto text = node.getStringProperty("geometryCacheMiB", "256");
+        int cacheMiB;
+        const char* end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, cacheMiB);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw OpenMMException("Invalid UMA geometry cache budget in XML");
         std::vector<int> numbers, particles;
         for (const auto& atom : node.getChildNode("Selection").getChildren()) {
             particles.push_back(atom.getIntProperty("particle"));
@@ -125,7 +135,7 @@ public:
             node.getStringProperty("model"), numbers, particles, node.getStringProperty("task"),
             node.getIntProperty("charge"), node.getIntProperty("spin"), node.getBoolProperty("periodic"),
             node.getBoolProperty("graph"), node.getStringProperty("backend"), node.getStringProperty("sha256"),
-            node.getStringProperty("mathMode"), node.getIntProperty("chunkSize"));
+            node.getStringProperty("mathMode"), node.getIntProperty("chunkSize"), cacheMiB);
         force->setForceGroup(node.getIntProperty("forceGroup"));
         force->setName(node.getStringProperty("name"));
         return force.release();
@@ -141,10 +151,11 @@ void registerUmaProxy() {
 UmaForce::UmaForce(const std::string& modelPath, const std::vector<int>& atomicNumbers,
                    const std::vector<int>& particles, const std::string& task, int charge,
                    int spin, bool periodic, bool graph, const std::string& backend,
-                   const std::string& sha256, const std::string& mathMode, int chunkSize)
+                   const std::string& sha256, const std::string& mathMode, int chunkSize,
+                   int geometryCacheMiB)
     : path(modelPath), digest(sha256), task(task), backend(backend), mathMode(mathMode),
       atomicNumbers(atomicNumbers), particles(particles), charge(charge), spin(spin),
-      chunkSize(chunkSize), periodic(periodic), graph(graph) {
+      chunkSize(chunkSize), geometryCacheMiB(geometryCacheMiB), periodic(periodic), graph(graph) {
     if (particles.empty() || particles.size() != atomicNumbers.size())
         throw OpenMMException("Provide one atomic number for each selected UMA particle");
     if (task.empty() || spin < 0 || spin > 100 || charge < -100 || charge > 100)
@@ -157,6 +168,8 @@ UmaForce::UmaForce(const std::string& modelPath, const std::vector<int>& atomicN
         throw OpenMMException("Explicit tf32 requires the cublaslt backend");
     if (chunkSize != 512 && chunkSize != 1024 && chunkSize != 2048 && chunkSize != 4096)
         throw OpenMMException("Expected UMA chunk size 512, 1024, 2048 or 4096");
+    if (geometryCacheMiB < 0)
+        throw OpenMMException("Expected a nonnegative UMA geometry cache budget in MiB");
     std::set<int> seen;
     for (size_t i = 0; i < particles.size(); ++i) {
         if (particles[i] < 0 || !seen.insert(particles[i]).second)
@@ -185,6 +198,26 @@ long long UmaForce::getGraphRecaptures(Context& context) const {
 
 long long UmaForce::getFallbackCount(Context& context) const {
     return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().fallbacks();
+}
+
+long long UmaForce::getSeparateBiasCount(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().separateBiasCount();
+}
+
+long long UmaForce::getGeometryCacheBytes(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().geometryCacheBytes();
+}
+
+long long UmaForce::getGeometryCachedChunks(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().geometryCachedChunks();
+}
+
+long long UmaForce::getGeometryBuildCount(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().geometryBuildCount();
+}
+
+long long UmaForce::getGeometryReuseCount(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().geometryReuseCount();
 }
 
 long long UmaForce::getHostSyncCount(Context& context) const {

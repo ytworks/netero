@@ -11,7 +11,8 @@ add_custom_command(OUTPUT "${cuda_obj}"
         -gencode=arch=compute_120,code=sm_120 --display-error-number
         "-I${CUTLASS_INCLUDE_DIR}" "-I${PROJECT_SOURCE_DIR}/src/core"
         -c "${CMAKE_CURRENT_SOURCE_DIR}/engine.cu" -o "${cuda_obj}"
-    DEPENDS engine.cu chunks.cuh graph.cuh neighbors.cuh dense.cuh gpu.h ../core/model.h ../core/geometry.h ../core/ops.h ../core/network.h
+    DEPENDS engine.cu chunks.cuh graph.cuh neighbors.cuh search_status.h dense.cuh dense_plan.h gpu.h
+            ../core/model.h ../core/geometry.h ../core/chunk.h ../core/ops.h ../core/network.h
     VERBATIM)
 add_library(netero_cuda STATIC "${cuda_obj}")
 set_target_properties(netero_cuda PROPERTIES LINKER_LANGUAGE CXX)

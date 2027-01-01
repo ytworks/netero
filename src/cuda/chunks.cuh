@@ -63,18 +63,32 @@ __global__ void finishSearch(Search g,int* notice) {
 }
 __global__ void isolatedState(GridState* state,const float* xyz,int* notice) {
     state->total=0;
+    state->stats={};
     state->rebuild=1;
     if (!state->invalid && !validPosition(load(xyz))) state->invalid=BadCoordinates;
     if (state->invalid) *notice=state->invalid;
 }
-__global__ void setWindow(Window* w,GridState* g,int rows,cudaGraphConditionalHandle handle,bool first) {
-    *w=Window::cover(first?0:w->start+w->count,g->total,rows);
+__device__ void useWindow(Window* w,Window value,GridState* g,int retained) {
+    *w=value;
+    g->stats.cachedChunks=retained;
+    if (value.count && !value.build) ++g->stats.reuses;
+}
+__global__ void setWindow(Window* w,GridState* g,GeometryPlan plan,
+                          cudaGraphConditionalHandle handle,bool begin,bool first) {
+    int start=begin?0:w->start+w->count;
+    useWindow(w,plan.select(start,g->total,first),g,plan.retained(g->total));
     cudaGraphSetConditional(handle,w->count!=0);
 }
-__global__ void eagerWindow(Window* w,Window value) {*w=value;}
-__global__ void rotations(Batch batch,const Basis* basis,int* key,int* order) {
+__global__ void setPrepare(const Window* w,cudaGraphConditionalHandle handle) {
+    cudaGraphSetConditional(handle,w->build);
+}
+__global__ void eagerWindow(Window* w,Window value,GridState* g,int retained) {
+    useWindow(w,value,g,retained);
+}
+__global__ void rotations(Batch batch,const Basis* basis,int* key,int* order,GridState* g) {
     int row=threadIdx.x,i=blockIdx.x,L=batch.L;
     if (!row) {
+        if (!i) ++g->stats.builds;
         order[i]=i;
         key[i]=i<batch.window->count?batch.edge(i).src:INT_MAX;
     }
@@ -83,7 +97,7 @@ __global__ void rotations(Batch batch,const Basis* basis,int* key,int* order) {
         int m=l<2?l:2;
         if (row<2*m+1) {
             rotateRow(batch.edge(i),l,row-m,*basis,
-                      const_cast<Jet*>(batch.rotations)+size_t(i)*rotationSize(L));
+                      batch.window->geometry.rotations+size_t(i)*rotationSize(L));
             return;
         }
         row-=2*m+1;
@@ -91,8 +105,12 @@ __global__ void rotations(Batch batch,const Basis* basis,int* key,int* order) {
 }
 // The active edge list is already ordered by dst. A stable radix permutation
 // gives the opposite direction without nondeterministic scatter-adds.
-__global__ void boundaries(Batch b,int n,const int* sorted,int* src,int* dst) {
+__global__ void boundaries(Batch b,int n,const int* sorted,const int* order) {
     int atom=blockIdx.x*blockDim.x+threadIdx.x;
+    auto g=b.window->geometry;
+    // The radix sort writes to a fixed address in the graph. Preserve its
+    // permutation only for a retained slot outside the working tile.
+    if (atom<b.window->count && g.bySrc!=order) g.bySrc[atom]=order[atom];
     if (atom>n) return;
     for (int side=0;side<2;side++) {
         int lo=0,hi=b.window->count;
@@ -102,7 +120,7 @@ __global__ void boundaries(Batch b,int n,const int* sorted,int* src,int* dst) {
             if (key<atom) lo=mid+1;
             else hi=mid;
         }
-        (side?src:dst)[atom]=lo;
+        (side?g.srcOffsets:g.dstOffsets)[atom]=lo;
     }
 }
 }

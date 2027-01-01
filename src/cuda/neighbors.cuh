@@ -8,6 +8,7 @@ namespace cuda_native {
 constexpr float padding=0.6f;
 struct GridState : SearchStatus {
     Cell cell;
+    GeometryStats stats;
 };
 struct Key {
     int x,y,z;
@@ -74,6 +75,7 @@ struct Search {
 __global__ void checkBox(Search g,const float* box) {
     auto& state=*g.state;
     state.begin();
+    state.stats={};
     if (state.invalid) return;
     Cell cell;
     if (!cell.init(box)) {state.invalid=BadCell; return;}

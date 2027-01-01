@@ -25,7 +25,7 @@ public:
         gradients.resize(xyz.size());
         engine = std::make_unique<Engine>(force.getModelPath(), force.getAtomicNumbers(),
                                           force.getTask(), force.getCharge(), force.getSpin(),
-                                          force.getChunkSize());
+                                          force.getChunkSize(), force.getGeometryCacheMiB());
     }
 
     double execute(ContextImpl& context, bool forces, bool energy) override {
@@ -57,6 +57,13 @@ public:
     long long replays() const override { return 0; }
     long long recaptures() const override { return 0; }
     long long fallbacks() const override { return 0; }
+    long long separateBiasCount() const override { return 0; }
+    long long geometryCacheBytes() const override {
+        return static_cast<long long>(engine->geometryCacheBytes());
+    }
+    long long geometryCachedChunks() const override { return engine->geometryCachedChunks(); }
+    long long geometryBuildCount() const override { return engine->geometryBuildCount(); }
+    long long geometryReuseCount() const override { return engine->geometryReuseCount(); }
     long long syncs() const override { return 0; }
     long long edges() const override { return static_cast<long long>(engine->edges()); }
     int reordered(const UmaForce&) const override { return 0; }

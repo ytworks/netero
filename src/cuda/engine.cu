@@ -66,7 +66,7 @@ struct GpuEngine::Impl {
     Dense dense;
     bool graph,grid,warm=false;
     const bool reuse=reuseGeometry();
-    int chunk,eagerCount=0;
+    int chunk,cacheMiB,eagerCount=0;
     long long captures=0,replays=0,recaptures=0,syncs=0;
     Device<float> weights,csd,limits;
     Device<double> sum;
@@ -76,19 +76,21 @@ struct GpuEngine::Impl {
     FaultNotice fault;
     Device<Window> window;
     Device<Basis> basis;
-    Device<unsigned char> scan,workspace;
+    Device<unsigned char> scan,workspace,cache;
+    size_t cacheBytes=0;
     size_t scanBytes=0;
     std::unique_ptr<Parameters> params;
     std::unique_ptr<Storage> storage;
     std::array<Capture,4> graphs;
-    Stream capture,body;
+    Stream capture,body,geometryStream;
     cudaStream_t queue,launch;
     cudaEvent_t ready=nullptr;
 
     Impl(const std::string& file,const std::vector<int>& z,const std::string& task,int charge,
-         int spin,void* stream,bool graph,const std::string& backend,const std::string& math,int chunkSize)
+         int spin,void* stream,bool graph,const std::string& backend,const std::string& math,int chunkSize,int geometryCacheMiB)
         :m(file,z,task,charge,spin),dense(backend,math),graph(graph),grid(m.n>=64),
-         chunk(chunkLimit(chunkSize)),queue(static_cast<cudaStream_t>(stream)),launch(queue) {
+         chunk(chunkLimit(chunkSize)),cacheMiB(geometryCacheMiB),
+         queue(static_cast<cudaStream_t>(stream)),launch(queue) {
         if (auto mode=getenv("NETERO_SEARCH")) grid=std::string(mode)=="cells";
         std::map<std::string,size_t> offsets;
         size_t size=0;
@@ -147,6 +149,29 @@ struct GpuEngine::Impl {
         if (!(degree<=INT_MAX/m.n)) throw std::overflow_error("UMA image reserve exceeds 32-bit indices");
         return int(degree);
     }
+    void reserveCache() {
+        // Optional memory is never duplicated during growth. The working
+        // tile alone is sufficient even when no additional slab will fit.
+        GeometryPlan plan(m.n,m.l,storage->rows,cacheMiB,reuse);
+        int slots=plan.needed(storage->capacity);
+        if (size_t(slots)*plan.stride<=cacheBytes) return;
+        if (cache.p) check(cudaFree(cache.p));
+        cache.p=nullptr;
+        cacheBytes=0;
+        for (;slots;slots/=2) {
+            size_t bytes=size_t(slots)*plan.stride;
+            void* memory=nullptr;
+            auto result=cudaMalloc(&memory,bytes);
+            if (result==cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                continue;
+            }
+            check(result);
+            cache.p=static_cast<unsigned char*>(memory);
+            cacheBytes=bytes;
+            return;
+        }
+    }
     void grow(int degree) {
         if (degree>INT_MAX/m.n) throw std::overflow_error("UMA candidate count exceeds 32-bit indices");
         if (storage && degree<=storage->stride) return;
@@ -167,6 +192,8 @@ struct GpuEngine::Impl {
         warm=false;
         for(auto& g:graphs) g.reset();
         resetState<<<1,1,0,queue>>>(flags.p);
+        next.reset();
+        reserveCache();
     }
     void reportFault() const {
         int code=*fault.host;
@@ -240,33 +267,42 @@ struct GpuEngine::Impl {
     template<class F> void chunks(bool first,F fn) {
         auto& s=*storage;
         int rows=s.rows;
-        Batch b{m.l,m.c,rows,window.p,s.edges.p,s.rotation.p,s.order.p,src.p,dst.p,s.derivative.p};
+        Batch b{m.l,m.c,rows,window.p,s.edges.p,s.derivative.p};
         if (warm) {fn(b); return;}
-        auto step=[&] {
-            // For a single physical tile the initial radial pass has
-            // already built both CSR directions and all Wigner jets.
-            // Never reuse across frames, or across different edge tiles.
-            if (!first && reuse && s.capacity<=rows) {fn(b); return;}
-            rotations<<<rows,32,0,launch>>>(b,basis.p,s.key.p,s.index.p);
+        GeometryPlan plan(m.n,m.l,rows,cacheMiB,reuse);
+        plan.slots=int(cacheBytes/plan.stride);
+        plan.extra=cache.p;
+        plan.scratch={s.rotation.p,s.order.p,src.p,dst.p};
+        auto prepare=[&](cudaStream_t stream) {
+            rotations<<<rows,32,0,stream>>>(b,basis.p,s.key.p,s.index.p,flags.p);
             check(cub::DeviceRadixSort::SortPairs(s.sort.p,s.sortBytes,s.key.p,s.sorted.p,
-                                                   s.index.p,s.order.p,rows,0,32,launch));
-            boundaries<<<(m.n+128)/128,128,0,launch>>>(b,m.n,s.sorted.p,src.p,dst.p);
-            fn(b);
+                                                   s.index.p,s.order.p,rows,0,32,stream));
+            int blocks=(std::max(rows,m.n+1)+127)/128;
+            boundaries<<<blocks,128,0,stream>>>(b,m.n,s.sorted.p,s.order.p);
         };
         if (graph) {
             auto parent=launch;
             conditional(parent,body.stream,cudaGraphCondTypeWhile,
-                [&](auto h){setWindow<<<1,1,0,parent>>>(window.p,flags.p,rows,h,true);},
+                [&](auto h){setWindow<<<1,1,0,parent>>>(window.p,flags.p,plan,h,true,first);},
                 [&](auto h){
                     launch=body.stream;
-                    step();
-                    setWindow<<<1,1,0,launch>>>(window.p,flags.p,rows,h,false);
+                    if (first || !reuse) prepare(launch);
+                    else if (plan.chunks(s.capacity)>plan.slots+1) {
+                        // The reserve can span more tiles than the active
+                        // frame. Decide on device for this exact window.
+                        conditional(launch,geometryStream.stream,cudaGraphCondTypeIf,
+                            [&](auto gate){setPrepare<<<1,1,0,launch>>>(window.p,gate);},
+                            [&](auto){prepare(geometryStream.stream);});
+                    }
+                    fn(b);
+                    setWindow<<<1,1,0,launch>>>(window.p,flags.p,plan,h,false,first);
                     launch=parent;
                 });
         } else for (int i=0;i<eagerCount;) {
-            auto current=Window::cover(i,eagerCount,rows);
-            eagerWindow<<<1,1,0,launch>>>(window.p,current);
-            step();
+            auto current=plan.select(i,eagerCount,first);
+            eagerWindow<<<1,1,0,launch>>>(window.p,current,flags.p,plan.retained(eagerCount));
+            if (current.build) prepare(launch);
+            fn(b);
             i+=current.count;
         }
     }
@@ -323,13 +359,18 @@ struct GpuEngine::Impl {
 };
 GpuEngine::GpuEngine(const std::string& path,const std::vector<int>& atoms,const std::string& task,
                      int q,int spin,void* queue,bool graph,const std::string& backend,
-                     const std::string& math,int chunk)
-  :state(new Impl(path,atoms,task,q,spin,queue,graph,backend,math,chunk)) {}
+                     const std::string& math,int chunk,int geometryCacheMiB)
+  :state(new Impl(path,atoms,task,q,spin,queue,graph,backend,math,chunk,geometryCacheMiB)) {}
 GpuEngine::~GpuEngine()=default;
 long long GpuEngine::captures() const {return state->captures;}
 long long GpuEngine::replays() const {return state->replays;}
 long long GpuEngine::recaptures() const {return state->recaptures;}
 long long GpuEngine::fallbacks() const {return state->dense.fallbacks;}
+long long GpuEngine::separateBiasCount() const {return state->dense.separateBiasPlans;}
+long long GpuEngine::geometryCacheBytes() const {return state->cacheBytes;}
+long long GpuEngine::geometryCachedChunks() const {return state->status().stats.cachedChunks;}
+long long GpuEngine::geometryBuildCount() const {return state->status().stats.builds;}
+long long GpuEngine::geometryReuseCount() const {return state->status().stats.reuses;}
 long long GpuEngine::syncs() const {return state->syncs;}
 long long GpuEngine::edges() const {return state->status().total;}
 const int* GpuEngine::deviceFailure() const {return &state->flags.p->invalid;}

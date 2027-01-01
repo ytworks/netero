@@ -14,7 +14,7 @@ public:
              const std::vector<int>& particles, const std::string& task, int charge,
              int spin, bool periodic, bool graph = true, const std::string& backend = "cublaslt",
              const std::string& sha256 = "", const std::string& mathMode = "fp32",
-             int chunkSize = 4096);
+             int chunkSize = 4096, int geometryCacheMiB = 256);
 
     const std::string& getModelPath() const { return path; }
     const std::string& getModelSha256() const { return digest; }
@@ -22,6 +22,7 @@ public:
     const std::string& getBackend() const { return backend; }
     const std::string& getMathMode() const { return mathMode; }
     int getChunkSize() const { return chunkSize; }
+    int getGeometryCacheMiB() const { return geometryCacheMiB; }
     int getCharge() const { return charge; }
     int getSpin() const { return spin; }
     bool usesPeriodicBoundaryConditions() const override { return periodic; }
@@ -34,7 +35,15 @@ public:
     long long getGraphCaptures(OpenMM::Context& context) const;
     long long getGraphReplays(OpenMM::Context& context) const;
     long long getGraphRecaptures(OpenMM::Context& context) const;
+    // Cumulative plan counts. These are not kernel invocation counters.
     long long getFallbackCount(OpenMM::Context& context) const;
+    long long getSeparateBiasCount(OpenMM::Context& context) const;
+    // Geometry diagnostics. Bytes count extra allocations only.
+    // Chunks, builds and reuses refer to the last evaluation.
+    long long getGeometryCacheBytes(OpenMM::Context& context) const;
+    long long getGeometryCachedChunks(OpenMM::Context& context) const;
+    long long getGeometryBuildCount(OpenMM::Context& context) const;
+    long long getGeometryReuseCount(OpenMM::Context& context) const;
     long long getHostSyncCount(OpenMM::Context& context) const;
     long long getEdgeCount(OpenMM::Context& context) const;
     int getReorderedParticleCount(OpenMM::Context& context) const;
@@ -43,7 +52,7 @@ protected:
 private:
     std::string path, digest, task, backend, mathMode;
     std::vector<int> atomicNumbers, particles;
-    int charge, spin, chunkSize;
+    int charge, spin, chunkSize, geometryCacheMiB;
     bool periodic, graph;
 };
 
