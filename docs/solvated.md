@@ -33,6 +33,11 @@ make example-cpu CASE=complex
 make example-cpu CASE=complex CHECKPOINT=/path/to/model.numa STEPS=3
 ```
 
+刻みとキャッシュを指定する場合は、例えば `make example-cpu CASE=ligand FS=0.1 GEOMETRY_CACHE_MIB=0`
+とする。直接起動するときは `--fs`、`--geometry-cache-mib`、`--math-mode` を使う。
+サンプルの `--checkpoint` は変換済みの `.numa` を指す。Reference は FP32 専用。
+両サンプルに共通の指定方法は [Python API と実行例](../examples/README.md)を参照。
+
 | 入力 | タンパク質原子 | リガンド原子 | 水分子 | Na⁺ | 合計原子 | 最短格子ベクトル | 溶質の周期像間隔の下限 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `ligand` | 0 | 27 | 232 | 0 | 723 | 2.00 nm | 1.072 nm |
@@ -129,7 +134,8 @@ MD の時間にモデル変換や読み込み時間は含めない。初期化�
 | [M・複合体](https://github.com/ytworks/netero/actions/runs/53104807838/job/164445508324) | 546 | 3,974.9 ± 20.3 | 66,394.4 ± 2.2 | 0.060 | 0.00217 | 0.00013 |
 
 **CPU では全条件で A が速かった。** B の所要時間は A の 5.96〜16.70 倍だった。
-検算用の B は [3 重ループの行列積](../src/core/engine.cpp#L132)を使い、
+検算用の B は [3 重ループの行列積](../src/core/engine.cpp#L132)を
+[`-fno-fast-math`](../CMakeLists.txt#L11) でコンパイルし、
 [逆伝播時に辺の中間値を再計算](../src/core/network.h#L115)してメモリを節約する。
 A の PyTorch は 1 スレッドでも最適化済みの行列演算を利用できるが、今回の測定では
 ライブラリや命令セットごとの速度差は切り分けていない。
@@ -159,6 +165,67 @@ GPU の速度や本番の実重みによる速度は未確認。
 M の水溶液ジョブが中断した。原因を確定できなかったため、初期化時の重みの複製を避けて
 4 条件とも取り直した。表には再計測分だけを用いた。
 
+### レビュー修正後の CPU 再計測
+
+[実装 5b846f9 の 4 ジョブ](https://github.com/ytworks/netero/actions/runs/53109512816)
+で上と同じ入力、固定乱数重み、FP32、0.1 fs、予熱 2 歩、3 歩 × 3 区間を使った。
+元重み、変換済み重み、系の入力、条件マニフェストの SHA-256 は前回と一致した。
+
+| モデルと系 | 辺数 | A ms/step | B ms/step | A/B | A ns/day | B ns/day |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [S・水溶液](https://github.com/ytworks/netero/actions/runs/53109512816/job/164460085145) | 538 | 497.2 ± 0.9 | 8,785.7 ± 1.5 | 0.057 | 0.01738 | 0.00098 |
+| [S・複合体](https://github.com/ytworks/netero/actions/runs/53109512816/job/164460085328) | 546 | 714.9 ± 0.6 | 4,750.2 ± 7.6 | 0.151 | 0.01209 | 0.00182 |
+| [M・水溶液](https://github.com/ytworks/netero/actions/runs/53109512816/job/164460085425) | 538 | 4,050.3 ± 6.6 | 76,104.7 ± 10.8 | 0.053 | 0.00213 | 0.00011 |
+| [M・複合体](https://github.com/ytworks/netero/actions/runs/53109512816/job/164460085386) | 546 | 3,425.7 ± 71.4 | 37,274.7 ± 486.4 | 0.092 | 0.00252 | 0.00023 |
+
+4 条件とも精度基準を満たした。ML 誤差の 4 指標の最大値は前回と一致した。
+各ジョブ内で初期座標・速度・セルが A と B で一致し、B の所要時間は A の 6.64〜18.79 倍だった。
+前回とは CPU が異なり、S の複合体と M の水溶液では初期状態のハッシュも前回と異なる。
+速度比は各行の中でのみ求めた。[再計測 CSV](../benchmarks/results/solvated-review.csv)
+に CPU 機種、区間ごとの時間、ピーク RSS、精度、ハッシュを記録した。
+
+## 実重みと参照表で条件を固定する
+
+以下は [Linux の CPU 比較環境](model.md)で行う UMA-M の例。
+信頼できる配布元で確認した元ファイルのハッシュを `SHA256` に設定する。
+許諾済みの `uma-m-1p1.pt` と 2 つの参照表は `build/real/uma-m/` に置く。
+表を使わずに変換したモデルでは、すべてのコマンドから該当する参照表の引数を外す。
+
+```bash
+set -e
+make prepare-examples
+dir=build/real/uma-m
+pair=(--checkpoint "$dir/uma-m-1p1.pt" --sha256 "${SHA256:?Set the trusted checkpoint digest}"
+      --atom-refs "$dir/iso_atom_elem_refs.yaml" --form-refs "$dir/form_elem_refs.yaml")
+python -m tools.uma.convert "${pair[@]}" --model uma-m-1p1 --out "$dir/uma-m-1p1.numa"
+python -m tools.uma.reference "${pair[@]}" --system tests/uma/dimer.json --out "$dir/dimer.npz"
+python -m tools.uma.compare --model "$dir/uma-m-1p1.numa" --reference "$dir/dimer.npz"
+python -m benchmarks.prepare_solvated --inputs build/solvated --model-dir "$dir" \
+  --checkpoint uma-m-1p1.pt --converted uma-m-1p1.numa \
+  --atom-refs iso_atom_elem_refs.yaml --form-refs form_elem_refs.yaml \
+  --fs 1.0 --out "$dir/1fs"
+```
+
+`prepare_solvated` の `--checkpoint` は公式の元重み（既定 `fixture.pt`）、
+`--converted` は NETUMA02（既定 `model.numa`）。変換時に生成した同名の
+`.numa.json` を隣に置く。重みと表の相対パスは `--model-dir` を基準に解決し、
+絶対パスも受け付ける。`--inputs` と `--out` の相対パスは実行ディレクトリが基準。
+表は変換時と同じファイル名・用途で指定する。2 つの表が同名の場合や、
+変換時とファイル名・SHA-256 の組が異なる場合は停止する。
+新規の変換では `reference_roles` に表の用途も保存し、引数の取り違えを検出する。
+従来の変換済みモデルでは用途を復元できないため、ファイル名とハッシュだけを照合する。
+
+両系を検証してから `ligand.json` と `complex.json` を出力する。両系と A〜D は
+同じ刻みを使い、ns/day は 86.4 × 刻み（fs）÷ ms/step で算出する。
+`--fs 1.0` は指定例で、実重みでの安定性は未確認。既定は 0.1 fs のままである。
+刻みを変えた測定は別の出力先に保存し、異なる刻みの間で高速化率を求めない。
+実重みでもこれらは代表系である。短時間の CPU 比較は次のように実行できる。
+
+```sh
+python -m benchmarks.solvated_cpu --manifest build/real/uma-m/1fs/complex.json \
+  --out build/real/uma-m/1fs/cpu-complex
+```
+
 ## 承認後の GPU 比較への接続
 
 [手動の実機検証](gpu-tests.md)を同じ重みとネイティブビルドで終えた場合に限り、
@@ -183,6 +250,21 @@ for pair in 'uma-s-1p2p1 s' 'uma-m-1p1 m'; do
     make bench-gpu MODEL="$1" MANIFEST="build/dimer/$2/$case.json" \
       RESULTS="build/timing/$2/$case/fp32-cublaslt"
   done
+done
+```
+
+実重みでは、同じ元重みと表から作った `dimer.npz` と変換モデルを使って
+[検収](gpu-tests.md)をやり直す。固定乱数重みでの合格記録は流用できない。
+以下もオーナーの明示承認後に限り、上の実重みの例に対応する機材・環境で実行する。
+
+```sh
+set -e
+dir=build/real/uma-m
+NETERO_GPU_FIXTURE="$PWD/$dir/uma-m-1p1.numa" NETERO_GPU_REFERENCE="$PWD/$dir/dimer.npz" \
+  make test-gpu MODEL=uma-m-1p1 OUT="$dir/validation"
+for case in ligand complex; do
+  make bench-gpu MODEL=uma-m-1p1 OUT="$dir/validation" MANIFEST="$dir/1fs/$case.json" \
+    RESULTS="$dir/1fs/timing/$case"
 done
 ```
 

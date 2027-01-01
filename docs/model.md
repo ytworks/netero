@@ -115,7 +115,12 @@ SHA-256 を `CHECKPOINT` と `SHA256` に設定します。PyTorch のチェッ�
 Python オブジェクトの復元を含むので、出所不明のファイルは使わないでください。
 `--atom-refs` には `iso_atom_elem_refs.yaml`、`--form-refs` には
 `form_elem_refs.yaml` を必要に応じて両方のコマンドに指定します。生成物と認証情報は
-リポジトリに登録しません。下記は同じ水分子の例です。
+リポジトリに登録しません。2 つの表には異なるファイル名を使います。表を渡すと
+変換時の JSON と CPU 参照値に用途別のファイル名 `reference_roles` も保存します。
+両方に用途情報があれば照合し、旧版には従来のハッシュ照合を適用します。
+[明示溶媒の例](solvated.md#実重みと参照表で条件を固定する)では、
+同じ重みと表を使って公式 CPU 照合用の二量体と 2 系の比較入力を準備できます。
+下記は同じ水分子の例です。
 
 ```sh
 python -m tools.uma.convert --checkpoint "$CHECKPOINT" --sha256 "$SHA256" \

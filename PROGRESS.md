@@ -8,14 +8,13 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-[Solvated review work](docs/plans/2027-01-01-solvated-review.md) is in progress.
-The current CPU results below describe the previous revision.
-
 [Solvated examples](docs/solvated.md) use the same 27-atom 8W9 ligand in
-water (723 atoms) and bound to 5YJ8 (8,959 atoms). All four full-width
-synthetic comparisons passed the snapshot limits. Native Reference took
-5.96 to 16.70 times as long per step as FAIR-Chem with ASE on the same core.
-See the [recorded windows](benchmarks/results/solvated-cpu.csv).
+water (723 atoms) and bound to 5YJ8 (8,959 atoms). Benchmark preparation
+accepts paired checkpoints, optional reference tables and a timestep. New conversion
+metadata identifies the role of each table. All four full-width synthetic
+comparisons passed the snapshot limits again. Native Reference took
+6.64 to 18.79 times as long per step as FAIR-Chem with ASE on the same core.
+See the [latest measurements](benchmarks/results/solvated-review.csv).
 
 [Round two](docs/plans/2027-01-01-uma-recovery.md) is implemented in
 [Draft PR #2](https://github.com/ytworks/netero/pull/2) and awaits owner review.
@@ -23,7 +22,7 @@ FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
 XML v2 remain compatible with the previous revision. Each Force can reserve
 up to 256 MiB of extra geometry by default in each Context.
 
-All 174 CPU checks passed without skips. Both full-width synthetic models
+All 195 CPU checks passed without skips. Both full-width synthetic models
 ran full and mixed Reference MD. The [FAIR-Chem CPU comparisons](tests/uma/cpu-results.json)
 covered 18 cases and two repeatability checks. Both SM120 wheels linked
 offline. See the [kernel resource report](docs/sm120-resources.tsv).
@@ -35,6 +34,13 @@ No GPU activity, including discovery, until the owner explicitly approves
 the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Complete the solvated example revisions
+
+Implemented the [review plan](docs/plans/2027-01-01-solvated-review.md).
+Both examples now share runtime options and update virtual sites. Rechecked
+all four CPU pairs with unchanged input hashes. After approval, the official
+comparison will precede the chunk boundary and multi-chunk graph checks.
 
 ### 2027-01-01 — Start the solvated example review
 

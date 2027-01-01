@@ -76,7 +76,18 @@ XML を復元するプロセスでは最初に
 `math_mode="fp32"`、`chunk_size=4096`。辺の処理単位には 512、1024、
 2048、4096 を指定できる。Reference は FP32 専用。CUDA の cuBLASLt に限り
 `math_mode="tf32"` も明示できるが、その測定は参考値で正式判定から外す。
-コマンドでは `--backend`、`--math-mode`、`--chunk-size` で指定する。
+水二量体と[明示溶媒](../docs/solvated.md)の両方で、`--backend`、`--math-mode`、
+`--chunk-size`、`--geometry-cache-mib`、`--fs` を指定できる。刻みは fs 単位の
+有限な正数で既定は 0.1。座標設定後に仮想サイトを更新してから速度を初期化する。
+実行結果の行には精度、チャンク幅、追加容量の上限、刻みを表示する。
+
+```sh
+python examples/simulation.py build/examples/water.numa --mode mixed \
+  --math-mode fp32 --geometry-cache-mib 0 --fs 0.1
+make prepare-examples
+python examples/solvated.py --case complex --checkpoint build/examples/water.numa \
+  --math-mode fp32 --geometry-cache-mib 256 --fs 0.1
+```
 
 `createSystem()` と `createMixedSystem()` には追加の保存容量を
 `geometry_cache_mib` で指定できる。0〜2,147,483,647 の整数を受け付け、
