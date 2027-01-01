@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from tools.uma import SOURCE
+from tools.uma import SOURCE, reference_table_hashes
 
 
 def sha(path):
@@ -83,11 +83,10 @@ def freeze(settings, base=Path(".")):
         real_weights=details["provenance"]["kind"] == "checkpoint",
         source=details["source"],
     )
-    tables = {
-        Path(config[name]["path"]).name: config[name]["sha256"]
-        for name in ("atom_refs", "form_refs")
-        if config.get(name)
-    }
+    # Match the filename used at conversion, including for symlinks to cached blobs.
+    tables = reference_table_hashes(
+        (settings[key], config[key]["sha256"]) for key in ("atom_refs", "form_refs") if config.get(key)
+    )
     if tables != details["provenance"].get("reference_tables", {}):
         raise ValueError("Reference tables differ")
     if config.get("integrator_backend", "openmm") not in ("openmm", "cupotential"):

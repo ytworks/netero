@@ -17,6 +17,24 @@ from tools.uma.repeatability import assess
 
 
 class TestConversion(unittest.TestCase):
+    def test_reference_tables_cannot_overwrite_each_other_before_loading_weights(self):
+        from tools.uma import reference
+
+        with tempfile.TemporaryDirectory() as root:
+            ckpt = Path(root, "test.pt")
+            ckpt.write_bytes(b"unused")
+            atom, form = [Path(root, d, "table.yaml") for d in ("atom", "form")]
+            for table in (atom, form):
+                table.parent.mkdir()
+                table.write_text(table.parent.name)
+            args = dict(atom_refs=atom, form_refs=form)
+            with patch.object(convert, "cpu_torch", side_effect=AssertionError("loaded weights")):
+                with self.assertRaisesRegex(ValueError, "distinct filenames"):
+                    convert.convert(ckpt, digest(ckpt), SMALL, Path(root, "model.numa"), **args)
+            with patch.object(reference, "cpu_torch", side_effect=AssertionError("loaded weights")):
+                with self.assertRaisesRegex(ValueError, "distinct filenames"):
+                    reference.capture(ckpt, digest(ckpt), {}, Path(root, "ref.npz"), **args)
+
     def test_dimer_matches_noncontiguous_ml_selection_in_example(self):
         frame = json.loads(Path("tests/uma/dimer.json").read_text())
         records = [line.split() for line in Path("examples/water.pdb").read_text().splitlines()

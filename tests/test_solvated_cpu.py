@@ -76,6 +76,13 @@ import benchmarks.solvated_cpu
         self.assertAlmostEqual(result["std_ms"], 6**.5)
         self.assertAlmostEqual(result["ns_day"], 1.44)
 
+    def test_one_fs_changes_ns_day_without_scaling_the_observed_time(self):
+        ticks = [0, 1, 0, 18_000_000, 0, 9_000_000, 0, 27_000_000]
+        with patch.object(cpu.time, "perf_counter_ns", side_effect=ticks):
+            result = cpu.measure(Mock(), 1.0)
+        self.assertEqual(result["ms_step"], 6)
+        self.assertAlmostEqual(result["ns_day"], 14.4)
+
     def test_result_distinguishes_reference_from_production(self):
         record = dict(settings=settings(), conditions="digest")
         rows = {case: dict(ms_step=ms, samples_ns=[ms*3_000_000]*3,

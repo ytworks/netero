@@ -20,6 +20,7 @@ from openmm_uma import UmaForce
 from benchmarks.accuracy import snapshot, verify_selection
 from benchmarks.manifest import load, sha
 from benchmarks.prepare_solvated import prepare
+from benchmarks.runner import integrator_for
 from examples.solvated import CASES, ML_GROUP, load_case, make_system
 from tools.uma import SOURCE
 
@@ -199,24 +200,35 @@ class PreparedInputs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "boundary"):
                 load_case(root, "ligand")
 
+
+class SolvatedManifestTests(unittest.TestCase):
+    @staticmethod
+    def write_pair(weights, native, *, kind="synthetic", refs=()):
+        # Header-only fixture for manifest validation, never used for inference.
+        weights.write_bytes(b"test")
+        name = "uma-s-1p2p1"
+        native.write_bytes(b"NETUMA02" + b"".join(
+            len(x).to_bytes(4, "little") + x.encode("ascii") for x in (name, SOURCE, sha(weights))))
+        provenance = dict(kind=kind, checkpoint_sha256=sha(weights))
+        if refs:
+            provenance["reference_tables"] = {p.name: sha(p) for p in refs}
+        Path(str(native) + ".json").write_text(json.dumps(dict(
+            model={"model": name}, format="NETUMA02", tasks=["omol"], source=SOURCE,
+            sha256=sha(native), provenance=provenance)))
+
     def test_freeze_pairs_the_same_checkpoint_across_systems(self):
-        # Exercise the manifest reader with the same header-only fixture as
-        # test_protocol. No inference path reads this synthetic byte stream.
         with tempfile.TemporaryDirectory() as root:
             model = Path(root)
             weights = model / "fixture.pt"
-            weights.write_bytes(b"test")
-            name = "uma-s-1p2p1"
-            native = model / "model.numa"
-            native.write_bytes(b"NETUMA02" + b"".join(
-                len(x).to_bytes(4, "little") + x.encode("ascii") for x in (name, SOURCE, sha(weights))))
-            (model / "model.numa.json").write_text(json.dumps(dict(
-                model={"model": name}, format="NETUMA02", tasks=["omol"], source=SOURCE,
-                sha256=sha(native), provenance={"kind": "synthetic", "checkpoint_sha256": sha(weights)})))
+            self.write_pair(weights, model / "model.numa")
             out = model / "output"
             prepare(INPUTS, model, out)
             for case in CASES:
                 cfg = load(out / (case + ".json"))["settings"]
+                self.assertEqual(cfg["fs"], 0.1)
+                self.assertFalse(cfg["real_weights"])
+                self.assertNotIn("atom_refs", cfg)
+                self.assertNotIn("form_refs", cfg)
                 self.assertEqual(cfg["checkpoint"]["sha256"], sha(weights))
                 self.assertEqual(cfg["positions"]["sha256"], sha(INPUTS / case / "positions.npy"))
                 self.assertEqual(cfg["mm_xml"]["sha256"], sha(INPUTS / case / "system.xml"))
@@ -228,3 +240,78 @@ class PreparedInputs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "weights"):
                 prepare(INPUTS, model, model / "bad")
             self.assertFalse((model / "bad" / "ligand.json").exists())
+
+    def test_cli_accepts_model_relative_and_absolute_paths_with_tables(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = Path(root).resolve()
+            out = model / "cases"
+            weights, native = model / "custom.pt", model / "custom.numa"
+            atom, form = model / "atom.yaml", model / "form.yaml"
+            # Cached tables can have a user-visible filename and a distinct blob name.
+            blob = model / "cached-content"
+            blob.write_text("omol: {}\n")
+            atom.symlink_to(blob)
+            form.write_text("refs: {}\n")
+            self.write_pair(weights, native, kind="checkpoint", refs=(atom, form))
+            result = subprocess.run(
+                [sys.executable, "-m", "benchmarks.prepare_solvated", "--inputs", INPUTS,
+                 "--model-dir", model, "--out", out, "--checkpoint", weights.name,
+                 "--converted", native, "--atom-refs", atom, "--form-refs", form.name, "--fs", "1.0"],
+                text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for case in CASES:
+                cfg = load(out / f"{case}.json")["settings"]
+                for key, path in (("checkpoint", weights), ("converted", native),
+                                  ("atom_refs", atom), ("form_refs", form)):
+                    self.assertEqual(cfg[key], dict(path=str(path.resolve()), sha256=sha(path)))
+                self.assertEqual((cfg["fs"], cfg["target"]), (1.0, "representative"))
+                integrator = integrator_for(cfg, "openmm")
+                self.assertEqual(integrator.getStepSize().value_in_unit(unit.femtosecond), 1.0)
+                self.assertTrue(cfg["real_weights"])
+                self.assertFalse(cfg["actual_baseline"])
+            atom.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "File changed"):
+                load(out / "complex.json")
+
+    def test_missing_or_changed_table_rejects_both_cases(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = Path(root)
+            table = model / "atom.yaml"
+            table.write_text("omol: {}\n")
+            self.write_pair(model / "fixture.pt", model / "model.numa", refs=(table,))
+            out = model / "cases"
+            with self.assertRaisesRegex(ValueError, "Reference tables differ"):
+                prepare(INPUTS, model, out)
+            table.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Reference tables differ"):
+                prepare(INPUTS, model, out, atom_refs=table.name)
+            self.assertFalse(out.exists())
+
+    def test_invalid_timestep_rejected_before_reading_inputs(self):
+        for fs in (0, -1, float("nan"), float("inf"), True):
+            with self.subTest(fs=fs), self.assertRaises(ValueError):
+                prepare("missing", "missing", "unused", fs=fs)
+
+    def test_table_hash_cannot_hide_a_second_table_with_the_same_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = Path(root)
+            atom, form = model / "atom/table.yaml", model / "form/table.yaml"
+            atom.parent.mkdir()
+            form.parent.mkdir()
+            atom.write_text("omol: {}\n")
+            form.write_text("refs: {}\n")
+            self.write_pair(model / "fixture.pt", model / "model.numa", refs=(form,))
+            out = model / "cases"
+            with self.assertRaisesRegex(ValueError, "distinct filenames"):
+                prepare(INPUTS, model, out, atom_refs=atom, form_refs=form)
+            self.assertFalse(out.exists())
+
+    def test_second_case_failure_does_not_write_first(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = Path(root)
+            self.write_pair(model / "fixture.pt", model / "model.numa")
+            shutil.copytree(INPUTS / "ligand", model / "ligand")
+            out = model / "cases"
+            with self.assertRaises(FileNotFoundError):
+                prepare(model, model, out)
+            self.assertFalse(out.exists())

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import reference_table_hashes
 from .checkpoint import cpu_torch, synthetic_config
 from .fixture import add_model_args
 from .lower import MEDIUM, SHAPES, SMALL, TASKS, Weights, digest, write_model
@@ -228,6 +229,7 @@ def task_parameters(tasks, model, atom_refs=None):
 
 def convert(path, sha256, model, out, tiny=False, atom_refs=None, form_refs=None):
     verify(path, sha256)
+    tables = reference_table_hashes((p, digest(p)) for p in (atom_refs, form_refs) if p)
     if Path(out).resolve() == Path(path).resolve():
         raise ValueError("output would overwrite the original checkpoint")
     torch = cpu_torch()
@@ -267,7 +269,7 @@ def convert(path, sha256, model, out, tiny=False, atom_refs=None, form_refs=None
         weights.records[name]["role"] = "verified_basis"
     provenance = dict(kind=("tiny" if tiny else "synthetic") if seed is not None else "checkpoint",
                       seed=seed, checkpoint_sha256=sha256, weights="ema_state_dict", ema_prefix=prefix,
-                      reference_tables={p.name: digest(p) for p in (atom_refs, form_refs) if p}, **audit)
+                      reference_tables=tables, **audit)
     return write_model(out, shape, weights, constants, provenance)
 
 
