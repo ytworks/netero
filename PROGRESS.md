@@ -8,16 +8,17 @@ trajectory at matching precision and MD conditions, separately for each model.
 
 ## Current Status
 
-[Round two](docs/plans/2027-01-01-uma-recovery.md) is in progress. FP32 accuracy is mandatory. The 100x target is an aspiration. TF32 is
-for separate measurements only. NETUMA02 requires reconversion from the original
-checkpoint and recreation of System XML. The installed package no longer needs
-a development checkout.
+[Round two](docs/plans/2027-01-01-uma-recovery.md) is implemented in
+[Draft PR #2](https://github.com/ytworks/netero/pull/2) and awaits owner review.
+FP32 accuracy is the acceptance criterion. TF32 is advisory. NETUMA02 and
+XML v2 remain compatible with the previous revision. Each Force can reserve
+up to 256 MiB of extra geometry by default in each Context.
 
-For the previous revision 077c46a the local CPU suite passed 124 tests without skips. Both full-width synthetic
-models ran full and mixed Reference MD. The [official CPU comparison](tests/uma/cpu-results.json)
-covered 18 comparisons and two repeatability checks. Both SM120 wheels linked
-without a GPU. The [static report](docs/sm120-resources.tsv) covers 47 kernels.
-All 39 GPU tests per family were collected only. Licensed checkpoints,
+All 147 CPU checks passed without skips. Both full-width synthetic models
+ran full and mixed Reference MD. The [FAIR-Chem CPU comparisons](tests/uma/cpu-results.json)
+covered 18 cases and two repeatability checks. Both SM120 wheels linked
+offline. See the [kernel resource report](docs/sm120-resources.tsv).
+All 45 GPU tests per model were collected only. Licensed checkpoints,
 production systems and current execution logs are unavailable. CUDA correctness,
 memory consumption and single-trajectory speed remain unmeasured.
 
@@ -25,6 +26,12 @@ No GPU activity, including discovery, until the owner explicitly approves
 the final revision and instructs us in chat. See [OWNER_REVIEW.md](OWNER_REVIEW.md).
 
 ## Change Log
+
+### 2027-01-01 — Submit the second PR 2 revision
+
+[Review record](OWNER_REVIEW.md) covers the cuBLASLt bias retry, cumulative
+plan counts, recoverable faults, bounded geometry reuse and empty-row handling.
+Added CPU regressions for grid conversion and allocation failures.
 
 ### 2027-01-01 — Start the second PR 2 revision
 

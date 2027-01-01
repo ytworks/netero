@@ -2,43 +2,55 @@
 
 **オーナーレビュー待ち／GPU未使用**　[Draft PR #2](https://github.com/ytworks/netero/pull/2)
 
-[初回レビュー](https://github.com/ytworks/netero/pull/2#issuecomment-8273786527) と
-[改善案](https://github.com/ytworks/netero/pull/2#issuecomment-8273976546) を反映した。
-[最後の指示](https://github.com/ytworks/netero/pull/2#issuecomment-8273998597) に従い、
-途中の実機測定も行っていない。精度を合否条件とし、100 倍は単一軌道での目標とする。
-正式な UMA 推論は FP32。明示的な TF32 は別測定に限る。
+[第 2 回レビュー](https://github.com/ytworks/netero/pull/2#issuecomment-8274613082) の
+必須修正 3 件と性能改善 2 件を反映した。正式経路は UMA の FP32。
+合否は[精度基準](acceptance.json)で判定し、単一軌道での 100 倍は目標とする。
+明示 TF32 は参考測定に限る。オーナーがこのチャットで対象版の通過と実行を
+指示するまで、GPU の割り当て、予約、検出、初期化、実行は行わない。
 
 - PR 全体のベースは `5eb438d487520e3c512a4d22ebf222b280507ba8`。
-  再レビューの比較元は `32e4199`、実装とテストの対象は
-  [e7a61a8](https://github.com/ytworks/netero/commit/e7a61a8e4d853d5cc7b599a15024cf4fc897dddc)。
-  後続コミットは検証記録と資料。承認対象はそれらを含む PR の最終 HEAD。
-- 旧ドラフトのモデルと XML は非互換。元チェックポイントから `NETUMA02` を
-  一度生成し、System XML を作り直す。[変換手順と全層の対応](docs/model.md)を参照。
+  [今回の差分](https://github.com/ytworks/netero/compare/077c46ad91f3eefbe006ac80339afbbe121a39a4...aa6ee9e72de46a1de35c78df1032cb7243ecfe56) は
+  `077c46a` から実装・試験の `aa6ee9e` まで。後続は資料と検証記録。
+  承認対象はそれらを含む PR の最終 HEAD。
+- `NETUMA02` と XML v2 を維持した。追加容量の属性がない v2 では 256 MiB を使う。
+  初回ドラフトの `NETUMA01` と旧 XML は[元の重みから再作成](docs/model.md)する。
 
 ```sh
-git diff --binary --no-ext-diff 32e4199..e7a61a8 | shasum -a 256
-# 005c2b7d8e2e5d094a386a2cac9c643cd4f2b29c4f76f9c46ba18d69b3fad5bc
+git diff --binary --no-ext-diff 077c46a..aa6ee9e | shasum -a 256
+# b22e3fa68577e96d0ead7889d7a0d8e393bebf9d3679e1227f4075d705c594c4
 ```
 
-## レビューで確認してほしい変更
+## 今回の修正と検証
 
-| 指摘 | 対応と確認箇所 |
-| --- | --- |
-| ML と MM の誤差が混ざっていた | [スナップショット判定](benchmarks/accuracy.py) で ML、残余 MM、合計、加算性を個別評価。B の全系も A に対する絶対基準で確認。C・D の MM と合計は標準 MM に対しエネルギー相対 1e-4、力の相対 RMSE 1e-3。分母下限は各 1 kJ/mol、1 kJ/(mol·nm) |
-| 承認確認が配布 API に混入 | [手動実行の確認](tools/approval.py) を検証、計測、実行例の入口に分離。インストール済み wheel に開発用の確認コードが混入すると検査で停止 |
-| 系ごとに変換が必要 | [未統合の重み](tools/uma/lower.py) はモデルごとに 1 ファイル。[C++](src/core/model.cpp) で初期化時に統合。学習用の設定と独立した補助ヘッドは監査後に限定して受理。未知の計算は拒否 |
-| 中間配列と逆伝播の競合 | [専用の実行順](src/core/network.h) に置換。回転と距離重み、正規化と条件加算、逆回転と集約を融合。実部と虚部を直接使用。SO(3) は次数別重みのグループ積。辺ごとに 3 成分へ還元後、両向きの CSR で原子へ加算。OpenMM 本体の固定小数点バッファへの加算は原子的に行う |
-| 行列積と精度 | [既定の cuBLASLt](src/cuda/dense.cuh) は記録前に候補を選び、32 MiB を共有。バイアスをエピローグに含める。CUTLASS は形状と領域を検査し、端数や非対応の FP32 形状は専用積に切り替える。代替形状数を記録。明示 TF32 に対応する候補がなければ停止 |
-| 近傍と同期 | [探索](src/cuda/neighbors.cuh) は通常セルで 27 ビン、複数像は別経路。高配位では順位を並列選択し、閾値を 2 パスで共有。[Graph](src/cuda/graph.cuh) 内で IF 再構築、CUB 並列スキャン、WHILE チャンク処理。力だけの通常再生時はホストへ辺数を返さない設計 |
-| 再確保失敗と孤立原子 | [CUDA 実行部](src/cuda/engine.cu) は新規バッファ一式の確保後に入れ替え、旧 Graph を破棄。単原子参照への切り替え時に辺数をリセット |
-| 改造版のビルド条件 | [ytworks 用差分](patches/cupotential-sm120.patch) から演算フラグ変更を除去。`--use_fast_math` と `--ftz=false` を ytworks 側だけで維持 |
+| 指摘 | 実装 | 確認方法 |
+| --- | --- | --- |
+| 1-1 バイアス融合非対応 | [cuBLASLt](src/cuda/dense.cuh) の候補がない場合や試行が非対応の場合、同じ精度で通常積と別加算を試す。両方失敗した場合は FP32 なら専用積、TF32 なら形状付きエラー。その他のエラーは伝播 | [CPU で選択順を検査](tests/native/dense_plan.cpp)。実機では `test_separate_bias` で分離を強制し Graph 有無を比較 |
+| 1-2 代替計画の過少報告 | [計測](benchmarks/runner.py)で初期化を含む累計の代替計画数とバイアス分離計画数を取得し、[集計](benchmarks/report.py)で各構成の試行間最大値を出力。定常時の再生・同期回数は区間差 | [試験](tests/test_protocol.py)で定常区間の増分がゼロでも累計を保持し、欠損を拒否 |
+| 1-3 異常時の復旧 | [近傍探索](src/cuda/chunks.cuh)から trap を除去。最初のエラーを Context ごとに保存して辺数をゼロにし、[力の加算](src/openmm/Adapter.cu)を抑止。通知後は再構築 | [状態遷移](tests/test_status.py)と[極端な入力](tests/native/test_native.py)を CPU で確認。実機では `test_invalid_coordinates_recover` と単原子の `test_isolated_lookup_recovery` |
+| 2-1 実辺数に基づく再利用 | [共通の保存先選択](src/core/chunk.h)を CPU、CUDA 通常実行、Graph で使用。Wigner 回転とその導関数、両方向の CSR を同じ評価の中だけ保持。未保存のチャンクだけ再構築 | [CPU 試験](tests/native/test_native.py)で 65 原子・単一チャンクと 5 チャンクの全保存、部分保存、強制再計算を比較。[OpenMM](tests/openmm/test_plugin.py)で Context 分離と XML 復元。実機は `test_chunk_boundary` と `test_multichunk_geometry` |
+| 2-2 空の集約行 | [Segments と PairForce](src/core/ops.h) は寄与のない行の読み書きを省略。逆伝播で送信元だけに辺を持つ原子は処理 | [直接試験](tests/native/segments.cpp)で負のゼロを使い不要な書き込みを検出し、両方向の寄与も確認 |
+
+### 異常通知と保存領域
+
+- [CUDA 実行部](src/cuda/engine.cu)の通常実行とエネルギー要求では、その評価で異常を通知する。
+  力だけの Graph では待機を増やさず、次に完了を確認できた評価、エネルギー要求、
+  または明示的な Context 診断で例外を返す。通知まで異常が続く間は UMA の力を加えない。
+  異常発生から通知までに進んだステップは無効なので、正常な座標やチェックポイントへ戻す。
+- [追加容量](docs/layout.md)は Force と Context の組ごとに既定 256 MiB。
+  `geometry_cache_mib=0` でも実辺が 1 チャンクなら作業領域を共有できる。
+  `NETERO_RECOMPUTE=1` は全チャンクで再計算する。必須領域の拡張がメモリ不足で
+  失敗すると、追加領域と参照する Graph を破棄して一度だけ再試行する。
+  [CPU で割り当て失敗を模擬](tests/test_workspace.py)した。実機のメモリ不足時の復旧は未検証。
+- UMA-M の N=1,000、E=100,000、幅 4,096 では、追加予約約 252.38 MiB のうち
+  約 173.06 MiB を使用する見積もり。力評価ごとの構築は 550 回から 25 回になり、
+  残り 525 回は再利用する計画。実行時間は未計測。
 
 ## 比較するもの
 
 リポジトリには実運用コード、現行の比較ログ、実系と許諾済み重みがなかった。
 [配布モデル](https://huggingface.co/facebook/UMA#model-checkpoints)から
 S は `uma-s-1p2p1`、M は `uma-m-1p1` を選んだ。
-[構成の根拠と各層の対応](docs/model.md)を確認してほしい。学習済み
+[構成の根拠と各層の対応](docs/model.md)を参照。学習済み
 チェックポイントの構成が異なれば検査で停止する。旧世代の S、他の派生版、
 直接力ヘッドには自動変換しない。実系の A を確定するまでは
 OpenMM-ML の ASE と公式 single_point を代表対照に限定する。
@@ -74,43 +86,42 @@ FP32 の積和順は MoLE 統合、回転、辺の集約と行列積で変わり
 
 | コマンドまたは記録 | 結果 |
 | --- | --- |
-| `python -m tools.dependencies cpu`、`make build-cpu` | macOS arm64、Python 3.12.12、CMake 3.31.10、SWIG 4.5.1。C++ と wheel をビルドし、専用環境に導入。wheel SHA-256 は `737a030122c37577c28c72e25ddb3b6f4382bdeb8ae5d887dca49c8138875daf` |
-| `make test-cpu` | 標準ライブラリ 52 件、変換 22 件、計算コア 12 件、S・M 各 19 件の接続で計 124 件合格。スキップ 0。縮小構成で全系・部分系を各 3 ステップ |
-| `clang++ -O1 -fsanitize=address,undefined -fno-sanitize-recover=all` で構築した単体実行ファイル | 計算コア 12 件を再実行し全件合格。CPU でのメモリアクセスと未定義動作を検査 |
+| `python -m tools.dependencies cpu`、`make build-cpu` | macOS arm64、Python 3.12.12、CMake 3.31.10、SWIG 4.5.1。C++ と wheel をビルドし、専用環境に導入。wheel SHA-256 は `98018acbd58885653582e6cf8902f22c4d779860d67212a904142ceb6933c32b` |
+| `make test-cpu` | 標準ライブラリ 63 件、変換 22 件、計算コア 16 件、S・M 各 23 件の接続で計 147 件合格。スキップ 0。縮小構成で全系・部分系を各 3 ステップ |
+| `clang++ -O1 -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all` で構築した単体実行ファイル | 計算コアの 16 件が合格。集約行、行列積の経路選択の単体プログラムも同じ検査設定で別途実行して合格 |
 | `make test-full-cpu` | NumPy 固定乱数、通常幅。3 ステップ後の全系・部分系のエネルギーは S で 80.486694・64.017959、M で 193.848432・177.266600 kJ/mol。動作確認用 |
-| `make gpu-plan` と pytest の収集 | [39 件の一意な ID と判定](docs/gpu-plan.json) を照合。[Linux Reference](https://github.com/ytworks/netero/actions/runs/53096345721) でも収集。GPU 実行 0 件 |
-| `make test-reference MODEL=...` 相当の [Linux 公式比較](https://github.com/ytworks/netero/actions/runs/53096345738) | 両モデル、各 2 規模の 4 ジョブ。通常幅の単量体、二量体、八量体、部分系の比較入力も生成 |
-| `make build-offline` 相当の [SM120 ビルド](https://github.com/ytworks/netero/actions/runs/53096345724) | コンパイル・リンク・readelf・cuobjdump 成功。libOpenMMUmaCUDA.so の SHA-256 は `17c17bc8de8045bcb82ca54fb0efe8bad85516c59d6328cf2f3cdfa211891d5a` |
-| `make build-cupo CUPO_SOURCE=build/cupo-source` 相当の [改造版ビルド](https://github.com/ytworks/netero/actions/runs/53096345647) | ソース、差分、ビルド、wheel 導入の確認に合格。wheel SHA-256 は `94f0fc81041feeff43d2cd1a14ec991a0ccf657d4dbe92a2aa85d2c53dfbf282` |
+| `make gpu-plan` と pytest の収集 | [45 件の一意な ID と判定](docs/gpu-plan.json) を照合。[Linux Reference](https://github.com/ytworks/netero/actions/runs/53100294019) でも収集。GPU 実行 0 件 |
+| `make test-reference MODEL=...` 相当の [Linux 公式比較](https://github.com/ytworks/netero/actions/runs/53100293974) | 両モデル、各 2 規模の 4 ジョブ。通常幅の単量体、二量体、八量体、部分系の比較入力も生成 |
+| `make build-offline` 相当の [SM120 ビルド](https://github.com/ytworks/netero/actions/runs/53100293966) | コンパイル・リンク・readelf・cuobjdump 成功。libOpenMMUmaCUDA.so の SHA-256 は `0c74b925d8f9e0435573538a87db1e377acec07da134eefc328130254f614c6e` |
+| `make build-cupo CUPO_SOURCE=build/cupo-source` 相当の [改造版ビルド](https://github.com/ytworks/netero/actions/runs/53100293905) | ソース、差分、ビルド、wheel 導入の確認に合格。wheel SHA-256 は `78edf5df23db0d51f944a7c338c4b742103dbcefbdb455d1e25680e231270cec` |
 
-上の Linux ログとハッシュは `4bc5c3c` の記録。その後、単一チャンク内の
-回転と並べ替えの再利用、B の全系検収、プロファイル分類と静的見積もりを更新した。
+上の Linux ログとハッシュは実装 `aa6ee9e` の記録。
 最終 HEAD の再検査は [PR の Checks](https://github.com/ytworks/netero/pull/2/checks) に残る。
 実行時はそのビルド自身の `provenance.json` と照合する。
 
-[SM120 の全 47 カーネル](docs/sm120-resources.tsv) で ptxas のスピル読み書きは 0 B。
+[SM120 の全 49 カーネル](docs/sm120-resources.tsv) で ptxas のスピル読み書きは 0 B。
 以下の共有メモリは cuobjdump の報告値。回転には別に 144 B のスタックがある。
 CUDA 13.4 の `double4` 非推奨警告がある。占有率や時間は測っていない。
 
 | 処理 | レジスタ数 | 共有メモリ B |
 | --- | ---: | ---: |
 | Normalize / Balance | 38 / 39 | 各 1,040 |
-| GatherRadial / Gate / Segments | 40 / 40 / 46 | 各 1,024 |
-| GatherGrad / ScatterGrad / FeatureGrad | 63 / 40 / 40 | 各 1,040 |
+| GatherRadial / Gate / Segments | 40 / 40 / 48 | 各 1,024 |
+| GatherGrad / ScatterGrad / FeatureGrad | 63 / 48 / 40 | 各 1,040 |
 | 回転 / 近傍順位選択 | 80 / 40 | 1,024 / 7,344 |
 | 専用積の順 / 逆 | 56 / 48 | 各 9,536 |
 
 ### 公式 CPU との数値差
 
-[原記録](tests/uma/cpu-results.json) は [4bc5c3c の計測](https://github.com/ytworks/netero/actions/runs/53096345738)。
+[原記録](tests/uma/cpu-results.json) は [aa6ee9e の計測](https://github.com/ytworks/netero/actions/runs/53100293974)。
 公式クラスを同一構造・固定乱数重みで実行し、未統合の出力と C++ の出力を独立に照合。
 通常幅の水、三斜晶、水二量体の FP32 で各列の最大値を示す。縮小版の FP64 も含め
 18 比較および公式の乱数 seed を変えた再現性 2 件が合格した。
 
 | モデル | ΔE 絶対値 (eV) | 原子当たり (eV) | 力 RMSE (eV/Å) | 力最大成分差 (eV/Å) | 層最大差 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| S | 3.899e-07 | 7.499e-08 | 2.382e-07 | 4.247e-07 | 5.484e-06 |
-| M | 6.762e-07 | 1.127e-07 | 3.383e-06 | 7.331e-06 | 1.526e-05 |
+| S | 2.600e-7 | 8.666e-8 | 2.484e-7 | 4.470e-7 | 5.245e-6 |
+| M | 6.762e-7 | 1.127e-7 | 3.266e-6 | 6.676e-6 | 1.526e-5 |
 | [合格上限](acceptance.json) | 1e-4 | 3e-5 | 3e-5 | 2e-4 | 絶対 1e-4、相対 1e-3 |
 
 方向微分は 0.01、0.004、0.002 Å の 3 幅で上限 0.003 eV/Å。
@@ -119,20 +130,22 @@ CUDA 13.4 の `double4` 非推奨警告がある。占有率や時間は測っ�
 
 ## 制限と保留
 
+- **ビルド失敗**　上記の CPU、SM120、ytworks 版の検証対象で失敗なし。
+  GPU の数値・速度判定は実行していない。
+
 - **未実装の範囲**　利用元固有の起動コードの再現は、現行実行ログとコードが未入手のため保留。
   現在の比較器は ASE と LangevinMiddle に対応する。これ以外の現行経路は別途照合が必要。
 - **未検証**　許諾済み重みの構成・定数、実系での一致、実機用 Python 依存の組合せ、
   CUDA 全経路、VRAM、拘束と長時間の物理量、速度。GPU 試験の収集は実行結果に含めない。
 - **計算量とメモリ**　[静的見積もり](docs/layout.md) では、N=500、E=50,000、
-  チャンク上限 4,096 の UMA-M の作業配列は約 475 MiB。再計算により
+  チャンク上限 4,096 の UMA-M の作業配列は約 475 MiB。回転と索引の追加領域は別枠。再計算により
   行列積は有効辺だけでも 1 回の力評価あたり約 21.84 TFLOP になる。
   L2 常駐とピーク VRAM は未検証。通常セルの候補と辺には別に 44N² B を確保する。
-  大系や小さな周期セルではこの領域が大きくなる。32 ビット上限超過と OOM は明示エラー。
+  大系や小さな周期セルではこの領域が大きくなる。32 ビット上限超過と必須領域の確保失敗は明示エラー。
 - **同期と再計算**　Graph なしの対照経路は評価ごとに辺数を読み出す。
   Graph 有効時もエネルギー要求時、明示的な診断、初期化と再確保には待ち合わせがあり得る。
   `getHostSyncCount` は評価中の明示的なストリーム同期のみを数える。
-  1 チャンクに収まる場合は同じ評価内で回転と索引を共有し、
-  `NETERO_RECOMPUTE=1` で毎層再計算する。座標の異なる評価間では共有しない。
+  明示的な診断の待機は定常計測区間の外に置く。
 - **適用範囲**　周期 MM と明示的な非周期 UMA の組合せは原子ごとの折り返しを避けるため拒否。
   元素のないサイトは質量ゼロの MM 仮想サイトのみ許可。置換できない項と条件は
   [対応表](docs/cupotential.md#変換と再現性)のとおり。XML 復元時は同じパスとハッシュのモデルが必要。
