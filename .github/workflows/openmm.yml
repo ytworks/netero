@@ -10,6 +10,7 @@ on:
       - "src/core/**"
       - "examples/**"
       - "tools/uma/**"
+      - "tools/solvated.py"
       - "tests/openmm/**"
       - "tests/native/**"
       - "tests/gpu/**"
@@ -54,6 +55,8 @@ jobs:
           cmake -S . -B build/core -DNETERO_OPENMM=OFF -DNETERO_CUDA=OFF -DNETERO_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build/core --target uma_eval
           python -m unittest discover -s tests/native -v
+          make prepare-examples
+          export NETERO_SOLVATED_INPUTS="$PWD/build/solvated"
           for model in uma-s-1p2p1 uma-m-1p1; do
             export NETERO_TEST_MODEL="$RUNNER_TEMP/$model.numa"
             python -m tools.uma.fixture --tiny --model "$model" --out "$NETERO_TEST_MODEL"

@@ -28,7 +28,8 @@ build-cupo:
 
 test-cpu: export OPENMM_PLUGIN_DIR := $(abspath $(BUILD)/empty)
 test-cpu: export NETERO_EVAL := $(abspath $(BUILD)/core/tests/native/uma_eval)
-test-cpu:
+test-cpu: export NETERO_SOLVATED_INPUTS := $(abspath $(BUILD)/solvated)
+test-cpu: prepare-examples
 	mkdir -p $(BUILD)/empty
 	$(PYTHON) scripts/check_progress_size.py
 	$(PYTHON) -m unittest discover -s tests -v
@@ -68,3 +69,21 @@ test-full-cpu:
 	  $(PYTHON) examples/simulation.py "$$model" --mode full; \
 	  $(PYTHON) examples/simulation.py "$$model" --mode mixed; \
 	done
+
+.PHONY: prepare-examples example-cpu bench-examples-cpu
+CASE ?= ligand
+CASES ?= ligand complex
+MODELS ?= uma-s-1p2p1 uma-m-1p1
+STEPS ?= 3
+
+prepare-examples:
+	$(PYTHON) -m tools.solvated --out "$(BUILD)/solvated"
+
+example-cpu: prepare-examples
+ifndef CHECKPOINT
+	$(PYTHON) -m tools.uma.fixture --tiny --model "$(MODEL)" --out "$(BUILD)/solvated/tiny-$(MODEL).numa"
+endif
+	$(PYTHON) examples/solvated.py --case "$(CASE)" --inputs "$(BUILD)/solvated" --steps "$(STEPS)" --checkpoint "$(or $(CHECKPOINT),$(BUILD)/solvated/tiny-$(MODEL).numa)"
+
+bench-examples-cpu: prepare-examples
+	bash tools/benchmark_solvated.sh "$(PYTHON)" "$(abspath $(BUILD))" "$(MODELS)" "$(CASES)"
