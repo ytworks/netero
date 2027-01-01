@@ -35,6 +35,9 @@ class MLPotential:
         numbers = [ordered[i].element.atomic_number for i in particles]
         if periodic is None:
             periodic = topology.getPeriodicBoxVectors() is not None
+        if not periodic and system.usesPeriodicBoundaryConditions():
+            raise ValueError("Periodic MM cannot be combined with nonperiodic UMA. "
+                             "Provide a periodic topology and enable periodic UMA.")
         force = UmaForce(str(self.checkpoint), numbers, particles, task, index(charge), index(spin),
                          periodic, graph, backend, self.sha256)
         force.setForceGroup(index(group))

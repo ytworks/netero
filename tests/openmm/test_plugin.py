@@ -261,6 +261,38 @@ class TestMechanicalEmbedding(unittest.TestCase):
         ctx = context_for(system, positions * NM)
         self.assertTrue(np.isfinite(evaluate(ctx)[0]))
 
+    def test_ase_pme_subtraction_pads_only_new_link_sites(self):
+        from ase.calculators.lj import LennardJones
+        from openmmml import MLPotential as RegisteredPotential
+
+        split = RegisteredPotential("ase").createMixedSystem(
+            self.top, self.mm, ML_ATOMS[:-1], calculator=LennardJones(),
+            mlLongRange=True, returnInfo=True)
+        system = split["system"]
+        cv, = [f for f in system.getForces() if isinstance(f, mm.CustomCVForce)]
+        correction = cv.getCollectiveVariable(0)
+        self.assertEqual(correction.getNumParticles(), self.mm.getNumParticles())
+        self.assertEqual(system.getNumParticles(), self.mm.getNumParticles() + 1)
+        from openmm_uma.ml import fix_link_pme
+
+        fix_link_pme(system)
+        fix_link_pme(system)
+        self.assertEqual(correction.getNumParticles(), system.getNumParticles())
+        charge, _, epsilon = correction.getParticleParameters(9)
+        self.assertEqual(charge.value_in_unit(unit.elementary_charge), 0)
+        self.assertEqual(epsilon.value_in_unit(KJ), 0)
+        positions = np.vstack([self.pos.value_in_unit(NM), np.zeros(3)])
+        self.assertTrue(np.isfinite(evaluate(context_for(system, positions * NM))[0]))
+
+    def test_reject_nonperiodic_uma_on_periodic_mm(self):
+        with self.assertRaisesRegex(ValueError, "nonperiodic UMA"):
+            self.build(mlLongRange=False, periodic=False)
+
+    def test_direct_force_rejects_nonperiodic_uma_on_periodic_mm(self):
+        self.mm.addForce(UmaForce(str(MODEL), [8, 1, 1, 8, 1, 1], ML_ATOMS, "omol", 0, 1, False))
+        with self.assertRaisesRegex(Exception, "nonperiodic UMA"):
+            context_for(self.mm, self.pos)
+
     def test_rejected_triclinic_box_trial_and_mixed_simulation_step(self):
         top, system, pos = make_system(MODEL)
         simulation = app.Simulation(top, system, mm.VerletIntegrator(0.0001), REFERENCE)
