@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          python -m pip install cmake==3.31.10 swig==4.5.1 ninja scikit-build-core
+          python -m pip install cmake==3.31.10 swig==4.5.1 ninja==1.13.2 scikit-build-core==1.2.1
           python -m pip install --no-deps openmm==8.6.1 openmm-cuda-13==8.6.1
           python tools/toolkit.py "$RUNNER_TEMP/cuda"
           mkdir -p "$RUNNER_TEMP/cutlass"

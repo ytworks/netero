@@ -6,6 +6,8 @@ on:
       - "acceptance.json"
       - "tools/uma/**"
       - "tests/uma/**"
+      - "benchmarks/prepare.py"
+      - "benchmarks/manifest.py"
       - "examples/water.pdb"
       - "tests/native/**"
       - "src/core/**"
@@ -59,3 +61,13 @@ jobs:
         run: python -m unittest discover -s tests/uma -v
       - name: Compare all native layers, energy and forces against unmerged FAIR-Chem
         run: bash tests/uma/official.sh "$MODEL" "$SIZE" "$RUNNER_TEMP/comparison"
+      - name: Freeze the four representative input sets without GPU imports
+        if: matrix.size == 'full'
+        run: |
+          cd "$RUNNER_TEMP/comparison"
+          ln test.pt fixture.pt
+          cd "$GITHUB_WORKSPACE"
+          python -m benchmarks.prepare "$RUNNER_TEMP/comparison"
+          for case in mixed dimer monomer octamer; do
+            python -c 'import sys; from benchmarks.manifest import load; print(load(sys.argv[1])["conditions"])' "$RUNNER_TEMP/comparison/$case.json"
+          done

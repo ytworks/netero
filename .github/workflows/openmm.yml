@@ -13,6 +13,8 @@ on:
       - "tests/openmm/**"
       - "tests/native/**"
       - "tests/gpu/**"
+      - "benchmarks/**"
+      - "Makefile"
 permissions:
   contents: read
 concurrency:
@@ -60,4 +62,6 @@ jobs:
             python examples/simulation.py "$NETERO_TEST_MODEL" --mode mixed
           done
       - name: Collect CUDA tests without importing accelerator APIs
-        run: python -m pytest --collect-only -q tests/gpu/test_native_gpu.py
+        run: |
+          make gpu-plan > build/gpu-plan.json
+          diff -u docs/gpu-plan.json build/gpu-plan.json
