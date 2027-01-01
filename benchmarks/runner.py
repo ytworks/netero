@@ -96,13 +96,33 @@ def environment(hw):
     )
 
 
-def simulation(cfg, case, args):
-    authorize()
-    if importlib.metadata.version("openmmml") != "1.9":
-        raise ValueError("OpenMM-ML 1.9 required")
-    from openmm import app, unit, XmlSerializer, Platform
-    from openmm_uma import MLPotential, create_integrator
-    from openmm_uma.cupotential import apply_cupotential
+def ase_potential(cfg, load_model):
+    """Use the same official model, reference tables and ASE adapter on either platform."""
+    import yaml
+    from fairchem.core import FAIRChemCalculator
+    from openmmml import MLPotential as Registered
+
+    def ref(key):
+        return yaml.safe_load(Path(cfg[key]["path"]).read_text()) if cfg.get(key) else None
+
+    form = ref("form_refs")
+    model = load_model(
+        cfg["checkpoint"]["path"],
+        workers=1,
+        inference_settings=cfg["inference"],
+        seed=cfg["seed"],
+        atom_refs=ref("atom_refs"),
+        form_elem_refs=form["refs"] if form else None,
+    )
+    if model.inference_settings.tf32:
+        raise ValueError("Unexpected lower precision in the source model")
+    info = dict(charge=cfg["charge"], spin=cfg["spin"])
+    return Registered("ase"), dict(calculator=FAIRChemCalculator(model, task_name=cfg["task"]), info=info)
+
+
+def build_system(cfg, baseline, potential, options):
+    """Build the common stock system before any optional MM replacement."""
+    from openmm import app, unit, XmlSerializer
     from examples.simulation import water_input
     import numpy as np
 
@@ -120,47 +140,6 @@ def simulation(cfg, case, args):
             topology.setPeriodicBoxVectors(mm.getDefaultPeriodicBoxVectors())
         elif topology.getPeriodicBoxVectors() is not None:
             raise ValueError("Periodic topology supplied with nonperiodic MM")
-    info = dict(charge=cfg["charge"], spin=cfg["spin"])
-    baseline = case in ("A", "S")
-    if baseline:
-        from tools.uma.checkpoint import verify_reference_source
-
-        verify_reference_source()
-        from openmmml import MLPotential as Registered
-        import torch
-        import yaml
-        from fairchem.core import FAIRChemCalculator
-        from fairchem.core.units.mlip_unit import load_predict_unit
-
-        torch.set_float32_matmul_precision("highest")
-
-        def ref(key):
-            return yaml.safe_load(Path(cfg[key]["path"]).read_text()) if cfg.get(key) else None
-
-        form = ref("form_refs")
-        model = load_predict_unit(
-            cfg["checkpoint"]["path"],
-            device="cuda",
-            workers=1,
-            inference_settings=cfg["inference"],
-            seed=cfg["seed"],
-            atom_refs=ref("atom_refs"),
-            form_elem_refs=form["refs"] if form else None,
-        )
-        if model.inference_settings.tf32:
-            raise ValueError("Unexpected lower precision in the source model")
-        potential = Registered("ase")
-        options = dict(calculator=FAIRChemCalculator(model, task_name=cfg["task"]), info=info)
-    else:
-        from openmm_uma import load_cuda_plugin
-
-        load_cuda_plugin()
-        potential = MLPotential("uma", checkpoint=cfg["converted"]["path"])
-        options = dict(
-            **info, task=cfg["task"], backend=args.backend, graph=args.graph,
-            math_mode=args.math_mode, chunk_size=args.chunk_size,
-            geometry_cache_mib=args.geometry_cache_mib,
-        )
     group = None
     if ml:
         group = choose_group(mm.getForces())
@@ -191,6 +170,70 @@ def simulation(cfg, case, args):
     else:
         system = potential.createSystem(topology, removeCMMotion=True, **options)
         particles = list(range(system.getNumParticles()))
+    return topology, system, positions, group, particles
+
+
+def integrator_for(cfg, backend):
+    if backend != "openmm":
+        authorize()
+    from openmm import unit
+    from openmm_uma import create_integrator
+
+    integrator = create_integrator(
+        cfg["temperature_K"] * unit.kelvin,
+        cfg["friction_ps"] / unit.picosecond,
+        cfg["fs"] * unit.femtosecond,
+        backend=backend,
+        seed=cfg["seed"],
+        constraint_tolerance=cfg["constraint_tolerance"],
+    )
+    if integrator.getIntegrationForceGroups() & 0xffffffff != 0xffffffff:
+        raise ValueError("Benchmark integration must evaluate all force groups every step")
+    return integrator
+
+
+def set_state(sim, cfg, positions, velocities=None):
+    from openmm import unit
+
+    sim.context.setPositions(positions)
+    sim.context.computeVirtualSites()
+    if velocities is None:
+        sim.context.setVelocitiesToTemperature(cfg["temperature_K"] * unit.kelvin, cfg["seed"])
+    else:
+        sim.context.setVelocities(velocities)
+
+
+def simulation(cfg, case, args):
+    authorize()
+    if importlib.metadata.version("openmmml") != "1.9":
+        raise ValueError("OpenMM-ML 1.9 required")
+    from openmm import app, Platform
+    from openmm_uma import MLPotential
+    from openmm_uma.cupotential import apply_cupotential
+
+    ml = cfg["ml_atoms"]
+    baseline = case in ("A", "S")
+    if baseline:
+        from functools import partial
+        from tools.uma.checkpoint import verify_reference_source
+
+        verify_reference_source()
+        import torch
+        from fairchem.core.units.mlip_unit import load_predict_unit
+
+        torch.set_float32_matmul_precision("highest")
+        potential, options = ase_potential(cfg, partial(load_predict_unit, device="cuda"))
+    else:
+        from openmm_uma import load_cuda_plugin
+
+        load_cuda_plugin()
+        potential = MLPotential("uma", checkpoint=cfg["converted"]["path"])
+        options = dict(
+            charge=cfg["charge"], spin=cfg["spin"], task=cfg["task"], backend=args.backend, graph=args.graph,
+            math_mode=args.math_mode, chunk_size=args.chunk_size,
+            geometry_cache_mib=args.geometry_cache_mib,
+        )
+    topology, system, positions, group, particles = build_system(cfg, baseline, potential, options)
     use_cupo = bool(ml) and (
         case in ("C", "D") or (case in ("A", "B") and cfg["mm_backend"] == "cupotential")
     )
@@ -198,16 +241,7 @@ def simulation(cfg, case, args):
         apply_cupotential(system)
     if ml:
         verify_selection(system, group, particles, baseline)
-    integrator = create_integrator(
-        cfg["temperature_K"] * unit.kelvin,
-        cfg["friction_ps"] / unit.picosecond,
-        cfg["fs"] * unit.femtosecond,
-        backend="cupotential" if case == "D" else cfg.get("integrator_backend", "openmm"),
-        seed=cfg["seed"],
-        constraint_tolerance=cfg["constraint_tolerance"],
-    )
-    if integrator.getIntegrationForceGroups() & 0xffffffff != 0xffffffff:
-        raise ValueError("Benchmark integration must evaluate all force groups every step")
+    integrator = integrator_for(cfg, "cupotential" if case == "D" else cfg.get("integrator_backend", "openmm"))
     sim = app.Simulation(
         topology,
         system,
@@ -215,9 +249,7 @@ def simulation(cfg, case, args):
         Platform.getPlatformByName("CUDA"),
         {"DeviceIndex": "0", "Precision": cfg["precision"]},
     )
-    sim.context.setPositions(positions)
-    sim.context.computeVirtualSites()
-    sim.context.setVelocitiesToTemperature(cfg["temperature_K"] * unit.kelvin, cfg["seed"])
+    set_state(sim, cfg, positions)
     if cfg["report_every"]:
         sim.reporters.append(
             app.StateDataReporter(
