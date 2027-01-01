@@ -1,5 +1,6 @@
 """The protocol is testable on Python 3.9 with no accelerators or libraries."""
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,14 @@ def trials():
             math_mode="fp32",
             chunk_size=4096,
             edge_checkpointing=None if label == "A" else "recompute_per_chunk",
-            geometry_policy=None if label == "A" else "cache_if_single_chunk",
+            geometry_policy=None if label == "A" else "bounded_frame_cache",
+            geometry_cache_mib=None if label == "A" else 256,
+            geometry_cache_bytes=None if label == "A" else 0,
+            geometry_cached_chunks=None if label == "A" else 0,
+            geometry_builds=None if label == "A" else 22,
+            geometry_reuses=None if label == "A" else 0,
+            fallback_plans=None if label == "A" else 0,
+            separate_bias_plans=None if label == "A" else 0,
             backend="single_point" if label == "A" else "cublaslt",
             mixed=True,
             ml_group=2,
@@ -66,12 +74,36 @@ def trials():
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_plan_totals_survive_steady_measurement_and_aggregation(self):
+        rows = trials()
+        for row in rows:
+            if row["case"] != "A":
+                row.update(fallback_plans=3, separate_bias_plans=4,
+                           steady_counters=dict(fallbacks=0, host_syncs=2))
+        rows[-1]["fallback_plans"] = 5
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "samples.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+            timings = write(folder)["timings"]
+            self.assertEqual(timings["B"]["max_fallbacks"], 3)
+            self.assertEqual(timings["D"]["max_fallbacks"], 5)
+            self.assertEqual(timings["C"]["max_separate_bias_plans"], 4)
+            self.assertEqual(timings["B"]["max_host_syncs"], 2)
+            self.assertIsNone(timings["A"]["max_fallbacks"])
+            self.assertEqual(json.loads((folder / "summary.json").read_text())["timings"], timings)
+            with (folder / "summary.csv").open() as f:
+                cases = {row["case"]: row for row in csv.DictReader(f)}
+            self.assertEqual(cases["D"]["max_fallbacks"], "5")
+            self.assertEqual(cases["D"]["max_separate_bias_plans"], "4")
+            self.assertIn("代替計画数", (folder / "report.md").read_text())
+
     def test_geometry_and_edge_checkpointing_are_separate(self):
         from benchmarks.runner import checkpoint_policy
 
-        for mode, policy in (("0", "cache_if_single_chunk"), ("1", "recompute_per_layer")):
+        for mode, policy in (("0", "bounded_frame_cache"), ("1", "recompute_per_layer")):
             settings = checkpoint_policy(False, mode)
-            self.assertEqual(settings, dict(edge_checkpointing="recompute_per_chunk", geometry_policy=policy))
+            self.assertEqual(settings, dict(edge_checkpointing="recompute_per_chunk",
+                                            geometry_policy=policy, geometry_cache_mib=256))
             rows = [dict(row, **settings) if row["case"] != "A" else row for row in trials()]
             stats = summarize(rows)["timings"]
             for key in settings:
@@ -80,6 +112,59 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIsNone(checkpoint_policy(True, mode)[key])
         with self.assertRaisesRegex(ValueError, "NETERO_RECOMPUTE"):
             checkpoint_policy(False, "auto")
+        for budget in (0, 128, 2**31-1):
+            self.assertEqual(checkpoint_policy(False, "0", budget)["geometry_cache_mib"], budget)
+        for budget in (-1, 2**31, 0.5, True):
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                checkpoint_policy(False, "0", budget)
+
+    def test_last_native_evaluation_supplies_actual_geometry_and_plan_counts(self):
+        from benchmarks.runner import native_snapshot
+        from unittest.mock import Mock
+
+        force, ctx = Mock(), object()
+        for method, value in dict(getGeometryCacheBytes=125000, getGeometryCachedChunks=2,
+                                  getGeometryBuildCount=24, getGeometryReuseCount=42,
+                                  getFallbackCount=1, getSeparateBiasCount=3,
+                                  getEdgeCount=10000, getGraphCaptures=2, getGraphReplays=12,
+                                  getGraphRecaptures=0).items():
+            getattr(force, method).return_value = value
+        row = native_snapshot(force, ctx)
+        self.assertEqual(row["fallback_plans"], 1)
+        self.assertEqual(row["separate_bias_plans"], 3)
+        self.assertEqual(row["geometry_reuses"], 42)
+        self.assertEqual(row["edges"], 10000)
+        self.assertIsNone(native_snapshot(None, ctx)["fallback_plans"])
+        rows = trials()
+        rows[2].update(**row)
+        c = summarize(rows)["timings"]["C"]
+        self.assertEqual(c["max_geometry_cache_bytes"], 125000)
+        self.assertEqual(c["max_geometry_cached_chunks"], 2)
+        self.assertEqual(c["max_geometry_builds"], 24)
+        self.assertEqual(c["max_geometry_reuses"], 42)
+        force.getEdgeCount.side_effect = RuntimeError("invalid device state")
+        with self.assertRaisesRegex(RuntimeError, "invalid device state"):
+            native_snapshot(force, ctx)
+
+    def test_missing_or_invalid_native_plan_counts_are_rejected(self):
+        for name in ("fallback_plans", "separate_bias_plans", "geometry_cache_bytes",
+                     "geometry_cached_chunks", "geometry_builds", "geometry_reuses"):
+            rows = trials()
+            for invalid in (None, -1, True):
+                rows[1][name] = invalid
+                with self.assertRaisesRegex(ValueError, name):
+                    summarize(rows)
+            del rows[1][name]
+            with self.assertRaisesRegex(ValueError, name):
+                summarize(rows)
+
+    def test_timing_rejects_forced_separate_bias_before_hardware(self):
+        from unittest.mock import patch
+        from benchmarks.runner import check_timing_options
+
+        with patch.dict(os.environ, {"NETERO_SEPARATE_BIAS": "1"}):
+            with self.assertRaisesRegex(ValueError, "NETERO_SEPARATE_BIAS"):
+                check_timing_options()
 
     def test_pme_helper_can_be_imported_before_ml_registry_discovery(self):
         code = """
@@ -317,6 +402,7 @@ runpy.run_module(module,run_name="__main__")
             ("fs", 4),
             ("backend", "other"),
             ("geometry_policy", "recompute_per_layer"),
+            ("geometry_cache_mib", 128),
             ("edge_checkpointing", "store"),
             ("elapsed_ns", 1),
         ):

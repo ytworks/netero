@@ -6,6 +6,7 @@ MANIFEST ?= $(BUILD)/$(MODEL)/manifest.json
 BACKEND ?= cublaslt
 MATH_MODE ?= fp32
 CHUNK_SIZE ?= 4096
+GEOMETRY_CACHE_MIB ?= 256
 RESULTS ?= $(BUILD)/benchmark/$(MODEL)/$(BACKEND)
 CUPO_SOURCE ?= ../cuPotential
 .PHONY: build-cpu build-offline build-cupo test-cpu test-reference gpu-plan test-gpu bench-gpu profile-gpu report
@@ -52,7 +53,7 @@ test-gpu:
 	$(PYTHON) -m benchmarks.validation test --out "$(OUT)"
 
 bench-gpu profile-gpu:
-	$(PYTHON) -m benchmarks.runner --manifest "$(MANIFEST)" --qualification "$(OUT)/qualified.json" --backend "$(BACKEND)" --math-mode "$(MATH_MODE)" --chunk-size "$(CHUNK_SIZE)" --out "$(RESULTS)" $(if $(filter profile-gpu,$@),--profile $(PROFILE))
+	$(PYTHON) -m benchmarks.runner --manifest "$(MANIFEST)" --qualification "$(OUT)/qualified.json" --backend "$(BACKEND)" --math-mode "$(MATH_MODE)" --chunk-size "$(CHUNK_SIZE)" --geometry-cache-mib "$(GEOMETRY_CACHE_MIB)" --out "$(RESULTS)" $(if $(filter profile-gpu,$@),--profile $(PROFILE))
 
 report:
 	$(PYTHON) -m benchmarks.report "$(RESULTS)"

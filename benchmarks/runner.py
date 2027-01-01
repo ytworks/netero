@@ -17,7 +17,7 @@ import threading
 import time
 
 from .manifest import load, sha
-from .report import EDGE_CHECKPOINTING, GEOMETRY_POLICIES, write
+from .report import EDGE_CHECKPOINTING, GEOMETRY_POLICIES, check_geometry_limit, write
 from .accuracy import choose_group, verify_selection, snapshot, compare, validate_errors
 from tools.approval import require_gpu
 
@@ -31,6 +31,11 @@ def authorize():
     require_gpu()
 
 
+def check_timing_options():
+    if os.environ.get("NETERO_SEPARATE_BIAS", "0") != "0":
+        raise ValueError("NETERO_SEPARATE_BIAS is a test override. Disable it before timing.")
+
+
 def counter_delta(before, after, require_cupo, require_graph):
     delta = {key: after[key] - value for key, value in before.items()}
     if require_cupo and delta["evaluations"] <= 0:
@@ -40,12 +45,30 @@ def counter_delta(before, after, require_cupo, require_graph):
     return delta
 
 
-def checkpoint_policy(baseline, mode):
+def checkpoint_policy(baseline, mode, geometry_cache_mib=256):
     if baseline:
-        return dict(edge_checkpointing=None, geometry_policy=None)
+        return dict(edge_checkpointing=None, geometry_policy=None, geometry_cache_mib=None)
+    check_geometry_limit(geometry_cache_mib)
     if mode not in GEOMETRY_POLICIES:
         raise ValueError("NETERO_RECOMPUTE must be 0 or 1")
-    return dict(edge_checkpointing=EDGE_CHECKPOINTING, geometry_policy=GEOMETRY_POLICIES[mode])
+    return dict(edge_checkpointing=EDGE_CHECKPOINTING, geometry_policy=GEOMETRY_POLICIES[mode],
+                geometry_cache_mib=geometry_cache_mib)
+
+
+def native_snapshot(force, context):
+    """Outside the timer, before another energy request can change the last evaluation."""
+    return dict(
+        edges=force.getEdgeCount(context) if force else None,
+        captures=force.getGraphCaptures(context) if force else 0,
+        replays=force.getGraphReplays(context) if force else 0,
+        recaptures=force.getGraphRecaptures(context) if force else 0,
+        fallback_plans=force.getFallbackCount(context) if force else None,
+        separate_bias_plans=force.getSeparateBiasCount(context) if force else None,
+        geometry_cache_bytes=force.getGeometryCacheBytes(context) if force else None,
+        geometry_cached_chunks=force.getGeometryCachedChunks(context) if force else None,
+        geometry_builds=force.getGeometryBuildCount(context) if force else None,
+        geometry_reuses=force.getGeometryReuseCount(context) if force else None,
+    )
 
 
 def hardware():
@@ -136,6 +159,7 @@ def simulation(cfg, case, args):
         options = dict(
             **info, task=cfg["task"], backend=args.backend, graph=args.graph,
             math_mode=args.math_mode, chunk_size=args.chunk_size,
+            geometry_cache_mib=args.geometry_cache_mib,
         )
     group = None
     if ml:
@@ -209,8 +233,9 @@ def simulation(cfg, case, args):
 
 def trial(cfg, case, args, hw):
     authorize()
+    check_timing_options()
     baseline = case in ("A", "S")
-    policy = checkpoint_policy(baseline, os.environ.get("NETERO_RECOMPUTE", "0"))
+    policy = checkpoint_policy(baseline, os.environ.get("NETERO_RECOMPUTE", "0"), args.geometry_cache_mib)
     import numpy as np
     import openmm as mm
     from openmm import unit
@@ -255,8 +280,9 @@ def trial(cfg, case, args, hw):
         from openmm_uma import UmaForce
 
         force = next(UmaForce.cast(f) for f in sim.system.getForces() if UmaForce.isinstance(f))
-        if (force.getBackend(), force.getMathMode(), force.getChunkSize(), force.getUseGraph()) != (
-            args.backend, args.math_mode, args.chunk_size, args.graph
+        if (force.getBackend(), force.getMathMode(), force.getChunkSize(), force.getUseGraph(),
+            force.getGeometryCacheMiB()) != (
+            args.backend, args.math_mode, args.chunk_size, args.graph, args.geometry_cache_mib
         ):
             raise RuntimeError("Wrong native inference settings")
     start = time.perf_counter()
@@ -282,7 +308,6 @@ def trial(cfg, case, args, hw):
         result = dict(
             captures=force.getGraphCaptures(context) if force else 0,
             replays=force.getGraphReplays(context) if force else 0,
-            fallbacks=force.getFallbackCount(context) if force else 0,
             host_syncs=force.getHostSyncCount(context) if force else 0,
             evaluations=0,
         )
@@ -328,6 +353,7 @@ def trial(cfg, case, args, hw):
         thread.join()
         nv.nvmlShutdown()
     delta = counter_delta(initial, counters(), cupo, force is not None and args.graph)
+    diagnostics = native_snapshot(force, context)
     report = {}
     if cupo:
         from openmm_uma.cupotential import runtime_report
@@ -355,10 +381,7 @@ def trial(cfg, case, args, hw):
         **policy,
         atoms=sim.system.getNumParticles(),
         ml_atoms=len(particles),
-        edges=force.getEdgeCount(context) if force else None,
-        captures=force.getGraphCaptures(context) if force else 0,
-        replays=force.getGraphReplays(context) if force else 0,
-        recaptures=force.getGraphRecaptures(context) if force else 0,
+        **diagnostics,
         mm_evaluations=delta["evaluations"],
         steady_counters=delta,
         integrator=type(sim.integrator).__name__,
@@ -376,6 +399,7 @@ def trial(cfg, case, args, hw):
 
 def main():
     authorize()
+    check_timing_options()
     p = argparse.ArgumentParser()
     p.add_argument("--qualification", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
@@ -383,11 +407,13 @@ def main():
     p.add_argument("--backend", choices=("custom", "cublaslt", "cutlass"), default="cublaslt")
     p.add_argument("--math-mode", choices=("fp32", "tf32"), default="fp32")
     p.add_argument("--chunk-size", type=int, choices=(512, 1024, 2048, 4096), default=4096)
+    p.add_argument("--geometry-cache-mib", type=int, default=256)
     p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--profile", choices=("nsys", "ncu"))
     p.add_argument("--trial", choices=tuple("ABCDS"))
     p.add_argument("--index", type=int)
     args = p.parse_args()
+    check_geometry_limit(args.geometry_cache_mib)
     if args.math_mode == "tf32" and args.backend != "cublaslt":
         p.error("TF32 reference timing requires --backend cublaslt")
     record = load(args.manifest)
@@ -433,6 +459,8 @@ def main():
                 args.math_mode,
                 "--chunk-size",
                 str(args.chunk_size),
+                "--geometry-cache-mib",
+                str(args.geometry_cache_mib),
                 "--trial",
                 case,
                 "--index",

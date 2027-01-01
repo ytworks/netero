@@ -13,7 +13,14 @@ from .accuracy import MM_METRICS, TOTAL_ABS_METRICS, validate_errors
 
 LIMITS = json.loads((Path(__file__).resolve().parents[1] / "acceptance.json").read_text())
 EDGE_CHECKPOINTING = "recompute_per_chunk"
-GEOMETRY_POLICIES = {"0": "cache_if_single_chunk", "1": "recompute_per_layer"}
+GEOMETRY_POLICIES = {"0": "bounded_frame_cache", "1": "recompute_per_layer"}
+GEOMETRY_COUNTS = ("geometry_cache_bytes", "geometry_cached_chunks", "geometry_builds", "geometry_reuses")
+NATIVE_COUNTS = ("fallback_plans", "separate_bias_plans", *GEOMETRY_COUNTS)
+
+
+def check_geometry_limit(value):
+    if type(value) is not int or not 0 <= value < 2**31:
+        raise ValueError("geometry_cache_mib must be an integer from 0 through 2147483647")
 
 
 def summarize(samples):
@@ -58,8 +65,9 @@ def summarize(samples):
         if label in ("A", "S"):
             if row["math_mode"] != "fp32" or row["backend"] != "single_point":
                 raise ValueError("The official reference must use FP32 single_point")
-            if row.get("edge_checkpointing") is not None or row.get("geometry_policy") is not None:
-                raise ValueError("Native checkpoint policies do not apply to the official reference")
+            if any(row.get(key) is not None for key in (
+                    "edge_checkpointing", "geometry_policy", "geometry_cache_mib", *NATIVE_COUNTS)):
+                raise ValueError("Native checkpoint policies and counters do not apply to the official reference")
         else:
             if row["chunk_size"] not in (512, 1024, 2048, 4096):
                 raise ValueError("Invalid edge chunk size")
@@ -68,8 +76,18 @@ def summarize(samples):
             if (row.get("edge_checkpointing") != EDGE_CHECKPOINTING
                     or row.get("geometry_policy") not in GEOMETRY_POLICIES.values()):
                 raise ValueError("Unknown edge checkpointing or geometry policy")
+            check_geometry_limit(row.get("geometry_cache_mib"))
+            for count in NATIVE_COUNTS:
+                if type(row.get(count)) is not int or row[count] < 0:
+                    raise ValueError(f"Missing or invalid {count}")
+            if row["geometry_cache_bytes"] > row["geometry_cache_mib"] * 2**20:
+                raise ValueError("Geometry allocation exceeds the configured limit")
+            if row["geometry_policy"] == "recompute_per_layer" and (
+                    row["geometry_cache_bytes"] or row["geometry_cached_chunks"] or row["geometry_reuses"]):
+                raise ValueError("Geometry reuse was disabled")
             settings = tuple(row.get(k) for k in ("math_mode", "chunk_size", "backend", "graph",
-                                                   "search", "edge_checkpointing", "geometry_policy"))
+                                                   "search", "edge_checkpointing", "geometry_policy",
+                                                   "geometry_cache_mib"))
             if native is not None and settings != native:
                 raise ValueError("Native execution settings differ between cases")
             native = settings
@@ -105,6 +123,10 @@ def summarize(samples):
     for label, group in groups.items():
         values = [s["ms_step"] for s in group]
         t = median(values)
+        counts = {
+            name: max(s[name] for s in group) if label in ("B", "C", "D") else None
+            for name in NATIVE_COUNTS
+        }
         stats[label] = dict(
             ms_step=t,
             ns_day=86.4 * key[4] / t,
@@ -126,7 +148,10 @@ def summarize(samples):
             chunk_size=group[0]["chunk_size"],
             edge_checkpointing=group[0].get("edge_checkpointing"),
             geometry_policy=group[0].get("geometry_policy"),
-            max_fallbacks=max(s.get("steady_counters", {}).get("fallbacks", 0) for s in group),
+            geometry_cache_mib=group[0].get("geometry_cache_mib"),
+            max_fallbacks=counts["fallback_plans"],
+            max_separate_bias_plans=counts["separate_bias_plans"],
+            **{"max_" + name: counts[name] for name in GEOMETRY_COUNTS},
             max_host_syncs=max(s.get("steady_counters", {}).get("host_syncs", 0) for s in group),
             **{metric: max(s[metric] for s in group) if group[0]["mixed"] else None
                for metric in MM_METRICS + TOTAL_ABS_METRICS},
@@ -249,12 +274,21 @@ def write(folder):
         for k, v in result["timings"].items():
             text.append(f"| {k} | " + " | ".join(f"{v[name]:.3g}" for name in MM_METRICS) + " |")
     text += ["", f"独自推論の辺の中間値は {result['timings']['B']['edge_checkpointing']}、"
-             f"回転と整列の設定は {result['timings']['B']['geometry_policy']}。",
-             "", "| 構成 | 行列積 | 演算精度 | 辺チャンク | 定常時の代替経路回数の最大値 | ホスト同期回数の最大値 |",
-             "|---|---|---|---:|---:|---:|"]
+             f"回転と整列の設定は {result['timings']['B']['geometry_policy']}、"
+             f"追加容量の上限は {result['timings']['B']['geometry_cache_mib']} MiB。",
+             "", "以下の計画数は初期化と再計画を含む Context ごとの累計で、各構成で試行間の最大値を示す。",
+             "", "| 構成 | 行列積 | 演算精度 | 辺チャンク | 専用積への代替計画数 | バイアス分離計画数 | 定常時ホスト同期回数 |",
+             "|---|---|---|---:|---:|---:|---:|"]
     for k, v in result["timings"].items():
+        plans = "— | —" if k in ("A", "S") else f"{v['max_fallbacks']} | {v['max_separate_bias_plans']}"
         text.append(f"| {k} | {v['backend']} | {v['math_mode']} | {v['chunk_size'] or '—'} | "
-                    f"{v['max_fallbacks']} | {v['max_host_syncs']} |")
+                    f"{plans} | {v['max_host_syncs']} |")
+    text += ["", "回転と索引の統計は各試行の計測区間の最終評価を採り、列ごとに試行間の最大値を示す。",
+             "", "| 構成 | 追加確保量 (B) | 保存チャンク数 | 構築回数 | 再利用回数 |",
+             "|---|---:|---:|---:|---:|"]
+    for k, v in result["timings"].items():
+        if k in ("B", "C", "D"):
+            text.append(f"| {k} | " + " | ".join(str(v["max_"+name]) for name in GEOMETRY_COUNTS) + " |")
     if "legacy" in result:
         old = result["legacy"]
         text += [

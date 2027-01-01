@@ -55,7 +55,7 @@ class ProfileTests(unittest.TestCase):
     def test_profile_must_use_same_geometry_and_edge_policies(self):
         trial = dict(case="D", conditions="same", revision="same", gpu_uuid="same", steps=1000,
                      backend="custom", math_mode="fp32", chunk_size=512, graph=True, search="auto",
-                     geometry_policy="cache_if_single_chunk", edge_checkpointing="recompute_per_chunk")
+                     geometry_policy="bounded_frame_cache", geometry_cache_mib=256, edge_checkpointing="recompute_per_chunk")
         with tempfile.TemporaryDirectory() as tmp, patch(
             "benchmarks.profile.write", return_value={"fastest": "D"}
         ):
@@ -63,7 +63,7 @@ class ProfileTests(unittest.TestCase):
             profile = folder / "profile"
             profile.mkdir()
             (folder / "D-0.json").write_text(json.dumps(trial))
-            for key in ("geometry_policy", "edge_checkpointing"):
+            for key in ("geometry_policy", "edge_checkpointing", "geometry_cache_mib"):
                 (profile / "D-0.json").write_text(json.dumps(dict(trial, **{key: "mismatch"})))
                 with self.assertRaisesRegex(ValueError, key):
                     analyze(folder, profile)

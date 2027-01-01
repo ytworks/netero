@@ -130,12 +130,14 @@ M では `MODEL=uma-m-1p1` と `build/dimer/m/` を指定する。各構造に�
 512、1024、2048、4096 から選ぶ。既定は 4096。
 `edge_checkpointing=recompute_per_chunk` は逆伝播の際に辺の中間値を
 チャンクごとに再計算する設定で、独自推論では常に有効。
-`NETERO_RECOMPUTE=0`（既定）では、確保した辺の容量が 1 チャンクに収まるときだけ
-同じ座標評価内で Wigner 回転とその微分、辺の順序と索引を各層で共有する。
-`NETERO_RECOMPUTE=1` では常に層ごとに計算する。
-各試行と集計の `geometry_policy` はそれぞれ `cache_if_single_chunk` と
-`recompute_per_layer` で、前者は実際にキャッシュを使用した回数を表さない。
-A と S では両項目を空欄にする。
+`NETERO_RECOMPUTE=0`（既定）では、同じ座標評価内で Wigner 回転とその微分、
+辺の順序と両方向の索引を共有する。実辺数が 1 チャンクに収まれば追加確保は不要。
+複数チャンクでは `--geometry-cache-mib`（Make では `GEOMETRY_CACHE_MIB`）で
+指定した追加容量内に保存し、収まらない部分を再計算する。上限は Force ごと、
+Context ごとに既定 256 MiB。0 を指定すると追加保存を行わない。
+`NETERO_RECOMPUTE=1` では設定容量にかかわらず回転と索引を毎層再計算する。
+`geometry_policy` はそれぞれ `bounded_frame_cache` と `recompute_per_layer`。
+同じ集計では独自推論の全試行でこの方針と `geometry_cache_mib` を揃える。
 
 `NETERO_SEARCH=pairs` または `cells` で探索を指定できる。Graph 無効化は
 `python -m benchmarks.runner --no-graph --qualification ... --manifest ... --out ...` で指定する。
@@ -154,8 +156,20 @@ python -m benchmarks.runner --manifest build/dimer/s/mixed.json \
 
 結果は `manifest.json`、`environment.json`、`snapshot.npz`、各試行の JSON、
 `samples.jsonl`、`summary.csv`、`summary.json`、`report.md` に残る。
-定常区間のグラフ捕捉・再生、代替経路、ホスト同期、改造版 MM 評価の回数を
-各試行の `steady_counters` に保存する。数値検収と速度目標の到達はそれぞれ
+各試行の `steady_counters` には定常区間のグラフ捕捉・再生、ホスト同期、
+改造版 MM 評価の増加分を保存する。計測終了直後、次のエネルギー取得前に
+以下の値を記録する。集計表には各構成の試行間の最大値を示し、A と S は対象外とする。
+
+- `fallback_plans` は専用積に切り替えた計画の累計、`separate_bias_plans` は
+  cuBLASLt の通常の行列積後にバイアスを別途加える計画の累計。
+  初期化と再計画を含み、同じ行列寸法でも順逆やバイアスのアドレスが異なれば別の計画になる。
+  集計の `max_fallbacks` と `max_separate_bias_plans` はカーネル起動回数を表さない。
+  バイアス分離を強制する試験用の `NETERO_SEPARATE_BIAS=1` は計測時に拒否する。
+- `geometry_cache_bytes` は追加確保したバイト数。`geometry_cached_chunks`、
+  `geometry_builds`、`geometry_reuses` は計測区間の最終評価における
+  保存チャンク数、構築回数、再利用回数。
+
+数値検収と速度目標の到達はそれぞれ
 `accuracy_passed` と `achieved_100x` で確認する。
 所要時間の中央値の比を A/B、B/C、C/D、A/C、A/D として直接求める。
 ns/day は 86.4 × fs ÷ (ms/step)。実系と等価な条件の単一軌道だけで判定し、

@@ -142,6 +142,7 @@ def analyze(folder, profile):
         "search",
         "edge_checkpointing",
         "geometry_policy",
+        "geometry_cache_mib",
     ):
         if trial[key] != profiled[key]:
             raise ValueError(f"Different profile and timing inputs for {key}")
