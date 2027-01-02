@@ -516,7 +516,7 @@ struct Dense {
                     bool created=false;
                     if (!Back) wPtr=getTransposedWeight(a.w,n,k,1,stream,created);
                     if (wPtr) {
-                        int tuneM=std::max(1,(m*7)/8);
+                        int tuneM=std::max(1,(m*3)/4);
                         int kTotal=k>>3;
                         LtEvent e0,e1;
                         float bestPredMs=1e30f;
@@ -530,18 +530,19 @@ struct Dense {
                                 launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);
                                 launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);
                                 checkCudaLt(cudaEventRecord(e0.handle,stream));
-                                for (int r=0;r<6;++r)
+                                for (int r=0;r<12;++r)
                                     launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);
                                 checkCudaLt(cudaEventRecord(e1.handle,stream));
                                 checkCudaLt(cudaEventSynchronize(e1.handle));
                                 float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,e0.handle,e1.handle));
+                                ms*=0.5f;
                                 float threshold=(!foundPred || sk<=bestSk)?1.f:0.98f;
                                 if (!foundPred || ms<bestPredMs*threshold) {
                                     bestPredMs=ms; bestSk=sk; bestTile=tileKind; foundPred=true;
                                 }
                             }
                         }
-                        if (foundPred && bestPredMs<bestSimtMs) {
+                        if (foundPred && bestPredMs<bestSimtMs*1.03f) {
                             auto pp=std::make_unique<PredPlan>();
                             pp->execW=wPtr; pp->bias=bias; pp->m=m; pp->n=n; pp->k=k;
                             pp->splitK=bestSk; pp->tileKind=bestTile; pp->useTransposed=!Back;
