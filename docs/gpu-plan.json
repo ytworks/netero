@@ -139,6 +139,10 @@
       "expect": "strict FP32 uses zero Ozaki plans; explicit cuBLASLt Ozaki matches Reference E/F"
     },
     {
+      "id": "tests/gpu/test_native_gpu.py::test_bucket_boundary_oscillation",
+      "expect": "active-edge row buckets match Reference across all boundaries with zero host syncs and zero recaptures"
+    },
+    {
       "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-single]",
       "expect": "checkpoint restore and replay boundary at 1024"
     },

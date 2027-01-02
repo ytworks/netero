@@ -756,3 +756,60 @@ def test_ozaki_advisory(monkeypatch, record_property):
                force_rmse_ev_A=float(np.sqrt(np.mean(delta**2))),
                force_max_ev_A=float(np.max(np.abs(delta))))
     record_property("ozaki_advisory", json.dumps(row))
+
+
+def test_bucket_boundary_oscillation():
+    env = _approved()
+    np = env.np
+    # 27-atom cluster (capacity=702, rows=704 -> buckets 512,576,640,704).
+    grid = np.array([(i % 3, (i // 3) % 3, i // 9) for i in range(27)], dtype=float)
+    jitter = np.random.default_rng(123).uniform(-0.001, 0.001, size=grid.shape)
+    frames = [
+        grid * 0.27 + jitter,  # ~370 edges -> bucket 512
+        grid * 0.25 + jitter,  # ~514 edges -> bucket 576
+        grid * 0.23 + jitter,  # ~610 edges -> bucket 640
+        grid * 0.195 + jitter, # ~694 edges -> bucket 704
+        grid * 0.27 + jitter,  # back to bucket 512
+        grid * 1.00 + jitter,  # 0 edges -> bucket 512
+        grid * 0.23 + jitter,  # back to bucket 640
+    ]
+    top = env.app.Topology()
+    res = top.addResidue("ML", top.addChain())
+    for i in range(27):
+        top.addAtom(f"C{i}", env.app.Element.getByAtomicNumber(6), res)
+    sys_obj = env.potential.createSystem(top, task="omol", charge=0, spin=1, graph=True,
+                                         backend="cublaslt", math_mode="fp32", forceGroup=5)
+    force, = (env.force.cast(f) for f in sys_obj.getForces() if env.force.isinstance(f))
+    case = SimpleNamespace(top=top, system=sys_obj, force=force, x=frames[0])
+    cpu = _context(env, case, reference=True)
+    ctx = _context(env, case)
+    diag = _diagnostics(force, ctx)
+    assert "row_buckets=512,576,640,704" in diag["gemm_plan"]
+
+    # First verify E/F parity across every bucket boundary (including 0 edges).
+    seen_edges = []
+    for x in frames:
+        cpu.setPositions(x)
+        ctx.setPositions(x)
+        ref = _values(env, cpu)
+        act = _values(env, ctx)
+        _check(env, ref, act, atoms=27)
+        seen_edges.append(force.getActiveEdgeCount(ctx))
+    assert any(0 < e <= 512 for e in seen_edges)
+    assert any(512 < e <= 576 for e in seen_edges)
+    assert any(576 < e <= 640 for e in seen_edges)
+    assert any(e > 640 for e in seen_edges)
+    assert any(e == 0 for e in seen_edges)
+
+    # Now verify steady force-only oscillation causes zero host syncs and zero recaptures.
+    ctx.setPositions(frames[0])
+    ctx.getState(getForces=True)  # capture force-only graph
+    syncs0 = force.getHostSyncCount(ctx)
+    recap0 = force.getGraphRecaptureCount(ctx)
+    replays0 = force.getGraphReplayCount(ctx)
+    for x in frames:
+        ctx.setPositions(x)
+        ctx.getState(getForces=True)
+    assert force.getHostSyncCount(ctx) == syncs0
+    assert force.getGraphRecaptureCount(ctx) == recap0
+    assert force.getGraphReplayCount(ctx) == replays0 + len(frames)
