@@ -522,8 +522,9 @@ struct Dense {
                         float bestPredMs=1e30f;
                         int bestSk=1,bestTile=0; bool foundPred=false;
                         for (int tileKind:{0,1,2}) {
-                            if (tileKind==2 && n>768) continue;
-                            for (int sk:{1,2,4,6,8}) {
+                            if (tileKind==2 && n>512) continue;
+                            for (int sk:{1,2,3,4,6,8,12}) {
+                                if (sk==12 && n>256) continue;
                                 if (sk>kTotal) continue;
                                 if (sk>1 && (!ws || size_t(sk)*m*n*sizeof(float)>workspaceBytes)) continue;
                                 launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);

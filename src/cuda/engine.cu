@@ -389,7 +389,7 @@ struct GpuEngine::Impl {
         if (warm) return;
         if constexpr (std::is_same_v<F,Segments>) {
             if (f.b.c%4==0 && f.b.L<=4) {
-                dim3 grid(n,segChunkCount(f.b.L),((f.b.c>>2)+31)/32);
+                dim3 grid(n,segChunkCount(f.b.L,f.radial!=nullptr),((f.b.c>>2)+31)/32);
                 auto launchSeg=[&](auto hasRad,auto isInit,auto ovw) {
                     segmentsFast<hasRad.value,isInit.value,ovw.value><<<grid,256,0,launch>>>(
                         n,f.b,f.x,f.radial,f.radBias,f.baseIn,f.out,f.cutoff);
@@ -598,9 +598,10 @@ struct GpuEngine::Impl {
         auto& s=*storage;
         int rows=b.rows,S=int(params->layers.size())+1,C=params->C,B=params->B;
         Matrix firstBasis{radW1Basis,nullptr,B,S*C};
+        const int* actM=&window.p->count;
         if (warm) {
             dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radUPacked,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,true,0);
-            dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,true,0);
+            dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,true,0,actM);
             return;
         }
         batchedNormalizeL0Fast<true,false><<<dim3((rows+3)/4,S),128,0,launch>>>(
@@ -608,7 +609,7 @@ struct GpuEngine::Impl {
         dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radUPacked,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,false,0);
         batchedNormalizeL0Fast<true,true><<<dim3((rows+3)/4,S),128,0,launch>>>(
             rows,C,S,s.radA,radB1,radN0G,radN0B,s.radU,s.radUPacked);
-        dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,false,0);
+        dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,false,0,actM);
         featureGradFast<<<rows,128,0,launch>>>(b,B,s.actFeatures,dfBuf);
         map(m.n,1,PairForce{b,f});
     }
@@ -638,8 +639,13 @@ struct GpuEngine::Impl {
                 const float* wNN=back?a.w:dense.findTransposedWeight(a.w,outN,inK,1);
                 if (wNN) {
                     dim3 grid(outN>>5,(rows+15)>>4);
-                    smallLinearFast<0><<<grid,dim3(8,16),0,launch>>>(
-                        rows,outN,inK,inK,x,wNN,back?nullptr:a.bias,nullptr,nullptr,y);
+                    if (rows<=32 && inK>=256 && (inK%128)==0) {
+                        smallLinearSplitK4Fast<<<grid,dim3(8,16,4),0,launch>>>(
+                            rows,outN,inK,x,wNN,back?nullptr:a.bias,y);
+                    } else {
+                        smallLinearFast<0><<<grid,dim3(8,16),0,launch>>>(
+                            rows,outN,inK,inK,x,wNN,back?nullptr:a.bias,nullptr,nullptr,y);
+                    }
                     return;
                 }
             }
@@ -755,8 +761,8 @@ struct GpuEngine::Impl {
         if (canGroup) {
             So3DegMap dmap=makeSo3DegMap(n,L);
             const float* wNN=back?a.w:dense.findTransposedWeight(a.w,a.n,a.k,L+1);
-            if (wNN && dmap.off[L+1]>0 && dmap.off[L+1]<=65535) {
-                dim3 grid(outN>>5,dmap.off[L+1]);
+            if (wNN && dmap.total>0 && dmap.total<=65535) {
+                dim3 grid(outN>>5,dmap.total);
                 if (back) so3GroupedFast<true,false><<<grid,dim3(8,16),0,launch>>>(
                     n,L,dmap,wNN,nullptr,x,y,nullptr,outN,inK);
                 else if (residual) so3GroupedFast<false,true><<<grid,dim3(8,16),0,launch>>>(

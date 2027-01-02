@@ -46,7 +46,8 @@ def stage(name):
                 "transposebatchf32": "gemm", "packfirstbasis": "gemm",
                 "sgemm128x64_nn": "gemm", "sgemm128x32_nn": "gemm",
                 "sgemm64x64_nn": "gemm", "reducesplitkpred": "gemm",
-                "smalllinearfast": "gemm", "headenergydotfast": "gemm"}.get(kernel, "other_uma")
+                "smalllinearfast": "gemm", "smalllinearsplitk4fast": "gemm",
+                "headenergydotfast": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"

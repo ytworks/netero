@@ -21,26 +21,34 @@ __device__ inline float warpDownSum32(float v) {
     return v;
 }
 
-// 8-warp (256-thread) float4 Segments split by (atom, k-chunk of up to 5):
-// 7 chunks/atom for L=4 (189 CTAs, scheduled heaviest-first), 3 chunks/atom for L=2,
-// 17.9 KB smem, 33-50% less radial/plane traffic, and optional fused overwrite/residual-copy.
+// 8-warp (256-thread) float4 Segments split by (atom, k-chunk), heaviest-first:
+// HasRadial=true (bandwidth-bound): cnt<=5 (7 chunks for L=4, 3 for L=2, 17.9 KB smem).
+// HasRadial=false (compute/latency-bound): cnt<=3 (10 chunks for L=4, 4 for L=2, 10.8 KB smem).
 struct SegChunk { uint8_t l, k0, cnt; };
-__device__ __constant__ SegChunk kSegChunks[7] = {
+__device__ __constant__ SegChunk kSegChunks5[7] = {
     {0, 0, 1}, {1, 0, 3}, {2, 0, 5},
     {3, 0, 4}, {3, 4, 3},
     {4, 0, 5}, {4, 5, 4}
 };
-inline int segChunkCount(int L) {
-    return L == 0 ? 1 : L == 1 ? 2 : L == 2 ? 3 : L == 3 ? 5 : 7;
+__device__ __constant__ SegChunk kSegChunks3[10] = {
+    {0, 0, 1}, {1, 0, 3}, {2, 0, 3}, {2, 3, 2},
+    {3, 0, 3}, {3, 3, 3}, {3, 6, 1},
+    {4, 0, 3}, {4, 3, 3}, {4, 6, 3}
+};
+inline int segChunkCount(int L, bool hasRadial) {
+    if (hasRadial) return L == 0 ? 1 : L == 1 ? 2 : L == 2 ? 3 : L == 3 ? 5 : 7;
+    return L == 0 ? 1 : L == 1 ? 2 : L == 2 ? 4 : L == 3 ? 7 : 10;
 }
 
 template<bool HasRadial, bool Initial, bool Overwrite>
 __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
                              const float* radBias, const float* baseIn,
                              float* out, float cutoff) {
+    constexpr int MaxK = HasRadial ? 5 : 3;
     int atom = blockIdx.x;
     if (atom >= n) return;
-    SegChunk sc = kSegChunks[(gridDim.y - 1) - blockIdx.y];
+    int chunkIdx = (gridDim.y - 1) - blockIdx.y;
+    SegChunk sc = HasRadial ? kSegChunks5[chunkIdx] : kSegChunks3[chunkIdx];
     int l = sc.l, k0 = sc.k0, cnt = sc.cnt;
     int c = b.c, c4 = c >> 2;
     int warp = threadIdx.x >> 5;
@@ -56,7 +64,7 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         if constexpr (Overwrite) {
             if (warp == 0 && active) {
                 #pragma unroll
-                for (int dk = 0; dk < 5; ++dk) {
+                for (int dk = 0; dk < MaxK; ++dk) {
                     if (dk < cnt) {
                         size_t pos = basePos + size_t(dk) * c;
                         *reinterpret_cast<float4*>(out + pos) =
@@ -70,9 +78,9 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
     }
 
     int lim = Initial ? 0 : (l < 2 ? l : 2);
-    float4 acc[5];
+    float4 acc[MaxK];
     #pragma unroll
-    for (int dk = 0; dk < 5; ++dk) acc[dk] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int dk = 0; dk < MaxK; ++dk) acc[dk] = make_float4(0.f, 0.f, 0.f, 0.f);
 
     if constexpr (HasRadial) {
         for (int side = 0; side < 2; ++side) {
@@ -90,14 +98,14 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
                     }
                     if (mh == 0) {
                         const Jet* d0 = b.rot(r, l, 0) + k0;
-                        float w[5];
+                        float w[MaxK];
                         #pragma unroll
-                        for (int dk = 0; dk < 5; ++dk) w[dk] = dk < cnt ? d0[dk].v : 0.f;
+                        for (int dk = 0; dk < MaxK; ++dk) w[dk] = dk < cnt ? d0[dk].v : 0.f;
                         if (active) {
                             float4 a0 = *reinterpret_cast<const float4*>(&x.at(r, l, 0, chOff));
                             float4 ar = make_float4(a0.x * rad.x, a0.y * rad.y, a0.z * rad.z, a0.w * rad.w);
                             #pragma unroll
-                            for (int dk = 0; dk < 5; ++dk) {
+                            for (int dk = 0; dk < MaxK; ++dk) {
                                 if (dk < cnt) {
                                     acc[dk].x += ar.x * w[dk]; acc[dk].y += ar.y * w[dk];
                                     acc[dk].z += ar.z * w[dk]; acc[dk].w += ar.w * w[dk];
@@ -107,9 +115,9 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
                     } else {
                         const Jet* dp = b.rot(r, l, mh) + k0;
                         const Jet* dm = b.rot(r, l, -mh) + k0;
-                        float wp[5], wm[5];
+                        float wp[MaxK], wm[MaxK];
                         #pragma unroll
-                        for (int dk = 0; dk < 5; ++dk) {
+                        for (int dk = 0; dk < MaxK; ++dk) {
                             wp[dk] = dk < cnt ? dp[dk].v : 0.f;
                             wm[dk] = dk < cnt ? dm[dk].v : 0.f;
                         }
@@ -119,7 +127,7 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
                             float4 apr = make_float4(ap.x * rad.x, ap.y * rad.y, ap.z * rad.z, ap.w * rad.w);
                             float4 amr = make_float4(am.x * rad.x, am.y * rad.y, am.z * rad.z, am.w * rad.w);
                             #pragma unroll
-                            for (int dk = 0; dk < 5; ++dk) {
+                            for (int dk = 0; dk < MaxK; ++dk) {
                                 if (dk < cnt) {
                                     acc[dk].x += apr.x * wp[dk] + amr.x * wm[dk];
                                     acc[dk].y += apr.y * wp[dk] + amr.y * wm[dk];
@@ -138,45 +146,36 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         for (int p = beg + warp; p < end; p += 8) {
             int r = p;
             float envScale = envelope(b.edge(r).d / cutoff) * (Initial ? 0.2f : 1.f);
-            float4 v[5];
-            #pragma unroll
-            for (int dk = 0; dk < 5; ++dk) v[dk] = make_float4(0.f, 0.f, 0.f, 0.f);
             for (int m = -lim; m <= lim; ++m) {
                 const Jet* dm = b.rot(r, l, m) + k0;
-                float w[5];
+                float w[MaxK];
                 #pragma unroll
-                for (int dk = 0; dk < 5; ++dk) w[dk] = dk < cnt ? dm[dk].v : 0.f;
+                for (int dk = 0; dk < MaxK; ++dk) w[dk] = dk < cnt ? dm[dk].v : 0.f;
                 if (active) {
                     float4 a = *reinterpret_cast<const float4*>(&x.at(r, l, m, ch));
+                    float4 ae = make_float4(a.x * envScale, a.y * envScale, a.z * envScale, a.w * envScale);
                     #pragma unroll
-                    for (int dk = 0; dk < 5; ++dk) {
+                    for (int dk = 0; dk < MaxK; ++dk) {
                         if (dk < cnt) {
-                            v[dk].x += a.x * w[dk]; v[dk].y += a.y * w[dk];
-                            v[dk].z += a.z * w[dk]; v[dk].w += a.w * w[dk];
+                            acc[dk].x += ae.x * w[dk]; acc[dk].y += ae.y * w[dk];
+                            acc[dk].z += ae.z * w[dk]; acc[dk].w += ae.w * w[dk];
                         }
                     }
-                }
-            }
-            #pragma unroll
-            for (int dk = 0; dk < 5; ++dk) {
-                if (dk < cnt) {
-                    acc[dk].x += v[dk].x * envScale; acc[dk].y += v[dk].y * envScale;
-                    acc[dk].z += v[dk].z * envScale; acc[dk].w += v[dk].w * envScale;
                 }
             }
         }
     }
 
-    __shared__ float4 sh[7][5][32];
+    __shared__ float4 sh[7][MaxK][32];
     if (warp > 0) {
         #pragma unroll
-        for (int dk = 0; dk < 5; ++dk)
+        for (int dk = 0; dk < MaxK; ++dk)
             if (dk < cnt) sh[warp - 1][dk][lane] = acc[dk];
     }
     __syncthreads();
     if (warp == 0 && active) {
         #pragma unroll
-        for (int dk = 0; dk < 5; ++dk) {
+        for (int dk = 0; dk < MaxK; ++dk) {
             if (dk < cnt) {
                 float4 s0 = add4(add4(acc[dk], sh[0][dk][lane]), add4(sh[1][dk][lane], sh[2][dk][lane]));
                 float4 s1 = add4(add4(sh[3][dk][lane], sh[4][dk][lane]), add4(sh[5][dk][lane], sh[6][dk][lane]));
@@ -927,16 +926,18 @@ __global__ void so3Fast(int rows, Matrix a, const float* input, float* out,
 
 // Degree-grouped 16 x 32 x 32 cp.async double-buffered NN SO(3) linear kernel.
 // Packs all 2l+1 harmonics of degree l into M_l = rows * (2l+1) contiguous rows,
-// sharing W_l across harmonics with 0 bank conflicts, LDS.128, and 1 wave on 188 SMs.
+// sharing W_l across harmonics with 0 bank conflicts, 0 stack frame, LDS.128, and 1 wave on 188 SMs.
 struct So3DegMap {
-    int off[6];
+    int o1, o2, o3, o4, total;
 };
 inline So3DegMap makeSo3DegMap(int rows, int L) {
-    So3DegMap m{};
-    m.off[0] = 0;
-    for (int l = 0; l <= L; ++l)
-        m.off[l + 1] = m.off[l] + (rows * (2 * l + 1) + 15) / 16;
-    return m;
+    int c0 = (rows * 1 + 15) / 16;
+    int c1 = L >= 1 ? (rows * 3 + 15) / 16 : 0;
+    int c2 = L >= 2 ? (rows * 5 + 15) / 16 : 0;
+    int c3 = L >= 3 ? (rows * 7 + 15) / 16 : 0;
+    int c4 = L >= 4 ? (rows * 9 + 15) / 16 : 0;
+    int o1 = c0, o2 = o1 + c1, o3 = o2 + c2, o4 = o3 + c3, tot = o4 + c4;
+    return {o1, o2, o3, o4, tot};
 }
 
 template<bool Back, bool AddRes = false>
@@ -948,14 +949,15 @@ __global__ void so3GroupedFast(int rows, int L, So3DegMap map,
                                const float* __restrict__ residual,
                                int n, int k) {
     int mTile = blockIdx.y;
-    int l = 0;
-    #pragma unroll
-    for (int d = 1; d <= 4; ++d)
-        if (d <= L && mTile >= map.off[d]) l = d;
+    int l = 0, baseTile = 0;
+    if (L >= 4 && mTile >= map.o4) { l = 4; baseTile = map.o4; }
+    else if (L >= 3 && mTile >= map.o3) { l = 3; baseTile = map.o3; }
+    else if (L >= 2 && mTile >= map.o2) { l = 2; baseTile = map.o2; }
+    else if (L >= 1 && mTile >= map.o1) { l = 1; baseTile = map.o1; }
     int tx = threadIdx.x, ty = threadIdx.y;
     int S = 2 * l + 1;
     int H = (L + 1) * (L + 1);
-    int localRow = (mTile - map.off[l]) * 16 + ty;
+    int localRow = (mTile - baseTile) * 16 + ty;
     bool rowValid = localRow < rows * S;
     int r = rowValid ? (localRow / S) : 0;
     int h = rowValid ? (l * l + (localRow - r * S)) : 0;
@@ -1101,6 +1103,71 @@ __global__ void smallLinearFast(int rows, int n, int k, int inStride,
                             v.z * siluGrad(p.z), v.w * siluGrad(p.w));
         }
         *reinterpret_cast<float4*>(out + outRowOff + col) = v;
+    }
+}
+
+// 4-way in-block K-split 16 x 32 x 32 NN GEMM for small-M, large-K projections
+// (block.scalar backward: M=27, K=512 or 256, N=128). 512 threads, 27.6 KB static smem,
+// deterministic shared-memory tree reduction, 0 workspace, 1 launch.
+__global__ void smallLinearSplitK4Fast(int rows, int n, int k,
+                                       const float* __restrict__ input,
+                                       const float* __restrict__ wNN,
+                                       const float* __restrict__ bias,
+                                       float* __restrict__ out) {
+    int tx = threadIdx.x, ty = threadIdx.y, ks = threadIdx.z;
+    int r = (blockIdx.y << 4) + ty;
+    bool rowValid = r < rows;
+    int col = (blockIdx.x << 5) + (tx << 2);
+    size_t inRowOff = size_t(r) * k;
+    size_t outRowOff = size_t(r) * n;
+
+    __shared__ __align__(16) float xs[4][16][36];
+    __shared__ __align__(16) float ws[4][32][36];
+    if (!rowValid)
+        *reinterpret_cast<float4*>(&xs[ks][ty][tx << 2]) = make_float4(0.f, 0.f, 0.f, 0.f);
+
+    int tilesPerSlice = k >> 7;
+    int tBeg = ks * tilesPerSlice;
+    int tEnd = tBeg + tilesPerSlice;
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int t = tBeg; t < tEnd; ++t) {
+        int kb = t << 5;
+        if (rowValid) {
+            uint32_t dstX = __cvta_generic_to_shared(&xs[ks][ty][tx << 2]);
+            const float* srcX = input + inRowOff + kb + (tx << 2);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstX), "l"(srcX));
+        }
+        uint32_t dstW0 = __cvta_generic_to_shared(&ws[ks][ty][tx << 2]);
+        uint32_t dstW1 = __cvta_generic_to_shared(&ws[ks][ty + 16][tx << 2]);
+        const float* srcW0 = wNN + size_t(kb + ty) * n + col;
+        const float* srcW1 = wNN + size_t(kb + ty + 16) * n + col;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstW0), "l"(srcW0));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstW1), "l"(srcW1));
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        #pragma unroll
+        for (int z = 0; z < 32; ++z) {
+            float xv = xs[ks][ty][z];
+            float4 wv = *reinterpret_cast<const float4*>(&ws[ks][z][tx << 2]);
+            acc0 += xv * wv.x;
+            acc1 += xv * wv.y;
+            acc2 += xv * wv.z;
+            acc3 += xv * wv.w;
+        }
+        __syncthreads();
+    }
+    *reinterpret_cast<float4*>(&xs[ks][ty][tx << 2]) = make_float4(acc0, acc1, acc2, acc3);
+    __syncthreads();
+    if (ks == 0 && rowValid) {
+        float4 v0 = *reinterpret_cast<const float4*>(&xs[0][ty][tx << 2]);
+        float4 v1 = *reinterpret_cast<const float4*>(&xs[1][ty][tx << 2]);
+        float4 v2 = *reinterpret_cast<const float4*>(&xs[2][ty][tx << 2]);
+        float4 v3 = *reinterpret_cast<const float4*>(&xs[3][ty][tx << 2]);
+        float4 sum = add4(add4(v0, v1), add4(v2, v3));
+        if (bias) sum = add4(sum, *reinterpret_cast<const float4*>(bias + col));
+        *reinterpret_cast<float4*>(out + outRowOff + col) = sum;
     }
 }
 

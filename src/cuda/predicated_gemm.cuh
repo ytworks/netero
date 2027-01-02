@@ -523,12 +523,16 @@ inline void launchPredSgemm(const float* input, const float* wt, float* dest,
         int blocks = int((total4 + 255) >> 8);
         if (splitK == 2)
             reduceSplitKPred<2><<<blocks, 256, 0, stream>>>(outBuf, dest, bias, m, n, activeM, tuneM);
+        else if (splitK == 3)
+            reduceSplitKPred<3><<<blocks, 256, 0, stream>>>(outBuf, dest, bias, m, n, activeM, tuneM);
         else if (splitK == 4)
             reduceSplitKPred<4><<<blocks, 256, 0, stream>>>(outBuf, dest, bias, m, n, activeM, tuneM);
         else if (splitK == 6)
             reduceSplitKPred<6><<<blocks, 256, 0, stream>>>(outBuf, dest, bias, m, n, activeM, tuneM);
-        else
+        else if (splitK == 8)
             reduceSplitKPred<8><<<blocks, 256, 0, stream>>>(outBuf, dest, bias, m, n, activeM, tuneM);
+        else
+            reduceSplitKPred<12><<<blocks, 256, 0, stream>>>(outBuf, dest, bias, m, n, activeM, tuneM);
     }
 }
 
