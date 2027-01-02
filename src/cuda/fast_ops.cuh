@@ -21,17 +21,17 @@ __device__ inline float warpDownSum32(float v) {
     return v;
 }
 
-// 8-warp (256-thread) float4 Segments split by (atom, k-chunk of up to 3):
-// 10 chunks/atom for L=4 (270 CTAs), 10.5 KB smem, 3x less L2 traffic than 1-h/CTA,
-// and optional fused overwrite/residual-copy (eliminates memset/memcpy launches).
+// 8-warp (256-thread) float4 Segments split by (atom, k-chunk of up to 5):
+// 7 chunks/atom for L=4 (189 CTAs, scheduled heaviest-first), 3 chunks/atom for L=2,
+// 17.9 KB smem, 33-50% less radial/plane traffic, and optional fused overwrite/residual-copy.
 struct SegChunk { uint8_t l, k0, cnt; };
-__device__ __constant__ SegChunk kSegChunks[10] = {
-    {0, 0, 1}, {1, 0, 3}, {2, 0, 3}, {2, 3, 2},
-    {3, 0, 3}, {3, 3, 3}, {3, 6, 1},
-    {4, 0, 3}, {4, 3, 3}, {4, 6, 3}
+__device__ __constant__ SegChunk kSegChunks[7] = {
+    {0, 0, 1}, {1, 0, 3}, {2, 0, 5},
+    {3, 0, 4}, {3, 4, 3},
+    {4, 0, 5}, {4, 5, 4}
 };
 inline int segChunkCount(int L) {
-    return L == 0 ? 1 : L == 1 ? 2 : L == 2 ? 4 : L == 3 ? 7 : 10;
+    return L == 0 ? 1 : L == 1 ? 2 : L == 2 ? 3 : L == 3 ? 5 : 7;
 }
 
 template<bool HasRadial, bool Initial, bool Overwrite>
@@ -40,7 +40,7 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
                              float* out, float cutoff) {
     int atom = blockIdx.x;
     if (atom >= n) return;
-    SegChunk sc = kSegChunks[blockIdx.y];
+    SegChunk sc = kSegChunks[(gridDim.y - 1) - blockIdx.y];
     int l = sc.l, k0 = sc.k0, cnt = sc.cnt;
     int c = b.c, c4 = c >> 2;
     int warp = threadIdx.x >> 5;
@@ -56,7 +56,7 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         if constexpr (Overwrite) {
             if (warp == 0 && active) {
                 #pragma unroll
-                for (int dk = 0; dk < 3; ++dk) {
+                for (int dk = 0; dk < 5; ++dk) {
                     if (dk < cnt) {
                         size_t pos = basePos + size_t(dk) * c;
                         *reinterpret_cast<float4*>(out + pos) =
@@ -70,9 +70,9 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
     }
 
     int lim = Initial ? 0 : (l < 2 ? l : 2);
-    float4 acc0 = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 acc1 = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 acc2 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 acc[5];
+    #pragma unroll
+    for (int dk = 0; dk < 5; ++dk) acc[dk] = make_float4(0.f, 0.f, 0.f, 0.f);
 
     if constexpr (HasRadial) {
         for (int side = 0; side < 2; ++side) {
@@ -90,36 +90,42 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
                     }
                     if (mh == 0) {
                         const Jet* d0 = b.rot(r, l, 0) + k0;
-                        float w0 = d0[0].v;
-                        float w1 = cnt > 1 ? d0[1].v : 0.f;
-                        float w2 = cnt > 2 ? d0[2].v : 0.f;
+                        float w[5];
+                        #pragma unroll
+                        for (int dk = 0; dk < 5; ++dk) w[dk] = dk < cnt ? d0[dk].v : 0.f;
                         if (active) {
                             float4 a0 = *reinterpret_cast<const float4*>(&x.at(r, l, 0, chOff));
                             float4 ar = make_float4(a0.x * rad.x, a0.y * rad.y, a0.z * rad.z, a0.w * rad.w);
-                            acc0.x += ar.x * w0; acc0.y += ar.y * w0; acc0.z += ar.z * w0; acc0.w += ar.w * w0;
-                            if (cnt > 1) { acc1.x += ar.x * w1; acc1.y += ar.y * w1; acc1.z += ar.z * w1; acc1.w += ar.w * w1; }
-                            if (cnt > 2) { acc2.x += ar.x * w2; acc2.y += ar.y * w2; acc2.z += ar.z * w2; acc2.w += ar.w * w2; }
+                            #pragma unroll
+                            for (int dk = 0; dk < 5; ++dk) {
+                                if (dk < cnt) {
+                                    acc[dk].x += ar.x * w[dk]; acc[dk].y += ar.y * w[dk];
+                                    acc[dk].z += ar.z * w[dk]; acc[dk].w += ar.w * w[dk];
+                                }
+                            }
                         }
                     } else {
                         const Jet* dp = b.rot(r, l, mh) + k0;
                         const Jet* dm = b.rot(r, l, -mh) + k0;
-                        float wp0 = dp[0].v, wm0 = dm[0].v;
-                        float wp1 = cnt > 1 ? dp[1].v : 0.f, wm1 = cnt > 1 ? dm[1].v : 0.f;
-                        float wp2 = cnt > 2 ? dp[2].v : 0.f, wm2 = cnt > 2 ? dm[2].v : 0.f;
+                        float wp[5], wm[5];
+                        #pragma unroll
+                        for (int dk = 0; dk < 5; ++dk) {
+                            wp[dk] = dk < cnt ? dp[dk].v : 0.f;
+                            wm[dk] = dk < cnt ? dm[dk].v : 0.f;
+                        }
                         if (active) {
                             float4 ap = *reinterpret_cast<const float4*>(&x.at(r, l, mh, chOff));
                             float4 am = *reinterpret_cast<const float4*>(&x.at(r, l, -mh, chOff));
                             float4 apr = make_float4(ap.x * rad.x, ap.y * rad.y, ap.z * rad.z, ap.w * rad.w);
                             float4 amr = make_float4(am.x * rad.x, am.y * rad.y, am.z * rad.z, am.w * rad.w);
-                            acc0.x += apr.x * wp0 + amr.x * wm0; acc0.y += apr.y * wp0 + amr.y * wm0;
-                            acc0.z += apr.z * wp0 + amr.z * wm0; acc0.w += apr.w * wp0 + amr.w * wm0;
-                            if (cnt > 1) {
-                                acc1.x += apr.x * wp1 + amr.x * wm1; acc1.y += apr.y * wp1 + amr.y * wm1;
-                                acc1.z += apr.z * wp1 + amr.z * wm1; acc1.w += apr.w * wp1 + amr.w * wm1;
-                            }
-                            if (cnt > 2) {
-                                acc2.x += apr.x * wp2 + amr.x * wm2; acc2.y += apr.y * wp2 + amr.y * wm2;
-                                acc2.z += apr.z * wp2 + amr.z * wm2; acc2.w += apr.w * wp2 + amr.w * wm2;
+                            #pragma unroll
+                            for (int dk = 0; dk < 5; ++dk) {
+                                if (dk < cnt) {
+                                    acc[dk].x += apr.x * wp[dk] + amr.x * wm[dk];
+                                    acc[dk].y += apr.y * wp[dk] + amr.y * wm[dk];
+                                    acc[dk].z += apr.z * wp[dk] + amr.z * wm[dk];
+                                    acc[dk].w += apr.w * wp[dk] + amr.w * wm[dk];
+                                }
                             }
                         }
                     }
@@ -132,38 +138,47 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         for (int p = beg + warp; p < end; p += 8) {
             int r = p;
             float envScale = envelope(b.edge(r).d / cutoff) * (Initial ? 0.2f : 1.f);
-            float4 v0 = make_float4(0,0,0,0), v1 = make_float4(0,0,0,0), v2 = make_float4(0,0,0,0);
+            float4 v[5];
+            #pragma unroll
+            for (int dk = 0; dk < 5; ++dk) v[dk] = make_float4(0.f, 0.f, 0.f, 0.f);
             for (int m = -lim; m <= lim; ++m) {
                 const Jet* dm = b.rot(r, l, m) + k0;
-                float w0 = dm[0].v;
-                float w1 = cnt > 1 ? dm[1].v : 0.f;
-                float w2 = cnt > 2 ? dm[2].v : 0.f;
+                float w[5];
+                #pragma unroll
+                for (int dk = 0; dk < 5; ++dk) w[dk] = dk < cnt ? dm[dk].v : 0.f;
                 if (active) {
                     float4 a = *reinterpret_cast<const float4*>(&x.at(r, l, m, ch));
-                    v0.x += a.x * w0; v0.y += a.y * w0; v0.z += a.z * w0; v0.w += a.w * w0;
-                    if (cnt > 1) { v1.x += a.x * w1; v1.y += a.y * w1; v1.z += a.z * w1; v1.w += a.w * w1; }
-                    if (cnt > 2) { v2.x += a.x * w2; v2.y += a.y * w2; v2.z += a.z * w2; v2.w += a.w * w2; }
+                    #pragma unroll
+                    for (int dk = 0; dk < 5; ++dk) {
+                        if (dk < cnt) {
+                            v[dk].x += a.x * w[dk]; v[dk].y += a.y * w[dk];
+                            v[dk].z += a.z * w[dk]; v[dk].w += a.w * w[dk];
+                        }
+                    }
                 }
             }
-            acc0.x += v0.x * envScale; acc0.y += v0.y * envScale; acc0.z += v0.z * envScale; acc0.w += v0.w * envScale;
-            if (cnt > 1) { acc1.x += v1.x * envScale; acc1.y += v1.y * envScale; acc1.z += v1.z * envScale; acc1.w += v1.w * envScale; }
-            if (cnt > 2) { acc2.x += v2.x * envScale; acc2.y += v2.y * envScale; acc2.z += v2.z * envScale; acc2.w += v2.w * envScale; }
+            #pragma unroll
+            for (int dk = 0; dk < 5; ++dk) {
+                if (dk < cnt) {
+                    acc[dk].x += v[dk].x * envScale; acc[dk].y += v[dk].y * envScale;
+                    acc[dk].z += v[dk].z * envScale; acc[dk].w += v[dk].w * envScale;
+                }
+            }
         }
     }
 
-    __shared__ float4 sh[7][3][32];
+    __shared__ float4 sh[7][5][32];
     if (warp > 0) {
-        sh[warp - 1][0][lane] = acc0;
-        if (cnt > 1) sh[warp - 1][1][lane] = acc1;
-        if (cnt > 2) sh[warp - 1][2][lane] = acc2;
+        #pragma unroll
+        for (int dk = 0; dk < 5; ++dk)
+            if (dk < cnt) sh[warp - 1][dk][lane] = acc[dk];
     }
     __syncthreads();
     if (warp == 0 && active) {
-        float4 accs[3] = {acc0, acc1, acc2};
         #pragma unroll
-        for (int dk = 0; dk < 3; ++dk) {
+        for (int dk = 0; dk < 5; ++dk) {
             if (dk < cnt) {
-                float4 s0 = add4(add4(accs[dk], sh[0][dk][lane]), add4(sh[1][dk][lane], sh[2][dk][lane]));
+                float4 s0 = add4(add4(acc[dk], sh[0][dk][lane]), add4(sh[1][dk][lane], sh[2][dk][lane]));
                 float4 s1 = add4(add4(sh[3][dk][lane], sh[4][dk][lane]), add4(sh[5][dk][lane], sh[6][dk][lane]));
                 float4 sum = add4(s0, s1);
                 size_t pos = basePos + size_t(dk) * c;
@@ -908,6 +923,306 @@ __global__ void so3Fast(int rows, Matrix a, const float* input, float* out,
             }
         }
     }
+}
+
+// Degree-grouped 16 x 32 x 32 cp.async double-buffered NN SO(3) linear kernel.
+// Packs all 2l+1 harmonics of degree l into M_l = rows * (2l+1) contiguous rows,
+// sharing W_l across harmonics with 0 bank conflicts, LDS.128, and 1 wave on 188 SMs.
+struct So3DegMap {
+    int off[6];
+};
+inline So3DegMap makeSo3DegMap(int rows, int L) {
+    So3DegMap m{};
+    m.off[0] = 0;
+    for (int l = 0; l <= L; ++l)
+        m.off[l + 1] = m.off[l] + (rows * (2 * l + 1) + 15) / 16;
+    return m;
+}
+
+template<bool Back, bool AddRes = false>
+__global__ void so3GroupedFast(int rows, int L, So3DegMap map,
+                               const float* __restrict__ wNN,
+                               const float* __restrict__ bias,
+                               const float* __restrict__ input,
+                               float* __restrict__ out,
+                               const float* __restrict__ residual,
+                               int n, int k) {
+    int mTile = blockIdx.y;
+    int l = 0;
+    #pragma unroll
+    for (int d = 1; d <= 4; ++d)
+        if (d <= L && mTile >= map.off[d]) l = d;
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int S = 2 * l + 1;
+    int H = (L + 1) * (L + 1);
+    int localRow = (mTile - map.off[l]) * 16 + ty;
+    bool rowValid = localRow < rows * S;
+    int r = rowValid ? (localRow / S) : 0;
+    int h = rowValid ? (l * l + (localRow - r * S)) : 0;
+    size_t inRowOff = (size_t(r) * H + h) * k;
+    size_t outRowOff = (size_t(r) * H + h) * n;
+    int col = (blockIdx.x << 5) + (tx << 2);
+    const float* wBase = wNN + size_t(l) * k * n;
+
+    __shared__ __align__(16) float xs[2][16][36];
+    __shared__ __align__(16) float ws[2][32][36];
+    if (!rowValid) {
+        *reinterpret_cast<float4*>(&xs[0][ty][tx << 2]) = make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4*>(&xs[1][ty][tx << 2]) = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+
+    auto issue = [&](int st, int t) {
+        int kb = t << 5;
+        if (rowValid) {
+            uint32_t dstX = __cvta_generic_to_shared(&xs[st][ty][tx << 2]);
+            const float* srcX = input + inRowOff + kb + (tx << 2);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstX), "l"(srcX));
+        }
+        uint32_t dstW0 = __cvta_generic_to_shared(&ws[st][ty][tx << 2]);
+        uint32_t dstW1 = __cvta_generic_to_shared(&ws[st][ty + 16][tx << 2]);
+        const float* srcW0 = wBase + size_t(kb + ty) * n + col;
+        const float* srcW1 = wBase + size_t(kb + ty + 16) * n + col;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstW0), "l"(srcW0));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstW1), "l"(srcW1));
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    int nTiles = k >> 5;
+    issue(0, 0);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int t = 0; t < nTiles; ++t) {
+        int st = t & 1;
+        if (t + 1 < nTiles) issue(st ^ 1, t + 1);
+        #pragma unroll
+        for (int z = 0; z < 32; ++z) {
+            float xv = xs[st][ty][z];
+            float4 wv = *reinterpret_cast<const float4*>(&ws[st][z][tx << 2]);
+            acc0 += xv * wv.x;
+            acc1 += xv * wv.y;
+            acc2 += xv * wv.z;
+            acc3 += xv * wv.w;
+        }
+        if (t + 1 < nTiles) {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+            __syncthreads();
+        }
+    }
+
+    if (rowValid) {
+        float4 outv = make_float4(acc0, acc1, acc2, acc3);
+        if constexpr (!Back) {
+            if (l == 0 && bias) outv = add4(outv, *reinterpret_cast<const float4*>(bias + col));
+            if constexpr (AddRes) outv = add4(outv, *reinterpret_cast<const float4*>(residual + outRowOff + col));
+        }
+        *reinterpret_cast<float4*>(out + outRowOff + col) = outv;
+    }
+}
+
+// Fast 16 x 32 x 32 cp.async double-buffered NN GEMM for small-M node projections
+// (block.scalar, head[0..1]). Supports strided input (fusing Scalar extract) and
+// fused SiLU forward / backward epilogues.
+// ActMode: 0 = plain (+bias), 1 = SiLU (+save preOut), 2 = multiply by siluGrad(preIn).
+template<int ActMode>
+__global__ void smallLinearFast(int rows, int n, int k, int inStride,
+                                const float* __restrict__ input,
+                                const float* __restrict__ wNN,
+                                const float* __restrict__ bias,
+                                const float* __restrict__ preIn,
+                                float* __restrict__ preOut,
+                                float* __restrict__ out) {
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int r = (blockIdx.y << 4) + ty;
+    bool rowValid = r < rows;
+    int col = (blockIdx.x << 5) + (tx << 2);
+    size_t inRowOff = size_t(r) * inStride;
+    size_t outRowOff = size_t(r) * n;
+
+    __shared__ __align__(16) float xs[2][16][36];
+    __shared__ __align__(16) float ws[2][32][36];
+    if (!rowValid) {
+        *reinterpret_cast<float4*>(&xs[0][ty][tx << 2]) = make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4*>(&xs[1][ty][tx << 2]) = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+
+    auto issue = [&](int st, int t) {
+        int kb = t << 5;
+        if (rowValid) {
+            uint32_t dstX = __cvta_generic_to_shared(&xs[st][ty][tx << 2]);
+            const float* srcX = input + inRowOff + kb + (tx << 2);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstX), "l"(srcX));
+        }
+        uint32_t dstW0 = __cvta_generic_to_shared(&ws[st][ty][tx << 2]);
+        uint32_t dstW1 = __cvta_generic_to_shared(&ws[st][ty + 16][tx << 2]);
+        const float* srcW0 = wNN + size_t(kb + ty) * n + col;
+        const float* srcW1 = wNN + size_t(kb + ty + 16) * n + col;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstW0), "l"(srcW0));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dstW1), "l"(srcW1));
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    int nTiles = k >> 5;
+    issue(0, 0);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int t = 0; t < nTiles; ++t) {
+        int st = t & 1;
+        if (t + 1 < nTiles) issue(st ^ 1, t + 1);
+        #pragma unroll
+        for (int z = 0; z < 32; ++z) {
+            float xv = xs[st][ty][z];
+            float4 wv = *reinterpret_cast<const float4*>(&ws[st][z][tx << 2]);
+            acc0 += xv * wv.x;
+            acc1 += xv * wv.y;
+            acc2 += xv * wv.z;
+            acc3 += xv * wv.w;
+        }
+        if (t + 1 < nTiles) {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+            __syncthreads();
+        }
+    }
+
+    if (rowValid) {
+        float4 v = make_float4(acc0, acc1, acc2, acc3);
+        if constexpr (ActMode != 2) {
+            if (bias) v = add4(v, *reinterpret_cast<const float4*>(bias + col));
+        }
+        if constexpr (ActMode == 1) {
+            if (preOut) *reinterpret_cast<float4*>(preOut + outRowOff + col) = v;
+            v = make_float4(silu(v.x), silu(v.y), silu(v.z), silu(v.w));
+        } else if constexpr (ActMode == 2) {
+            float4 p = *reinterpret_cast<const float4*>(preIn + outRowOff + col);
+            v = make_float4(v.x * siluGrad(p.x), v.y * siluGrad(p.y),
+                            v.z * siluGrad(p.z), v.w * siluGrad(p.w));
+        }
+        *reinterpret_cast<float4*>(out + outRowOff + col) = v;
+    }
+}
+
+// Single-warp-per-atom dot product for head[2] energy projection (c == 128).
+__global__ void headEnergyDotFast(int n, int c, const float* __restrict__ x,
+                                  const float* __restrict__ w, const float* __restrict__ bias,
+                                  float* __restrict__ out) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= n) return;
+    int c4 = c >> 2;
+    float acc = 0.f;
+    if (lane < c4) {
+        float4 xv = reinterpret_cast<const float4*>(x + size_t(r) * c)[lane];
+        float4 wv = reinterpret_cast<const float4*>(w)[lane];
+        acc = xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+    }
+    acc = warpDownSum32(acc);
+    if (lane == 0) out[r] = acc + (bias ? bias[0] : 0.f);
+}
+
+// Fused Seed + head[2] backward + SiLU backward: out[r, j] = scale * w2[j] * siluGrad(gates[r, j]).
+__global__ void headBackSeedActFast(int n, int c, float scale, const float* __restrict__ w2,
+                                    const float* __restrict__ gates, float* __restrict__ out) {
+    int c4 = c >> 2;
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(n) * c4) return;
+    int ch4 = int(idx % c4);
+    float4 wv = reinterpret_cast<const float4*>(w2)[ch4];
+    float4 gv = reinterpret_cast<const float4*>(gates)[idx];
+    reinterpret_cast<float4*>(out)[idx] = make_float4(
+        (scale * wv.x) * siluGrad(gv.x),
+        (scale * wv.y) * siluGrad(gv.y),
+        (scale * wv.z) * siluGrad(gv.z),
+        (scale * wv.w) * siluGrad(gv.w));
+}
+
+// Register-cached head RMSNorm backward where dy is non-zero only on l == 0 (dy0[n, 128]).
+// Eliminates cudaMemsetAsync(a.delta) + Scalar scatter + reading 96% zero delta entries.
+template<int Ldeg>
+__global__ void normalizeLHeadBackFast(Norm weights, const float* __restrict__ x,
+                                       const float* __restrict__ dy0, float* __restrict__ y) {
+    constexpr int H = (Ldeg + 1) * (Ldeg + 1);
+    constexpr int w4 = H * 32;
+    constexpr int MaxV = (w4 + 255) / 256;
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    size_t base = size_t(row) * H * 128;
+    const float4* x4 = reinterpret_cast<const float4*>(x + base);
+    float4* y4 = reinterpret_cast<float4*>(y + base);
+    const float4* gamma4 = reinterpret_cast<const float4*>(weights.gamma);
+
+    float4 xv[MaxV];
+    #pragma unroll
+    for (int p = 0; p < MaxV; ++p) {
+        int idx = tid + p * 256;
+        xv[p] = idx < w4 ? x4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if (warp == 0) {
+        float mean = warpSum32(xv[0].x + xv[0].y + xv[0].z + xv[0].w) * (1.f / 128.f);
+        xv[0] = make_float4(xv[0].x - mean, xv[0].y - mean, xv[0].z - mean, xv[0].w - mean);
+    }
+    float sq = 0.f;
+    #pragma unroll
+    for (int p = 0; p < MaxV; ++p) {
+        int idx = tid + p * 256;
+        if (idx < w4) {
+            int l = degree(idx >> 5);
+            float4 u = xv[p];
+            sq += (u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w) / float(2 * l + 1);
+        }
+    }
+    sq = warpDownSum32(sq);
+    __shared__ float shSq[8], shP, shA;
+    if (lane == 0) shSq[warp] = sq;
+    __syncthreads();
+    float totSq = (shSq[0] + shSq[1]) + (shSq[2] + shSq[3]) + (shSq[4] + shSq[5]) + (shSq[6] + shSq[7]);
+    float inv = 1.f / sqrtf(1.e-5f + totSq / float((Ldeg + 1) * 128));
+
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (warp == 0) {
+        float4 d = reinterpret_cast<const float4*>(dy0 + size_t(row) * 128)[lane];
+        float4 g = gamma4[lane];
+        a0 = make_float4(d.x * g.x, d.y * g.y, d.z * g.z, d.w * g.w);
+        float psum = warpDownSum32(a0.x * xv[0].x + a0.y * xv[0].y + a0.z * xv[0].z + a0.w * xv[0].w);
+        float asum = warpDownSum32(a0.x + a0.y + a0.z + a0.w);
+        if (lane == 0) {
+            shP = psum * inv * inv / float((Ldeg + 1) * 128);
+            shA = asum * (1.f / 128.f);
+        }
+    }
+    __syncthreads();
+    float proj = shP;
+    float avg = shA;
+    #pragma unroll
+    for (int p = 0; p < MaxV; ++p) {
+        int idx = tid + p * 256;
+        if (idx < w4) {
+            int h = idx >> 5;
+            int l = degree(h);
+            float4 u = xv[p];
+            float s = proj / float(2 * l + 1);
+            if (p == 0 && warp == 0) {
+                y4[idx] = make_float4(inv * (a0.x - avg - u.x * s), inv * (a0.y - avg - u.y * s),
+                                      inv * (a0.z - avg - u.z * s), inv * (a0.w - avg - u.w * s));
+            } else {
+                y4[idx] = make_float4(-inv * u.x * s, -inv * u.y * s,
+                                      -inv * u.z * s, -inv * u.w * s);
+            }
+        }
+    }
+}
+
+// Single-block 3-warp Balance for UMA-S (L == 2, n <= 32): zero barriers, zero smem.
+__global__ void balanceSmallN(int n, int w, float* __restrict__ x, float target) {
+    int ch = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    float v = lane < n ? x[size_t(lane) * w + ch] : 0.f;
+    float mean = (warpSum32(v) - target) / n;
+    if (lane < n) x[size_t(lane) * w + ch] = v - mean;
 }
 
 }

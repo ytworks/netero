@@ -246,6 +246,10 @@ struct Dense {
         return os.str();
     }
     ~Dense(){ozPlans.clear(); ozWeights.clear(); predPlans.clear(); batchPlans.clear(); plans.clear(); transWeights.clear(); if (handle) cublasLtDestroy(handle);}
+    const float* findTransposedWeight(const float* src,int n,int k,int batch) const {
+        auto it=transWeights.find(TransKey{src,n,k,batch});
+        return it!=transWeights.end()?it->second->p:nullptr;
+    }
     const float* getTransposedWeight(const float* src,int n,int k,int batch,cudaStream_t stream,bool& created) {
         created=false;
         auto tk=TransKey{src,n,k,batch};
@@ -379,7 +383,7 @@ struct Dense {
     }
     bool predEligible(int m,int n,int k,float alpha,bool add,const int* activeM) const {
         return mode=="cublaslt" && !tf32 && !ozakiMode && !forceSeparate && activeM!=nullptr &&
-               alpha==1.f && !add && m>=128 && n>=256 && (n%128)==0 && k>=128 && (k%8)==0;
+               alpha==1.f && !add && m>=128 && n>=128 && (n%128)==0 && k>=128 && (k%8)==0;
     }
     template<bool Back> void run(int m,Matrix a,const float* input,float* dest,float alpha,
                                  bool add,cudaStream_t stream,bool warm,int wsSlot=0,
@@ -518,6 +522,7 @@ struct Dense {
                         float bestPredMs=1e30f;
                         int bestSk=1,bestTile=0; bool foundPred=false;
                         for (int tileKind:{0,1,2}) {
+                            if (tileKind==2 && n>768) continue;
                             for (int sk:{1,2,4,6,8}) {
                                 if (sk>kTotal) continue;
                                 if (sk>1 && (!ws || size_t(sk)*m*n*sizeof(float)>workspaceBytes)) continue;
@@ -529,7 +534,7 @@ struct Dense {
                                 checkCudaLt(cudaEventRecord(e1.handle,stream));
                                 checkCudaLt(cudaEventSynchronize(e1.handle));
                                 float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,e0.handle,e1.handle));
-                                float threshold=(!foundPred || sk<=bestSk)?1.f:0.95f;
+                                float threshold=(!foundPred || sk<=bestSk)?1.f:0.98f;
                                 if (!foundPred || ms<bestPredMs*threshold) {
                                     bestPredMs=ms; bestSk=sk; bestTile=tileKind; foundPred=true;
                                 }

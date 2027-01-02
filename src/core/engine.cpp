@@ -187,6 +187,11 @@ struct Engine::Impl {
                 for (int ch=0;ch<a.n;++ch) y[offset+ch]+=residual[offset+ch];
         }
     }
+    void scalarLinearFwd(int rows,int stride,Matrix a,const float* x,float* tmp,float* y) {
+        map(rows,a.k,Scalar{a.k,stride,x,tmp,false});
+        gemm(rows,a,tmp,y,false,1.f,false);
+    }
+    bool fastHead(const Parameters&,const Nodes&,float*,bool,bool) {return false;}
     bool hasBatchedRadial() const {return false;}
     template<class F> Batch beginBatchedForward(bool,F) {return {};}
     float* batchedRadialPtr(int) {return nullptr;}

@@ -494,6 +494,11 @@ struct GpuEngine::Impl {
                 }
                 return;
             }
+        } else if constexpr (std::is_same_v<F,Balance>) {
+            if (n==3 && f.n<=32) {
+                balanceSmallN<<<1,96,0,launch>>>(f.n,f.w,f.x,f.target);
+                return;
+            }
         }
         perRow<<<n,Team::size,0,launch>>>(f);
     }
@@ -617,9 +622,79 @@ struct GpuEngine::Impl {
     void energy(const float* x,int n) {
         if (!warm) reduceEnergy<<<1,256,0,launch>>>(x,sum.p,n,m.scale,m.offset);
     }
+    bool smallLinearEligible(int rows,int n,int k,float alpha,bool add) const {
+        return dense.mode=="cublaslt" && !dense.tf32 && !dense.ozakiMode && !dense.forceSeparate &&
+               rows>0 && rows<=64 && k>=32 && (k%32)==0 && n>=32 && (n%32)==0 && alpha==1.f && !add;
+    }
     void gemm(int rows,Matrix a,const float* x,float* y,bool back,float alpha,bool add) {
+        int outN=back?a.k:a.n, inK=back?a.n:a.k;
+        if (smallLinearEligible(rows,outN,inK,alpha,add)) {
+            if (warm) {
+                if (!back) {
+                    bool created=false;
+                    if (dense.getTransposedWeight(a.w,outN,inK,1,launch,created)) return;
+                } else return;
+            } else {
+                const float* wNN=back?a.w:dense.findTransposedWeight(a.w,outN,inK,1);
+                if (wNN) {
+                    dim3 grid(outN>>5,(rows+15)>>4);
+                    smallLinearFast<0><<<grid,dim3(8,16),0,launch>>>(
+                        rows,outN,inK,inK,x,wNN,back?nullptr:a.bias,nullptr,nullptr,y);
+                    return;
+                }
+            }
+        }
         if (back) dense.run<true>(rows,a,x,y,alpha,add,launch,warm,0);
         else dense.run<false>(rows,a,x,y,alpha,add,launch,warm,0);
+    }
+    void scalarLinearFwd(int rows,int stride,Matrix a,const float* x,float* tmp,float* y) {
+        if ((stride%4)==0 && smallLinearEligible(rows,a.n,a.k,1.f,false)) {
+            if (warm) {
+                bool created=false;
+                if (dense.getTransposedWeight(a.w,a.n,a.k,1,launch,created)) return;
+            } else if (const float* wT=dense.findTransposedWeight(a.w,a.n,a.k,1)) {
+                dim3 grid(a.n>>5,(rows+15)>>4);
+                smallLinearFast<0><<<grid,dim3(8,16),0,launch>>>(
+                    rows,a.n,a.k,stride,x,wT,a.bias,nullptr,nullptr,y);
+                return;
+            }
+        }
+        map(rows,a.k,Scalar{a.k,stride,x,tmp,false});
+        gemm(rows,a,tmp,y,false,1.f,false);
+    }
+    bool fastHead(const Parameters& p,const Nodes& a,float* input,bool forces,bool energy) {
+        int n=p.N, c=p.C, L=p.L, w=c*p.H;
+        if (!(c==128 && (L==2 || L==4) && smallLinearEligible(n,c,c,1.f,false))) return false;
+        if (warm) {
+            bool c0=false, c1=false;
+            const float* w0T=dense.getTransposedWeight(p.head[0].w,c,c,1,launch,c0);
+            const float* w1T=dense.getTransposedWeight(p.head[1].w,c,c,1,launch,c1);
+            return w0T!=nullptr && w1T!=nullptr;
+        }
+        const float* w0T=dense.findTransposedWeight(p.head[0].w,c,c,1);
+        const float* w1T=dense.findTransposedWeight(p.head[1].w,c,c,1);
+        if (!w0T || !w1T) return false;
+        team(n,Normalize{c,L,p.norm,input,nullptr,nullptr,a.x,false});
+        dim3 grid(c>>5,(n+15)>>4);
+        smallLinearFast<1><<<grid,dim3(8,16),0,launch>>>(
+            n,c,c,w,a.x,w0T,p.head[0].bias,nullptr,forces?a.projection:nullptr,a.activated);
+        smallLinearFast<1><<<grid,dim3(8,16),0,launch>>>(
+            n,c,c,c,a.activated,w1T,p.head[1].bias,nullptr,forces?a.gates:nullptr,a.scalar);
+        if (energy) {
+            headEnergyDotFast<<<(n+3)/4,128,0,launch>>>(n,c,a.scalar,p.head[2].w,p.head[2].bias,a.ds);
+            reduceEnergy<<<1,256,0,launch>>>(a.ds,sum.p,n,m.scale,m.offset);
+        }
+        if (forces) {
+            int blocks=int((size_t(n)*(c>>2)+255)>>8);
+            headBackSeedActFast<<<blocks,256,0,launch>>>(n,c,p.scale,p.head[2].w,a.gates,a.scalar);
+            smallLinearFast<2><<<grid,dim3(8,16),0,launch>>>(
+                n,c,c,c,a.scalar,p.head[1].w,nullptr,a.projection,nullptr,a.activated);
+            smallLinearFast<0><<<grid,dim3(8,16),0,launch>>>(
+                n,c,c,c,a.activated,p.head[0].w,nullptr,nullptr,nullptr,a.scalar);
+            if (L==2) normalizeLHeadBackFast<2><<<n,256,0,launch>>>(p.norm,input,a.scalar,a.grad);
+            else normalizeLHeadBackFast<4><<<n,256,0,launch>>>(p.norm,input,a.scalar,a.grad);
+        }
+        return true;
     }
     void so2(const Convolution& conv,Planes in,Planes out,bool back) {
         int rows=in.rows;
@@ -667,9 +742,31 @@ struct GpuEngine::Impl {
         check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
     }
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back,const float* residual=nullptr) {
-        if (warm) return;
+        int L=m.l;
+        int outN=back?a.k:a.n, inK=back?a.n:a.k;
+        bool canGroup=L<=4 && inK>=32 && (inK%32)==0 && outN>=32 && (outN%32)==0;
+        if (warm) {
+            if (canGroup && !back) {
+                bool created=false;
+                dense.getTransposedWeight(a.w,a.n,a.k,L+1,launch,created);
+            }
+            return;
+        }
+        if (canGroup) {
+            So3DegMap dmap=makeSo3DegMap(n,L);
+            const float* wNN=back?a.w:dense.findTransposedWeight(a.w,a.n,a.k,L+1);
+            if (wNN && dmap.off[L+1]>0 && dmap.off[L+1]<=65535) {
+                dim3 grid(outN>>5,dmap.off[L+1]);
+                if (back) so3GroupedFast<true,false><<<grid,dim3(8,16),0,launch>>>(
+                    n,L,dmap,wNN,nullptr,x,y,nullptr,outN,inK);
+                else if (residual) so3GroupedFast<false,true><<<grid,dim3(8,16),0,launch>>>(
+                    n,L,dmap,wNN,a.bias,x,y,residual,outN,inK);
+                else so3GroupedFast<false,false><<<grid,dim3(8,16),0,launch>>>(
+                    n,L,dmap,wNN,a.bias,x,y,nullptr,outN,inK);
+                return;
+            }
+        }
         if (a.k%4==0 && a.n%4==0 && n<=16*65535) {
-            int outN=back?a.k:a.n;
             dim3 grid((outN+31)/32,(n+15)/16,H);
             if (back) so3Fast<true,false><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,nullptr,H);
             else if (residual) so3Fast<false,true><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,residual,H);

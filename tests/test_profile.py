@@ -20,7 +20,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_names_from_chunked_cuda_execution(self):
         for label, names in {
-            "neighbors": ("selectLimits", "compact<false>", "finishSearch", "buildCandidates"),
+            "neighbors": ("selectLimits", "compact<false>", "finishSearch", "buildCandidates",
+                          "neighborsSmallN"),
             "control": ("setRebuild", "setWindow", "setSlot", "setSlotSingle", "eagerWindow"),
             "edge_sort": ("boundaries", "sortEdges"),
             "rotation": ("rotations", "bulk<struct netero::GatherRadial>", "gatherRadialFast"),
@@ -29,14 +30,18 @@ class ProfileTests(unittest.TestCase):
             "backward": ("perRow<netero::ScatterGrad>", "perRow<netero::GatherGrad>",
                          "perRow<netero::FeatureGrad>", "bulk<netero::PairForce>",
                          "bulk<netero::Seed>", "tiled<true>", "so3Fast<true, false>",
-                         "gatherGradFast", "scatterGradFast<false, true>", "featureGradFast",
-                         "batchedNormalizeL0Fast<true, false>"),
-            "gemm": ("tiled<false>", "so3Fast<false, true>", "addBias",
-                     "quantize3Slabs", "combine3Mx3N<false, false>", "transposeF32",
-                     "transposeBatchF32", "packFirstBasis"),
+                         "so3GroupedFast<true, false>", "gatherGradFast",
+                         "scatterGradFast<false, true>", "featureGradFast",
+                         "batchedNormalizeL0Fast<true, false>", "headBackSeedActFast"),
+            "gemm": ("tiled<false>", "so3Fast<false, true>", "so3GroupedFast<false, true>",
+                     "addBias", "quantize3Slabs", "combine3Mx3N<false, false>", "transposeF32",
+                     "transposeBatchF32", "packFirstBasis", "sgemm128x64_nn<4>",
+                     "sgemm128x32_nn<4>", "sgemm64x64_nn<4>", "reduceSplitKPred<4>",
+                     "smallLinearFast<0>", "smallLinearFast<1>", "headEnergyDotFast"),
             "other_uma": ("bulk<netero::Gate>", "perRow<netero::Normalize>", "reduceEnergy",
                           "normalizeL0Fast<false, false>", "normalizeLFast<false, true, false>",
-                          "batchedNormalizeL0Fast<false, false>", "gateFast<false, false>"),
+                          "batchedNormalizeL0Fast<false, false>", "gateFast<false, false>",
+                          "balanceSmallN", "normalizeLHeadBackFast<4>"),
         }.items():
             for name in names:
                 with self.subTest(kernel=name):

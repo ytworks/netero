@@ -26,11 +26,11 @@ def stage(name):
             return {"gatherradial": "rotation", "features": "features",
                     "segments": "aggregation"}.get(functor, "other_uma")
         if kernel in ("checkbox", "checkmove", "cleargrid", "binatoms", "buildcandidates",
-                      "resetstate", "selectlimits", "compact", "finishsearch"):
+                      "resetstate", "selectlimits", "compact", "finishsearch", "neighborssmalln"):
             return "neighbors"
         if kernel in ("setwindow", "setslot", "setslotsingle", "eagerwindow", "setrebuild"):
             return "control"
-        if kernel in ("tiled", "so3fast"):
+        if kernel in ("tiled", "so3fast", "so3groupedfast"):
             first_param = param.split(",")[0].strip() if param else ""
             return "backward" if first_param in ("true", "(bool)1") else "gemm"
         if kernel == "batchednormalizel0fast":
@@ -40,10 +40,13 @@ def stage(name):
                 "boundaries": "edge_sort", "sortedges": "edge_sort",
                 "segmentsfast": "aggregation",
                 "gathergradfast": "backward", "scattergradfast": "backward",
-                "featuregradfast": "backward",
+                "featuregradfast": "backward", "headbackseedactfast": "backward",
                 "addbias": "gemm", "quantize3slabs": "gemm",
                 "combine3mx3n": "gemm", "transposef32": "gemm",
-                "transposebatchf32": "gemm", "packfirstbasis": "gemm"}.get(kernel, "other_uma")
+                "transposebatchf32": "gemm", "packfirstbasis": "gemm",
+                "sgemm128x64_nn": "gemm", "sgemm128x32_nn": "gemm",
+                "sgemm64x64_nn": "gemm", "reducesplitkpred": "gemm",
+                "smalllinearfast": "gemm", "headenergydotfast": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"

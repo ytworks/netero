@@ -186,9 +186,8 @@ template<class Backend> class Network {
         float* projPtr=nodeBuf?SavedNode(p,nodeBuf).projection:a.projection;
         if (!reverse || !nodeBuf) {
             norm(n,block.preAtom,residual,a.x);
-            run.map(n,c,Scalar{c,w,a.x,a.scalar,false});
             run.fork(
-                [&]{linear(n,block.scalar,a.scalar,gatesPtr);},
+                [&]{run.scalarLinearFwd(n,w,block.scalar,a.x,a.scalar,gatesPtr);},
                 [&]{run.so3(n,p.H,block.spectral[0],a.x,projPtr,false);});
         }
         Gate gate{{projPtr,L,c,n,0},{a.activated,L,c,n,0},gatesPtr,a.dgate,reverse};
@@ -206,6 +205,7 @@ template<class Backend> class Network {
         }
     }
     void head(float* input,bool forces,bool energy) {
+        if (run.fastHead(p,a,input,forces,energy)) return;
         norm(n,p.norm,input,a.x);
         run.trace("norm",a.x,a.stride);
         run.map(n,c,Scalar{c,w,a.x,a.scalar,false});
