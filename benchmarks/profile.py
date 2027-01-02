@@ -28,16 +28,22 @@ def stage(name):
         if kernel in ("checkbox", "checkmove", "cleargrid", "binatoms", "buildcandidates",
                       "resetstate", "selectlimits", "compact", "finishsearch"):
             return "neighbors"
-        if kernel in ("setwindow", "setslot", "eagerwindow", "setrebuild"):
+        if kernel in ("setwindow", "setslot", "setslotsingle", "eagerwindow", "setrebuild"):
             return "control"
         if kernel in ("tiled", "so3fast"):
-            return "backward" if param and param.strip() in ("true", "(bool)1") else "gemm"
+            first_param = param.split(",")[0].strip() if param else ""
+            return "backward" if first_param in ("true", "(bool)1") else "gemm"
+        if kernel == "batchednormalizel0fast":
+            first_param = param.split(",")[0].strip() if param else ""
+            return "backward" if first_param in ("true", "(bool)1") else "other_uma"
         return {"rotations": "rotation", "gatherradialfast": "rotation",
                 "boundaries": "edge_sort", "sortedges": "edge_sort",
                 "segmentsfast": "aggregation",
                 "gathergradfast": "backward", "scattergradfast": "backward",
+                "featuregradfast": "backward",
                 "addbias": "gemm", "quantize3slabs": "gemm",
-                "combine3mx3n": "gemm", "transposef32": "gemm"}.get(kernel, "other_uma")
+                "combine3mx3n": "gemm", "transposef32": "gemm",
+                "packfirstbasis": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"
@@ -47,7 +53,7 @@ def stage(name):
             return "edge_sort"
         if "devicescan" in name or "::scan::" in name:
             return "neighbors"
-    if any(x in name for x in ("gemm", "cublas", "cutlass", "imma", "xmma")):
+    if any(x in name for x in ("gemm", "cublas", "cutlass", "imma", "xmma", "nvjet")):
         return "gemm"
     if any(
         x in name for x in ("langevin", "verlet", "settle", "shake", "ccma", "constraint", "integrat")

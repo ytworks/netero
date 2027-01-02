@@ -21,20 +21,21 @@ class ProfileTests(unittest.TestCase):
     def test_names_from_chunked_cuda_execution(self):
         for label, names in {
             "neighbors": ("selectLimits", "compact<false>", "finishSearch", "buildCandidates"),
-            "control": ("setRebuild", "setWindow", "setSlot", "eagerWindow"),
+            "control": ("setRebuild", "setWindow", "setSlot", "setSlotSingle", "eagerWindow"),
             "edge_sort": ("boundaries", "sortEdges"),
             "rotation": ("rotations", "bulk<struct netero::GatherRadial>", "gatherRadialFast"),
             "features": ("bulk<netero::Features>",),
-            "aggregation": ("bulk<netero::Segments>", "segmentsFast<false, false, 5>"),
+            "aggregation": ("bulk<netero::Segments>", "segmentsFast<false, false>"),
             "backward": ("perRow<netero::ScatterGrad>", "perRow<netero::GatherGrad>",
                          "perRow<netero::FeatureGrad>", "bulk<netero::PairForce>",
-                         "bulk<netero::Seed>", "tiled<true>", "so3Fast<true>",
-                         "gatherGradFast", "scatterGradFast<false>"),
-            "gemm": ("tiled<false>", "so3Fast<false>", "addBias",
-                     "quantize3Slabs", "combine3Mx3N<false, false>", "transposeF32"),
+                         "bulk<netero::Seed>", "tiled<true>", "so3Fast<true, false>",
+                         "gatherGradFast", "scatterGradFast<false, true>", "featureGradFast",
+                         "batchedNormalizeL0Fast<true, false>"),
+            "gemm": ("tiled<false>", "so3Fast<false, true>", "addBias",
+                     "quantize3Slabs", "combine3Mx3N<false, false>", "transposeF32", "packFirstBasis"),
             "other_uma": ("bulk<netero::Gate>", "perRow<netero::Normalize>", "reduceEnergy",
                           "normalizeL0Fast<false, false>", "normalizeLFast<false, true, false>",
-                          "gateFast<false, false>"),
+                          "batchedNormalizeL0Fast<false, false>", "gateFast<false, false>"),
         }.items():
             for name in names:
                 with self.subTest(kernel=name):
@@ -48,6 +49,7 @@ class ProfileTests(unittest.TestCase):
             "netero::(anonymous namespace)::gatherPositions<double>(...)": "adapter",
             "netero::(anonymous namespace)::addForces(...)": "adapter",
             "cutlass::Kernel<gemm::...>": "gemm",
+            "nvjet_sm120_bii_mma_192x144x128_2_48x72x128_tmaAB_alignCD4_bz_TNNN": "gemm",
             "cupotential::CudaLangevinMiddleKernel": "integration",
             "cupotential::NonbondedKernel": "mm",
             "third_party::tiled<true>": "unknown",

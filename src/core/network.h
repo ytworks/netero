@@ -187,19 +187,20 @@ template<class Backend> class Network {
         if (!reverse || !nodeBuf) {
             norm(n,block.preAtom,residual,a.x);
             run.map(n,c,Scalar{c,w,a.x,a.scalar,false});
-            linear(n,block.scalar,a.scalar,gatesPtr);
-            run.so3(n,p.H,block.spectral[0],a.x,projPtr,false);
+            run.fork(
+                [&]{linear(n,block.scalar,a.scalar,gatesPtr);},
+                [&]{run.so3(n,p.H,block.spectral[0],a.x,projPtr,false);});
         }
         Gate gate{{projPtr,L,c,n,0},{a.activated,L,c,n,0},gatesPtr,a.dgate,reverse};
         if (!reverse) {
             run.map(n,c,gate);
-            run.so3(n,p.H,block.spectral[1],a.activated,out,false);
-            run.map(n,w,Residual{out,residual,out,w});
+            run.so3(n,p.H,block.spectral[1],a.activated,out,false,residual);
         } else {
             run.so3(n,p.H,block.spectral[1],a.grad,a.activated,true);
             run.map(n,c,gate);
-            run.so3(n,p.H,block.spectral[0],projPtr,a.delta,true);
-            linear(n,block.scalar,a.dgate,a.ds,true);
+            run.fork(
+                [&]{linear(n,block.scalar,a.dgate,a.ds,true);},
+                [&]{run.so3(n,p.H,block.spectral[0],projPtr,a.delta,true);});
             run.map(n,c,Scalar{c,w,a.ds,a.delta,true});
             norm(n,block.preAtom,residual,a.grad,a.delta,nullptr,true);
         }
@@ -232,6 +233,73 @@ public:
         run(engine),p(params),a(p,memory),scratch(memory+a.total),force(f),
         n(p.N),c(p.C),L(p.L),w(c*p.H) {}
     void evaluate(bool forces,bool energy) {
+        if (run.hasBatchedRadial()) {
+            Batch b=run.beginBatchedForward(forces,[&]{
+                run.map(n,w,Embed{p.z,p.sphere,p.csd,a.saved,w,c});
+            });
+            int rows=b.rows;
+            Chunk e(p,rows,scratch);
+            Planes initRad{run.batchedRadialPtr(0),L,c,rows,0};
+            run.map(n,w,Segments{b,initRad,nullptr,a.saved,6.f,true});
+            run.trace("edge_degree_embedding",a.saved,a.stride);
+            float* x=a.saved;
+            for (size_t i=0;i<p.layers.size();i++,x+=2*a.stride) {
+                const Layer& block=p.layers[i];
+                float* residual=x+a.stride;
+                float* nodeBuf=forces?run.nodeCache(int(i)):nullptr;
+                float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
+                norm(n,block.preEdge,x,preX,nullptr,p.csd);
+                run.copy(residual,x,a.stride);
+                float* radPtr=run.batchedRadialPtr(int(i)+1);
+                const float* radBias=run.batchedRadialBias(int(i)+1);
+                float* firstPtr=forces?run.batchedBlkFirst(int(i)):e.first;
+                float* lastPtr=forces?run.batchedBlkLast(int(i)):e.last;
+                Planes px{e.gathered,L,2*c,rows,0},py{firstPtr,L,c,rows,L};
+                Planes pz{e.hidden,L,c,rows,0},plast{lastPtr,L,c,rows,0};
+                run.map(rows,p.M*2*c,GatherRadial{b,preX,radPtr,px,radBias});
+                so2(block.conv[0],px,py,false);
+                run.map(rows,c,Gate{py,pz,nullptr,nullptr,false});
+                so2(block.conv[1],pz,plast,false);
+                run.map(n,w,Segments{b,plast,nullptr,residual,6.f,false});
+                float* output=residual+a.stride;
+                spectral(block,int(i),residual,output,false,forces);
+                run.trace("blocks."+std::to_string(i),output,a.stride);
+                if (L==2) run.team(3,Balance{n,w,output,float(p.Q)});
+            }
+            head(x,forces,energy);
+            if (!forces) return;
+            run.zeroDerivative(rows);
+            for (int i=int(p.layers.size())-1;i>=0;i--) {
+                const Layer& block=p.layers[i];
+                x-=2*a.stride;
+                if (L==2) run.team(3,Balance{n,w,a.grad,0});
+                spectral(block,i,x+a.stride,nullptr,true,true);
+                float* nodeBuf=run.nodeCache(i);
+                float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
+                if (!nodeBuf) norm(n,block.preEdge,x,preX,nullptr,p.csd);
+                run.zero(a.delta,a.stride);
+                float* radPtr=run.batchedRadialPtr(i+1);
+                const float* radBias=run.batchedRadialBias(i+1);
+                Planes px{e.gathered,L,2*c,rows,0},py{run.batchedBlkFirst(i),L,c,rows,L};
+                Planes pz{e.hidden,L,c,rows,0},plast{run.batchedBlkLast(i),L,c,rows,0};
+                run.team(rows,ScatterGrad{b,plast,plast,a.grad,6.f,false,true});
+                so2(block.conv[1],plast,pz,true);
+                run.map(rows,c,Gate{py,pz,nullptr,nullptr,true});
+                so2(block.conv[0],py,px,true);
+                run.fork(
+                    [&]{run.map(n,w,Segments{b,px,radPtr,a.delta,6.f,false,radBias});},
+                    [&]{
+                        run.team(rows,GatherGrad{b,preX,radPtr,e.dr,px,radBias});
+                        linear(rows,block.radial.last,e.dr,run.batchedRadVPtr(i+1),true);
+                    });
+                norm(n,block.preEdge,x,a.grad,a.delta,nullptr,true);
+            }
+            Planes dinit{e.dr,L,c,rows,0};
+            run.team(rows,ScatterGrad{b,initRad,dinit,a.grad,6.f,true,true});
+            linear(rows,p.initial.last,e.dr,run.batchedRadVPtr(0),true);
+            run.finishBatchedBackward(b,e.df,force);
+            return;
+        }
         run.map(n,w,Embed{p.z,p.sphere,p.csd,a.saved,w,c});
         edges(nullptr,0,a.x,a.saved,false,forces);
         run.trace("edge_degree_embedding",a.saved,a.stride);

@@ -176,15 +176,26 @@ struct Engine::Impl {
             }
         }
     }
-    void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
+    void so3(int n,int H,Matrix a,const float* x,float* y,bool back,const float* residual=nullptr) {
         for(int i=0;i<n;i++) for(int j=0;j<H;j++) {
             Matrix m=a;
             m.w+=degree(j)*a.k*a.n;
             if (j) m.bias=nullptr;
             size_t offset=(size_t(i)*H+j)*a.k;
             gemm(1,m,x+offset,y+offset,back,1,false);
+            if (!back && residual)
+                for (int ch=0;ch<a.n;++ch) y[offset+ch]+=residual[offset+ch];
         }
     }
+    bool hasBatchedRadial() const {return false;}
+    template<class F> Batch beginBatchedForward(bool,F) {return {};}
+    float* batchedRadialPtr(int) {return nullptr;}
+    const float* batchedRadialBias(int) {return nullptr;}
+    float* batchedRadVPtr(int) {return nullptr;}
+    float* batchedBlkFirst(int) {return nullptr;}
+    float* batchedBlkLast(int) {return nullptr;}
+    void zeroDerivative(int) {}
+    void finishBatchedBackward(Batch,float*,Vec*) {}
     float* edgeCache(int) {return nullptr;}
     float* nodeCache(int) {return nullptr;}
     float* sharedFeatures() {return nullptr;}

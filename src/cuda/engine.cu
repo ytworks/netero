@@ -54,9 +54,10 @@ struct Storage {
     Device<Vec> derivative;
     Device<int> key,sorted,index,order;
     Device<float> arena,actArena;
-    std::vector<float*> actLayers,nodeLayers;
-    float* actFeatures=nullptr;
-    Storage(const Parameters& p,int degree,int chunk,bool cacheAct,cudaStream_t stream)
+    std::vector<float*> actLayers,nodeLayers,blkFirst,blkLast;
+    float *actFeatures=nullptr,*radA=nullptr,*radU=nullptr,*radB=nullptr,*radV=nullptr,
+          *radUPacked=nullptr,*radInit=nullptr,*radOut=nullptr;
+    Storage(const Parameters& p,int degree,int chunk,bool cacheAct,bool batchedRad,cudaStream_t stream)
         :stride(degree),capacity(degree*p.N),rows(int(std::min(size_t(chunk),(size_t(capacity)+15)/16*16))) {
         candidates.allocate(capacity); edges.allocate(capacity);
         rotation.allocate(size_t(rows)*rotationSize(p.L)); derivative.allocate(rows);
@@ -65,26 +66,60 @@ struct Storage {
         arena.allocate(size);
         check(cudaMemsetAsync(arena.p,0,size*sizeof(float),stream));
         if (cacheAct && capacity<=chunk) {
-            size_t featSz=(size_t(rows)*(p.B+2*p.C)+63)/64*64;
-            size_t initSz=SavedEdge(p,rows,true,nullptr).total;
-            size_t blkSz=SavedEdge(p,rows,false,nullptr).total;
+            auto al64=[](size_t v){return (v+63)/64*64;};
+            size_t featSz=al64(size_t(rows)*(p.B+2*p.C));
             size_t nodeSz=SavedNode(p,nullptr).total;
-            size_t total=featSz+initSz+p.layers.size()*(blkSz+nodeSz);
-            if (total<=((size_t(1536)<<20)/sizeof(float))) {
-                try {
-                    actArena.allocate(total);
-                    check(cudaMemsetAsync(actArena.p,0,total*sizeof(float),stream));
-                    actFeatures=actArena.p;
-                    float* cur=actArena.p+featSz;
-                    actLayers.resize(p.layers.size()+1);
-                    actLayers[0]=cur; cur+=initSz;
-                    for (size_t i=0;i<p.layers.size();++i) {actLayers[i+1]=cur; cur+=blkSz;}
-                    nodeLayers.resize(p.layers.size());
-                    for (size_t i=0;i<p.layers.size();++i) {nodeLayers[i]=cur; cur+=nodeSz;}
-                } catch (const DeviceOutOfMemory&) {
-                    actFeatures=nullptr;
-                    actLayers.clear();
-                    nodeLayers.clear();
+            size_t nl=p.layers.size();
+            if (batchedRad && nl>0) {
+                size_t S=nl+1;
+                size_t radSlab=al64(S*size_t(rows)*p.C);
+                size_t initRadSz=al64(size_t(rows)*(p.L+1)*p.C);
+                size_t outRadSz=al64(nl*size_t(rows)*6*p.L*p.C);
+                size_t firstSz=al64(size_t(rows)*(p.M+p.L)*p.C);
+                size_t lastSz=al64(size_t(rows)*p.M*p.C);
+                size_t total=featSz+5*radSlab+initRadSz+outRadSz+nl*(firstSz+lastSz+nodeSz);
+                if (total<=((size_t(1536)<<20)/sizeof(float))) {
+                    try {
+                        actArena.allocate(total);
+                        check(cudaMemsetAsync(actArena.p,0,total*sizeof(float),stream));
+                        float* cur=actArena.p;
+                        actFeatures=cur; cur+=featSz;
+                        radA=cur; cur+=radSlab;
+                        radU=cur; cur+=radSlab;
+                        radB=cur; cur+=radSlab;
+                        radV=cur; cur+=radSlab;
+                        radUPacked=cur; cur+=radSlab;
+                        radInit=cur; cur+=initRadSz;
+                        radOut=cur; cur+=outRadSz;
+                        blkFirst.resize(nl); blkLast.resize(nl); nodeLayers.resize(nl);
+                        for (size_t i=0;i<nl;++i) {blkFirst[i]=cur; cur+=firstSz;}
+                        for (size_t i=0;i<nl;++i) {blkLast[i]=cur; cur+=lastSz;}
+                        for (size_t i=0;i<nl;++i) {nodeLayers[i]=cur; cur+=nodeSz;}
+                    } catch (const DeviceOutOfMemory&) {
+                        actFeatures=radA=radU=radB=radV=radUPacked=radInit=radOut=nullptr;
+                        blkFirst.clear(); blkLast.clear(); nodeLayers.clear();
+                    }
+                }
+            } else {
+                size_t initSz=SavedEdge(p,rows,true,nullptr).total;
+                size_t blkSz=SavedEdge(p,rows,false,nullptr).total;
+                size_t total=featSz+initSz+nl*(blkSz+nodeSz);
+                if (total<=((size_t(1536)<<20)/sizeof(float))) {
+                    try {
+                        actArena.allocate(total);
+                        check(cudaMemsetAsync(actArena.p,0,total*sizeof(float),stream));
+                        actFeatures=actArena.p;
+                        float* cur=actArena.p+featSz;
+                        actLayers.resize(nl+1);
+                        actLayers[0]=cur; cur+=initSz;
+                        for (size_t i=0;i<nl;++i) {actLayers[i+1]=cur; cur+=blkSz;}
+                        nodeLayers.resize(nl);
+                        for (size_t i=0;i<nl;++i) {nodeLayers[i]=cur; cur+=nodeSz;}
+                    } catch (const DeviceOutOfMemory&) {
+                        actFeatures=nullptr;
+                        actLayers.clear();
+                        nodeLayers.clear();
+                    }
                 }
             }
         }
@@ -99,7 +134,10 @@ struct GpuEngine::Impl {
     const bool reuse=reuseGeometry();
     int chunk,cacheMiB,eagerCount=0;
     long long captures=0,replays=0,recaptures=0,syncs=0;
-    Device<float> weights,complexWeights,csd,limits;
+    Device<float> weights,complexWeights,radWeights,csd,limits;
+    float *radW1=nullptr,*radB1=nullptr,*radN0G=nullptr,*radN0B=nullptr,
+          *radW2=nullptr,*radB2=nullptr,*radN1G=nullptr,*radN1B=nullptr,
+          *radW3=nullptr,*radW1Basis=nullptr;
     Device<double> sum;
     Device<Vec> base,shift,force;
     Device<int> atoms,indices,src,dst;
@@ -162,6 +200,33 @@ struct GpuEngine::Impl {
                     layer.conv[j].fused[h]={dstW,nullptr,2*re.k,2*re.n};
                     complexOff=(complexOff+size_t(4)*elems+63)/64*64;
                 }
+        if (graph && reuse && m.layers>0 && backend=="cublaslt" && !dense.forceSeparate &&
+            params->C%4==0 && params->C<=128 && params->B%4==0) {
+            auto al64=[](size_t v){return (v+63)/64*64;};
+            size_t S=size_t(m.layers)+1,C=params->C,B=params->B,F=B+2*C,R=size_t(6)*params->L*C;
+            size_t w1Sz=al64(S*C*F),cSz=al64(S*C),w2Sz=al64(S*C*C),w3Sz=al64(size_t(m.layers)*R*C),
+                   w1bSz=al64(S*C*B);
+            radWeights.allocate(w1Sz+6*cSz+w2Sz+w3Sz+w1bSz);
+            float* cur=radWeights.p;
+            radW1=cur; cur+=w1Sz; radB1=cur; cur+=cSz; radN0G=cur; cur+=cSz; radN0B=cur; cur+=cSz;
+            radW2=cur; cur+=w2Sz; radB2=cur; cur+=cSz; radN1G=cur; cur+=cSz; radN1B=cur; cur+=cSz;
+            radW3=cur; cur+=w3Sz; radW1Basis=cur;
+            for (size_t l=0;l<S;++l) {
+                const Radial& r=l==0?params->initial:params->layers[l-1].radial;
+                check(cudaMemcpyAsync(radW1+l*C*F,r.first.w,C*F*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radB1+l*C,r.first.bias,C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radN0G+l*C,r.norm[0].gamma,C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radN0B+l*C,r.norm[0].bias,C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radW2+l*C*C,r.second.w,C*C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radB2+l*C,r.second.bias,C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radN1G+l*C,r.norm[1].gamma,C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                check(cudaMemcpyAsync(radN1B+l*C,r.norm[1].bias,C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+                if (l>0)
+                    check(cudaMemcpyAsync(radW3+(l-1)*R*C,r.last.w,R*C*sizeof(float),cudaMemcpyDeviceToDevice,queue));
+            }
+            size_t bElems=S*C*B;
+            packFirstBasis<<<(bElems+255)/256,256,0,queue>>>(radW1,radW1Basis,int(S*C),int(F),int(B));
+        }
         Basis hostBasis;
         basis.upload(&hostBasis,1,queue);
         int n=m.n;
@@ -234,7 +299,7 @@ struct GpuEngine::Impl {
         if (degree>INT_MAX/m.n) throw std::overflow_error("UMA candidate count exceeds 32-bit indices");
         if (storage && degree<=storage->stride) return;
         auto next=growWorkspace(cache.p!=nullptr,
-            [&]{return std::make_unique<Storage>(*params,degree,chunk,reuse,queue);},
+            [&]{return std::make_unique<Storage>(*params,degree,chunk,reuse,radW1!=nullptr,queue);},
             [&]{
                 for (auto& g:graphs) g.reset();
                 releaseCache();
@@ -302,22 +367,15 @@ struct GpuEngine::Impl {
     template<class F> void map(int n,int w,F f) {
         if (warm) return;
         if constexpr (std::is_same_v<F,Segments>) {
-            if (f.b.c%4==0 && (f.b.L==2 || f.b.L==4)) {
-                dim3 grid(n,f.b.L+1,((f.b.c>>2)+31)/32);
-                auto launchSeg=[&](auto hasRad,auto isInit) {
-                    if (f.b.L==2)
-                        segmentsFast<hasRad.value,isInit.value,5><<<grid,256,0,launch>>>(
-                            n,f.b,f.x,f.radial,f.out,f.cutoff);
-                    else
-                        segmentsFast<hasRad.value,isInit.value,9><<<grid,256,0,launch>>>(
-                            n,f.b,f.x,f.radial,f.out,f.cutoff);
-                };
+            if (f.b.c%4==0) {
+                int H=(f.b.L+1)*(f.b.L+1);
+                dim3 grid(n,H,((f.b.c>>2)+31)/32);
                 if (f.radial) {
-                    if (f.initial) launchSeg(std::true_type{},std::true_type{});
-                    else launchSeg(std::true_type{},std::false_type{});
+                    if (f.initial) segmentsFast<true,true><<<grid,256,0,launch>>>(n,f.b,f.x,f.radial,f.radBias,f.out,f.cutoff);
+                    else segmentsFast<true,false><<<grid,256,0,launch>>>(n,f.b,f.x,f.radial,f.radBias,f.out,f.cutoff);
                 } else {
-                    if (f.initial) launchSeg(std::false_type{},std::true_type{});
-                    else launchSeg(std::false_type{},std::false_type{});
+                    if (f.initial) segmentsFast<false,true><<<grid,256,0,launch>>>(n,f.b,f.x,nullptr,nullptr,f.out,f.cutoff);
+                    else segmentsFast<false,false><<<grid,256,0,launch>>>(n,f.b,f.x,nullptr,nullptr,f.out,f.cutoff);
                 }
                 return;
             }
@@ -325,7 +383,7 @@ struct GpuEngine::Impl {
             if (f.b.c%4==0) {
                 int M=5*f.b.L-1;
                 dim3 grid((f.b.rows*M+3)/4,((f.b.c>>2)+31)/32);
-                gatherRadialFast<<<grid,128,0,launch>>>(f.b,M,f.nodes,f.radial,f.out);
+                gatherRadialFast<<<grid,128,0,launch>>>(f.b,M,f.nodes,f.radial,f.radBias,f.out);
                 return;
             }
         } else if constexpr (std::is_same_v<F,Gate>) {
@@ -395,13 +453,18 @@ struct GpuEngine::Impl {
             }
         } else if constexpr (std::is_same_v<F,GatherGrad>) {
             if (f.b.c%4==0 && f.b.c<=128) {
-                gatherGradFast<<<n,128,0,launch>>>(f.b,f.nodes,f.radial,f.dr,f.grad);
+                gatherGradFast<<<n,192,0,launch>>>(f.b,f.nodes,f.radial,f.radBias,f.dr,f.grad);
                 return;
             }
         } else if constexpr (std::is_same_v<F,ScatterGrad>) {
             if (f.b.c%4==0 && f.b.c<=128) {
-                if (f.initial) scatterGradFast<true><<<n,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
-                else scatterGradFast<false><<<n,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                if (f.initial) {
+                    if (f.addDeriv) scatterGradFast<true,true><<<n,256,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                    else scatterGradFast<true,false><<<n,256,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                } else {
+                    if (f.addDeriv) scatterGradFast<false,true><<<n,256,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                    else scatterGradFast<false,false><<<n,256,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                }
                 return;
             }
         }
@@ -417,6 +480,81 @@ struct GpuEngine::Impl {
     }
     float* sharedFeatures() {
         return storage->actFeatures;
+    }
+    bool hasBatchedRadial() const {
+        return graph && reuse && storage->capacity<=chunk && storage->radA!=nullptr && radW1!=nullptr;
+    }
+    float* batchedRadialPtr(int layerIdx) {
+        if (layerIdx==0) return storage->radInit;
+        return storage->radOut+size_t(layerIdx-1)*storage->rows*6*params->L*params->C;
+    }
+    const float* batchedRadialBias(int layerIdx) {
+        return layerIdx==0?nullptr:params->layers[layerIdx-1].radial.last.bias;
+    }
+    float* batchedRadVPtr(int layerIdx) {
+        return storage->radV+size_t(layerIdx)*storage->rows*params->C;
+    }
+    float* batchedBlkFirst(int i) {return storage->blkFirst[i];}
+    float* batchedBlkLast(int i) {return storage->blkLast[i];}
+    void zeroDerivative(int rows) {
+        if (!warm) check(cudaMemsetAsync(storage->derivative.p,0,size_t(rows)*sizeof(Vec),launch));
+    }
+    template<class F> Batch beginBatchedForward(bool forces,F embedFn) {
+        auto& s=*storage;
+        int rows=s.rows,S=int(params->layers.size())+1,C=params->C,B=params->B,Fdim=B+2*C,
+            R=6*params->L*C,nl=int(params->layers.size());
+        Batch b{m.l,m.c,rows,window.p,s.edges.p,s.derivative.p};
+        if (warm) {
+            dense.runBatched<false>(rows,C,Fdim,S,radW1,int64_t(C)*Fdim,s.actFeatures,0,s.radA,int64_t(rows)*C,launch,true,0);
+            dense.runBatched<false>(rows,C,C,S,radW2,int64_t(C)*C,s.radU,int64_t(rows)*C,s.radB,int64_t(rows)*C,launch,true,0);
+            dense.run<false>(rows,params->initial.last,s.radV,s.radInit,1.f,false,launch,true,0);
+            dense.runBatched<false>(rows,R,C,nl,radW3,int64_t(R)*C,s.radV+size_t(rows)*C,int64_t(rows)*C,s.radOut,int64_t(rows)*R,launch,true,0);
+            return b;
+        }
+        GeometryPlan plan(m.n,m.l,rows,cacheMiB,reuse);
+        plan.slots=int(cacheBytes/plan.stride);
+        plan.extra=cache.p;
+        plan.scratch={s.rotation.p,s.order.p,src.p,dst.p};
+        int passes=S*(forces?2:1);
+        setSlotSingle<<<1,1,0,launch>>>(window.p,flags.p,plan,passes-1);
+        fork(
+            [&]{
+                rotations<<<rows,32,0,launch>>>(b,basis.p,flags.p);
+                sortEdges<<<1,256,0,launch>>>(b,m.n,s.key.p,s.sorted.p,s.index.p,s.order.p);
+                int blocks=(std::max(rows,m.n+1)+127)/128;
+                boundaries<<<blocks,128,0,launch>>>(b,m.n,s.sorted.p,s.order.p);
+            },
+            [&]{
+                embedFn();
+                map(rows,Fdim,Features{b,B,params->z,params->source,params->target,s.actFeatures});
+                dense.runBatched<false>(rows,C,Fdim,S,radW1,int64_t(C)*Fdim,s.actFeatures,0,s.radA,int64_t(rows)*C,launch,false,0);
+                batchedNormalizeL0Fast<false,false><<<dim3((rows+3)/4,S),128,0,launch>>>(
+                    rows,C,S,s.radA,radB1,radN0G,radN0B,nullptr,s.radU);
+                dense.runBatched<false>(rows,C,C,S,radW2,int64_t(C)*C,s.radU,int64_t(rows)*C,s.radB,int64_t(rows)*C,launch,false,0);
+                batchedNormalizeL0Fast<false,false><<<dim3((rows+3)/4,S),128,0,launch>>>(
+                    rows,C,S,s.radB,radB2,radN1G,radN1B,nullptr,s.radV);
+                dense.run<false>(rows,params->initial.last,s.radV,s.radInit,1.f,false,launch,false,0);
+                dense.runBatched<false>(rows,R,C,nl,radW3,int64_t(R)*C,s.radV+size_t(rows)*C,int64_t(rows)*C,s.radOut,int64_t(rows)*R,launch,false,0);
+            });
+        return b;
+    }
+    void finishBatchedBackward(Batch b,float* dfBuf,Vec* f) {
+        auto& s=*storage;
+        int rows=b.rows,S=int(params->layers.size())+1,C=params->C,B=params->B;
+        Matrix firstBasis{radW1Basis,nullptr,B,S*C};
+        if (warm) {
+            dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radV,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,true,0);
+            dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,true,0);
+            return;
+        }
+        batchedNormalizeL0Fast<true,false><<<dim3((rows+3)/4,S),128,0,launch>>>(
+            rows,C,S,s.radB,radB2,radN1G,radN1B,s.radV,s.radV);
+        dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radV,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,false,0);
+        batchedNormalizeL0Fast<true,true><<<dim3((rows+3)/4,S),128,0,launch>>>(
+            rows,C,S,s.radA,radB1,radN0G,radN0B,s.radU,s.radUPacked);
+        dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,false,0);
+        featureGradFast<<<rows,128,0,launch>>>(b,B,s.actFeatures,dfBuf);
+        map(m.n,1,PairForce{b,f});
     }
     void zero(float* p,size_t n) {
         if (!warm) check(cudaMemsetAsync(p,0,n*sizeof(float),launch));
@@ -470,16 +608,18 @@ struct GpuEngine::Impl {
         fb();
         check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
     }
-    void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
+    void so3(int n,int H,Matrix a,const float* x,float* y,bool back,const float* residual=nullptr) {
         if (warm) return;
         if (a.k%4==0 && a.n%4==0 && n<=16*65535) {
             int outN=back?a.k:a.n;
             dim3 grid((outN+31)/32,(n+15)/16,H);
-            if (back) so3Fast<true><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,H);
-            else so3Fast<false><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,H);
+            if (back) so3Fast<true,false><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,nullptr,H);
+            else if (residual) so3Fast<false,true><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,residual,H);
+            else so3Fast<false,false><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,nullptr,H);
             return;
         }
         tiles(n,a,x,y,back,H,1,false,launch);
+        if (!back && residual) map(n,H*a.n,Residual{y,residual,y,H*a.n});
     }
     template<class F> void chunks(bool first,F fn) {
         auto& s=*storage;

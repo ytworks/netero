@@ -59,6 +59,12 @@ __global__ void packComplexWeights(const float* re,const float* im,float* out,in
     out[size_t(n+r)*cols+c]=iv;
     out[size_t(n+r)*cols+k+c]=rv;
 }
+__global__ void packFirstBasis(const float* src,float* dst,int rows,int srcCols,int dstCols) {
+    size_t idx=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (idx>=size_t(rows)*dstCols) return;
+    int r=int(idx/dstCols),c=int(idx-size_t(r)*dstCols);
+    dst[idx]=src[size_t(r)*srcCols+c];
+}
 __global__ void resetState(GridState* state) {
     if (state->invalid) return;
     *state=GridState{};
@@ -93,6 +99,11 @@ __global__ void setWindow(Window* w,GridState* g,GeometryPlan plan,
 __global__ void setSlot(Window* w,GridState* g,GeometryPlan plan,int start,bool first) {
     Window current=start<g->total?plan.select(start,g->total,first):Window{start,0};
     useWindow(w,current,g,plan.retained(g->total));
+}
+__global__ void setSlotSingle(Window* w,GridState* g,GeometryPlan plan,int extraReuses) {
+    Window current=0<g->total?plan.select(0,g->total,true):Window{0,0};
+    useWindow(w,current,g,plan.retained(g->total));
+    if (current.count) g->stats.reuses+=extraReuses;
 }
 __global__ void eagerWindow(Window* w,Window value,GridState* g,int retained) {
     useWindow(w,value,g,retained);

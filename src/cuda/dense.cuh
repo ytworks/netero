@@ -41,7 +41,8 @@ struct LtPlan {
     cublasLtMatmulPreference_t pref{};
     cublasLtMatmulHeuristicResult_t result{};
     bool separateBias=false;
-    bool create(int m,int n,int k,bool back,const float* bias,bool tf32) {
+    bool create(int m,int n,int k,bool back,const float* bias,bool tf32,
+                int batch=1,int64_t sw=0,int64_t sx=0,int64_t sy=0) {
         auto compute=tf32?CUBLAS_COMPUTE_32F_FAST_TF32:CUBLAS_COMPUTE_32F;
         checkBlas(cublasLtMatmulDescCreate(&op,compute,CUDA_R_32F));
         cublasOperation_t t=back?CUBLAS_OP_N:CUBLAS_OP_T;
@@ -54,6 +55,14 @@ struct LtPlan {
         checkBlas(cublasLtMatrixLayoutCreate(&w,CUDA_R_32F,back?n:k,back?k:n,back?n:k));
         checkBlas(cublasLtMatrixLayoutCreate(&x,CUDA_R_32F,k,m,k));
         checkBlas(cublasLtMatrixLayoutCreate(&y,CUDA_R_32F,n,m,n));
+        if (batch>1) {
+            checkBlas(cublasLtMatrixLayoutSetAttribute(w,CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,&batch,sizeof(batch)));
+            checkBlas(cublasLtMatrixLayoutSetAttribute(x,CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,&batch,sizeof(batch)));
+            checkBlas(cublasLtMatrixLayoutSetAttribute(y,CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,&batch,sizeof(batch)));
+            checkBlas(cublasLtMatrixLayoutSetAttribute(w,CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,&sw,sizeof(sw)));
+            checkBlas(cublasLtMatrixLayoutSetAttribute(x,CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,&sx,sizeof(sx)));
+            checkBlas(cublasLtMatrixLayoutSetAttribute(y,CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,&sy,sizeof(sy)));
+        }
         checkBlas(cublasLtMatmulPreferenceCreate(&pref));
         checkBlas(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                        &workspaceBytes,sizeof(workspaceBytes)));
@@ -136,6 +145,7 @@ __global__ void addBias(float* out,const float* bias,size_t count,int n) {
 struct Dense {
     cublasLtHandle_t handle{};
     using Key=std::tuple<int,int,int,bool,const float*,const float*>;
+    using BatchKey=std::tuple<int,int,int,int,bool,int64_t,int64_t,int64_t>;
     using AlgoKey=std::tuple<int,int,int,bool,bool>;
     using WeightKey=std::tuple<const float*,bool,int,int>;
     struct TunedAlgo {
@@ -144,6 +154,7 @@ struct Dense {
         float ms=1e30f;
     };
     std::map<Key,std::unique_ptr<LtPlan>> plans;
+    std::map<BatchKey,std::unique_ptr<LtPlan>> batchPlans;
     std::map<Key,std::unique_ptr<OzakiPlan>> ozPlans;
     std::map<WeightKey,std::unique_ptr<OzakiWeight>> ozWeights;
     std::map<AlgoKey,TunedAlgo> tunedAlgos;
@@ -170,7 +181,68 @@ struct Dense {
         if (mode=="cublaslt") checkBlas(cublasLtCreate(&handle));
         else if (mode!="cutlass" && mode!="custom") throw std::invalid_argument("unknown UMA GEMM backend");
     }
-    ~Dense(){ozPlans.clear(); ozWeights.clear(); plans.clear(); if (handle) cublasLtDestroy(handle);}
+    ~Dense(){ozPlans.clear(); ozWeights.clear(); batchPlans.clear(); plans.clear(); if (handle) cublasLtDestroy(handle);}
+    template<bool Back> void runBatched(int m,int n,int k,int batch,const float* w,int64_t sw,
+                                        const float* input,int64_t sx,float* dest,int64_t sy,
+                                        cudaStream_t stream,bool warm,int wsSlot=0) {
+        float alpha=1.f,beta=0.f;
+        void* ws=workspace?static_cast<unsigned char*>(workspace)+size_t(wsSlot)*workspaceBytes:nullptr;
+        auto key=BatchKey{m,n,k,batch,Back,sw,sx,sy};
+        auto it=batchPlans.find(key);
+        auto mult=[&](const LtPlan& p,const cublasLtMatmulAlgo_t& algo) {
+            return cublasLtMatmul(handle,p.op,&alpha,w,p.w,input,p.x,&beta,
+                                  dest,p.y,dest,p.y,&algo,ws,workspaceBytes,stream);
+        };
+        if (it==batchPlans.end()) {
+            if (!warm) throw std::logic_error("unexpected batched UMA matrix shape during execution");
+            auto plan=std::make_unique<LtPlan>();
+            if (!plan->create(m,n,k,Back,nullptr,tf32,batch,sw,sx,sy))
+                throw std::runtime_error("failed to create batched cuBLASLt plan");
+            cublasLtMatmulHeuristicResult_t results[16];
+            int count=plan->heuristics(handle,results,16);
+            if (count<=0) throw std::runtime_error("no batched cuBLASLt heuristic");
+            LtEvent ev0,ev1;
+            float bestMs=1e30f; bool found=false; cublasLtMatmulAlgo_t bestAlgo{};
+            auto eval=[&](const cublasLtMatmulAlgo_t& algo) {
+                if (!supported(mult(*plan,algo))) return;
+                checkCudaLt(cudaEventRecord(ev0.handle,stream));
+                for (int rep=0;rep<4;++rep) checkBlas(mult(*plan,algo));
+                checkCudaLt(cudaEventRecord(ev1.handle,stream));
+                checkCudaLt(cudaEventSynchronize(ev1.handle));
+                float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,ev0.handle,ev1.handle));
+                if (!found || ms<bestMs) {bestMs=ms; bestAlgo=algo; found=true;}
+            };
+            for (int i=0;i<count && i<10;++i) {
+                if (results[i].state!=CUBLAS_STATUS_SUCCESS || results[i].workspaceSize>workspaceBytes) continue;
+                eval(results[i].algo);
+                if (i<4 && !tf32) {
+                    int skSup=0; size_t ret=0;
+                    if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
+                            CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
+                        && skSup) {
+                        for (int sk:{2,4}) {
+                            cublasLtMatmulAlgo_t alt=results[i].algo;
+                            uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                            cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
+                            cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
+                            cublasLtMatmulHeuristicResult_t chk{};
+                            if (cublasLtMatmulAlgoCheck(handle,plan->op,plan->w,plan->x,
+                                    plan->y,plan->y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
+                                && chk.workspaceSize<=workspaceBytes)
+                                eval(alt);
+                        }
+                    }
+                }
+            }
+            if (!found) throw std::runtime_error("no executable batched cuBLASLt algorithm");
+            plan->result.algo=bestAlgo;
+            plan->result.state=CUBLAS_STATUS_SUCCESS;
+            plan->result.workspaceSize=workspaceBytes;
+            it=batchPlans.emplace(key,std::move(plan)).first;
+            return;
+        }
+        if (!warm) checkBlas(mult(*it->second,it->second->result.algo));
+    }
     const OzakiWeight* getOzakiWeight(const float* wPtr,bool back,int outN,int k,cudaStream_t stream) {
         auto wk=WeightKey{wPtr,back,outN,k};
         auto it=ozWeights.find(wk);

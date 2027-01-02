@@ -314,6 +314,7 @@ struct GatherRadial {
     Batch b;
     const float *nodes,*radial;
     Planes out;
+    const float* radBias=nullptr;
     UMA_HD void operator()(int r,int j) const {
         int l,m,c=b.c, ch=j%(2*c);
         harmonics(b.L,j/(2*c),l,m);
@@ -323,7 +324,9 @@ struct GatherRadial {
             size_t base=(size_t(atom)*(b.L+1)*(b.L+1)+l*l)*c+ch%c;
             auto d=b.rot(r,l,m);
             for (int k=0;k<=2*l;k++) v+=d[k].v*nodes[base+k*c];
-            v*=radial[b.radial(r,l,m,ch)];
+            float rad=radial[b.radial(r,l,m,ch)];
+            if (radBias) rad+=radBias[b.radial(0,l,m,ch)];
+            v*=rad;
         }
         out.at(r,l,m,ch)=v;
     }
@@ -335,6 +338,7 @@ struct GatherGrad {
     const float *nodes,*radial;
     float *dr;
     Planes grad;
+    const float* radBias=nullptr;
     template<class Team> UMA_HD void operator()(int r,Team t) const {
         int c=b.c,L=b.L;
         if (r>=b.window->count) {
@@ -348,6 +352,7 @@ struct GatherGrad {
             int atom=ch<c?b.edge(r).src:b.edge(r).dst;
             size_t base=(size_t(atom)*(L+1)*(L+1)+l*l)*c+ch%c;
             int ri=b.radial(r,l,h,ch);
+            float rad=radial[ri]+(radBias?radBias[b.radial(0,l,h,ch)]:0.f);
             float dv=0;
             for (int m=-h;m<=h;m+=(h?2*h:1)) {
                 auto d=b.rot(r,l,m);
@@ -359,7 +364,7 @@ struct GatherGrad {
                     v=v+a*d[k].g;
                 }
                 dv+=u*g;
-                sum=sum+(g*radial[ri])*v;
+                sum=sum+(g*rad)*v;
             }
             dr[ri]=dv;
         }
@@ -373,6 +378,7 @@ struct ScatterGrad {
     const float* nodes;
     float cutoff;
     bool initial;
+    bool addDeriv=false;
     template<class Team> UMA_HD void operator()(int r,Team t) const {
         int c=b.c,L=b.L;
         bool valid=r<b.window->count;
@@ -400,7 +406,7 @@ struct ScatterGrad {
             grad.at(r,l,m,ch)=v;
         }
         sum=t.vectorSum(sum);
-        if (!t.rank) b.derivative[r]=sum;
+        if (!t.rank) b.derivative[r]=addDeriv?(b.derivative[r]+sum):sum;
     }
 };
 // A single writer for each (atom, harmonic, channel). Chunks run in stream
@@ -412,6 +418,7 @@ struct Segments {
     float* out;
     float cutoff;
     bool initial;
+    const float* radBias=nullptr;
     UMA_HD void operator()(int atom,int j) const {
         if (!b.window->count) return;
         const auto& g=b.window->geometry;
@@ -426,7 +433,11 @@ struct Segments {
                 for (int m=-lim;m<=lim;m++) {
                     int ch=radial?(side?0:c)+j%c:j%c;
                     float a=x.at(r,l,m,ch);
-                    if (radial) a*=radial[b.radial(r,l,m,ch)];
+                    if (radial) {
+                        float rad=radial[b.radial(r,l,m,ch)];
+                        if (radBias) rad+=radBias[b.radial(0,l,m,ch)];
+                        a*=rad;
+                    }
                     v+=a*b.rot(r,l,m)[k].v;
                 }
                 value+=radial?v:v*envelope(b.edge(r).d/cutoff)*(initial?.2f:1.f);
