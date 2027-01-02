@@ -249,7 +249,6 @@ public:
                 float* nodeBuf=forces?run.nodeCache(int(i)):nullptr;
                 float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
                 norm(n,block.preEdge,x,preX,nullptr,p.csd);
-                run.copy(residual,x,a.stride);
                 float* radPtr=run.batchedRadialPtr(int(i)+1);
                 const float* radBias=run.batchedRadialBias(int(i)+1);
                 float* firstPtr=forces?run.batchedBlkFirst(int(i)):e.first;
@@ -260,7 +259,7 @@ public:
                 so2(block.conv[0],px,py,false);
                 run.map(rows,c,Gate{py,pz,nullptr,nullptr,false});
                 so2(block.conv[1],pz,plast,false);
-                run.map(n,w,Segments{b,plast,nullptr,residual,6.f,false});
+                run.map(n,w,Segments{b,plast,nullptr,residual,6.f,false,nullptr,true,x});
                 float* output=residual+a.stride;
                 spectral(block,int(i),residual,output,false,forces);
                 run.trace("blocks."+std::to_string(i),output,a.stride);
@@ -277,7 +276,6 @@ public:
                 float* nodeBuf=run.nodeCache(i);
                 float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
                 if (!nodeBuf) norm(n,block.preEdge,x,preX,nullptr,p.csd);
-                run.zero(a.delta,a.stride);
                 float* radPtr=run.batchedRadialPtr(i+1);
                 const float* radBias=run.batchedRadialBias(i+1);
                 Planes px{e.gathered,L,2*c,rows,0},py{run.batchedBlkFirst(i),L,c,rows,L};
@@ -287,7 +285,7 @@ public:
                 run.map(rows,c,Gate{py,pz,nullptr,nullptr,true});
                 so2(block.conv[0],py,px,true);
                 run.fork(
-                    [&]{run.map(n,w,Segments{b,px,radPtr,a.delta,6.f,false,radBias});},
+                    [&]{run.map(n,w,Segments{b,px,radPtr,a.delta,6.f,false,radBias,true,nullptr});},
                     [&]{
                         run.team(rows,GatherGrad{b,preX,radPtr,e.dr,px,radBias});
                         linear(rows,block.radial.last,e.dr,run.batchedRadVPtr(i+1),true);

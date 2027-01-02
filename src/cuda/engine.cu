@@ -367,23 +367,27 @@ struct GpuEngine::Impl {
     template<class F> void map(int n,int w,F f) {
         if (warm) return;
         if constexpr (std::is_same_v<F,Segments>) {
-            if (f.b.c%4==0) {
-                int H=(f.b.L+1)*(f.b.L+1);
-                dim3 grid(n,H,((f.b.c>>2)+31)/32);
+            if (f.b.c%4==0 && f.b.L<=4) {
+                dim3 grid(n,segChunkCount(f.b.L),((f.b.c>>2)+31)/32);
+                auto launchSeg=[&](auto hasRad,auto isInit,auto ovw) {
+                    segmentsFast<hasRad.value,isInit.value,ovw.value><<<grid,256,0,launch>>>(
+                        n,f.b,f.x,f.radial,f.radBias,f.baseIn,f.out,f.cutoff);
+                };
                 if (f.radial) {
-                    if (f.initial) segmentsFast<true,true><<<grid,256,0,launch>>>(n,f.b,f.x,f.radial,f.radBias,f.out,f.cutoff);
-                    else segmentsFast<true,false><<<grid,256,0,launch>>>(n,f.b,f.x,f.radial,f.radBias,f.out,f.cutoff);
+                    if (f.overwrite) launchSeg(std::true_type{},std::false_type{},std::true_type{});
+                    else if (f.initial) launchSeg(std::true_type{},std::true_type{},std::false_type{});
+                    else launchSeg(std::true_type{},std::false_type{},std::false_type{});
                 } else {
-                    if (f.initial) segmentsFast<false,true><<<grid,256,0,launch>>>(n,f.b,f.x,nullptr,nullptr,f.out,f.cutoff);
-                    else segmentsFast<false,false><<<grid,256,0,launch>>>(n,f.b,f.x,nullptr,nullptr,f.out,f.cutoff);
+                    if (f.overwrite) launchSeg(std::false_type{},std::false_type{},std::true_type{});
+                    else if (f.initial) launchSeg(std::false_type{},std::true_type{},std::false_type{});
+                    else launchSeg(std::false_type{},std::false_type{},std::false_type{});
                 }
                 return;
             }
         } else if constexpr (std::is_same_v<F,GatherRadial>) {
             if (f.b.c%4==0) {
-                int M=5*f.b.L-1;
-                dim3 grid((f.b.rows*M+3)/4,((f.b.c>>2)+31)/32);
-                gatherRadialFast<<<grid,128,0,launch>>>(f.b,M,f.nodes,f.radial,f.radBias,f.out);
+                dim3 grid((f.b.rows*(f.b.L+1)+3)/4,((f.b.c>>2)+31)/32);
+                gatherRadialFast<<<grid,128,0,launch>>>(f.b,f.nodes,f.radial,f.radBias,f.out);
                 return;
             }
         } else if constexpr (std::is_same_v<F,Gate>) {
@@ -453,7 +457,7 @@ struct GpuEngine::Impl {
             }
         } else if constexpr (std::is_same_v<F,GatherGrad>) {
             if (f.b.c%4==0 && f.b.c<=128) {
-                gatherGradFast<<<n,192,0,launch>>>(f.b,f.nodes,f.radial,f.radBias,f.dr,f.grad);
+                gatherGradFast<<<n,256,0,launch>>>(f.b,f.nodes,f.radial,f.radBias,f.dr,f.grad);
                 return;
             }
         } else if constexpr (std::is_same_v<F,ScatterGrad>) {

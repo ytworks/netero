@@ -16,12 +16,11 @@ __device__ inline float ozWarpMaxAbs(float v) {
 }
 
 __device__ inline int8_t ozSplitByte(float u, int8_t& q1, int8_t& q2) {
-    float f0 = rintf(u * 256.f);
-    float r1 = u - f0 * (1.f / 256.f);
-    float f1 = rintf(r1 * 65536.f);
-    float r2 = r1 - f1 * (1.f / 65536.f);
-    float f2 = rintf(r2 * 16777216.f);
-    int i0 = int(f0), i1 = int(f1), i2 = int(f2);
+    int i0 = __float2int_rn(u * 256.f);
+    float r1 = u - float(i0) * (1.f / 256.f);
+    int i1 = __float2int_rn(r1 * 65536.f);
+    float r2 = r1 - float(i1) * (1.f / 65536.f);
+    int i2 = __float2int_rn(r2 * 16777216.f);
     if (i2 == 128) { i1 += 1; i2 = -128; }
     if (i1 == 128) { i0 += 1; i1 = -128; }
     q1 = int8_t(i1);
@@ -31,6 +30,7 @@ __device__ inline int8_t ozSplitByte(float u, int8_t& q1, int8_t& q2) {
 
 // Pure-FP32 exact recombination of (s0*2^-16 + s1*2^-24 + s2*2^-32 + s3*2^-40) * 2^exp2.
 // Splits s0 and m1 at 8-bit boundaries so every intermediate fits exactly in FP32 (0 FP64 ops).
+// Uses IEEE bit-exact power-of-2 multiply for normal exponents (avoids slow ldexpf call).
 __device__ inline float ozCombineF32(int32_t s0, int32_t s1, int32_t s2, int32_t s3, int exp2) {
     int32_t s0_hi = s0 >> 8;
     int32_t s0_lo = s0 - (s0_hi << 8);
@@ -42,6 +42,8 @@ __device__ inline float ozCombineF32(int32_t s0, int32_t s1, int32_t s2, int32_t
             + (float(m1_hi) * (1.f / 65536.f)
             + (float(m2) * (1.f / 4294967296.f)
             + float(s3) * (1.f / 1099511627776.f)));
+    if (exp2 >= -126 && exp2 <= 127)
+        return v * __uint_as_float(uint32_t(exp2 + 127) << 23);
     return ldexpf(v, exp2);
 }
 
@@ -58,7 +60,8 @@ __global__ void transposeF32(const float* __restrict__ in, float* __restrict__ o
 }
 
 // Per-row 3-slice radix-256 INT8 decomposition into 3 contiguous slabs [3, rows, k].
-// 1 block of 128 threads (4 warps) per row; k must be a multiple of 4.
+// 1 block of 128 threads (4 warps) per row; caches up to 4 float4s/thread in registers
+// so k <= 2048 reads input only once from global memory.
 __global__ void quantize3Slabs(const float* __restrict__ in, int8_t* __restrict__ out,
                                int* __restrict__ exps, int rows, int k) {
     int r = blockIdx.x;
@@ -66,10 +69,23 @@ __global__ void quantize3Slabs(const float* __restrict__ in, int8_t* __restrict_
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int k4 = k >> 2;
     const float4* row4 = reinterpret_cast<const float4*>(in + size_t(r) * k);
+    float4 cached[4];
     float mx = 0.f;
-    for (int i = tid; i < k4; i += 128) {
-        float4 v = row4[i];
-        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    if (k4 <= 512) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int i = tid + p * 128;
+            if (i < k4) {
+                float4 v = row4[i];
+                cached[p] = v;
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+    } else {
+        for (int i = tid; i < k4; i += 128) {
+            float4 v = row4[i];
+            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
     }
     mx = ozWarpMaxAbs(mx);
     __shared__ float sh[4];
@@ -94,16 +110,30 @@ __global__ void quantize3Slabs(const float* __restrict__ in, int8_t* __restrict_
     char4* s0 = reinterpret_cast<char4*>(out) + size_t(r) * k4;
     char4* s1 = s0 + slab;
     char4* s2 = s1 + slab;
-    for (int i = tid; i < k4; i += 128) {
-        float4 v = row4[i];
-        char4 c0, c1, c2;
-        c0.x = ozSplitByte(v.x * scale, c1.x, c2.x);
-        c0.y = ozSplitByte(v.y * scale, c1.y, c2.y);
-        c0.z = ozSplitByte(v.z * scale, c1.z, c2.z);
-        c0.w = ozSplitByte(v.w * scale, c1.w, c2.w);
-        s0[i] = c0;
-        s1[i] = c1;
-        s2[i] = c2;
+    if (k4 <= 512) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int i = tid + p * 128;
+            if (i < k4) {
+                float4 v = cached[p];
+                char4 c0, c1, c2;
+                c0.x = ozSplitByte(v.x * scale, c1.x, c2.x);
+                c0.y = ozSplitByte(v.y * scale, c1.y, c2.y);
+                c0.z = ozSplitByte(v.z * scale, c1.z, c2.z);
+                c0.w = ozSplitByte(v.w * scale, c1.w, c2.w);
+                s0[i] = c0; s1[i] = c1; s2[i] = c2;
+            }
+        }
+    } else {
+        for (int i = tid; i < k4; i += 128) {
+            float4 v = row4[i];
+            char4 c0, c1, c2;
+            c0.x = ozSplitByte(v.x * scale, c1.x, c2.x);
+            c0.y = ozSplitByte(v.y * scale, c1.y, c2.y);
+            c0.z = ozSplitByte(v.z * scale, c1.z, c2.z);
+            c0.w = ozSplitByte(v.w * scale, c1.w, c2.w);
+            s0[i] = c0; s1[i] = c1; s2[i] = c2;
+        }
     }
 }
 
@@ -126,10 +156,11 @@ __global__ void combine3Mx3N(const int32_t* __restrict__ buf, const int* __restr
     int4 a10 = r1[c4], a11 = r1[n4 + c4], a12 = r1[2 * n4 + c4];
     int4 a20 = r2[c4], a21 = r2[n4 + c4];
     float4 y;
-    y.x = ozCombineF32(a00.x, a01.x + a10.x, a02.x + a11.x + a20.x, a12.x + a21.x, exx + ew.x) * alpha;
-    y.y = ozCombineF32(a00.y, a01.y + a10.y, a02.y + a11.y + a20.y, a12.y + a21.y, exx + ew.y) * alpha;
-    y.z = ozCombineF32(a00.z, a01.z + a10.z, a02.z + a11.z + a20.z, a12.z + a21.z, exx + ew.z) * alpha;
-    y.w = ozCombineF32(a00.w, a01.w + a10.w, a02.w + a11.w + a20.w, a12.w + a21.w, exx + ew.w) * alpha;
+    y.x = ozCombineF32(a00.x, a01.x + a10.x, a02.x + a11.x + a20.x, a12.x + a21.x, exx + ew.x);
+    y.y = ozCombineF32(a00.y, a01.y + a10.y, a02.y + a11.y + a20.y, a12.y + a21.y, exx + ew.y);
+    y.z = ozCombineF32(a00.z, a01.z + a10.z, a02.z + a11.z + a20.z, a12.z + a21.z, exx + ew.z);
+    y.w = ozCombineF32(a00.w, a01.w + a10.w, a02.w + a11.w + a20.w, a12.w + a21.w, exx + ew.w);
+    if (alpha != 1.f) { y.x *= alpha; y.y *= alpha; y.z *= alpha; y.w *= alpha; }
     if constexpr (HasBias) {
         float4 bv = reinterpret_cast<const float4*>(bias)[c4];
         y.x += bv.x; y.y += bv.y; y.z += bv.z; y.w += bv.w;
@@ -262,7 +293,7 @@ struct OzakiPlan {
 inline bool ozakiEligible(int m, int n, int k) {
     return (m & 3) == 0 && (n & 3) == 0 && (k & 15) == 0 &&
            k >= 256 && k <= 16384 &&
-           size_t(m) * size_t(n) * size_t(k) >= 64000000ull;
+           size_t(m) * size_t(n) * size_t(k) >= 32000000ull;
 }
 
 }

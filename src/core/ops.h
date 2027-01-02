@@ -419,10 +419,14 @@ struct Segments {
     float cutoff;
     bool initial;
     const float* radBias=nullptr;
+    bool overwrite=false;
+    const float* baseIn=nullptr;
     UMA_HD void operator()(int atom,int j) const {
-        if (!b.window->count) return;
+        size_t pos=size_t(atom)*(b.L+1)*(b.L+1)*b.c+j;
+        float base=overwrite?(baseIn?baseIn[pos]:0.f):out[pos];
+        if (!b.window->count) {if (overwrite) out[pos]=base; return;}
         const auto& g=b.window->geometry;
-        if (g.empty(atom,radial!=nullptr)) return;
+        if (g.empty(atom,radial!=nullptr)) {if (overwrite) out[pos]=base; return;}
         int c=b.c,l=degree(j/c),k=j/c-l*l,lim=initial?0:l<2?l:2;
         float value=0;
         for (int side=0;side<=(radial!=nullptr);side++) {
@@ -443,7 +447,7 @@ struct Segments {
                 value+=radial?v:v*envelope(b.edge(r).d/cutoff)*(initial?.2f:1.f);
             }
         }
-        out[size_t(atom)*(b.L+1)*(b.L+1)*c+j]+=value;
+        out[pos]=base+value;
     }
 };
 struct PairForce {
