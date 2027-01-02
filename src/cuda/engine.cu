@@ -614,38 +614,12 @@ struct GpuEngine::Impl {
         if (back) dense.run<true>(rows,a,x,y,alpha,add,launch,warm,0);
         else dense.run<false>(rows,a,x,y,alpha,add,launch,warm,0);
     }
-    struct So2Branch {
-        Matrix mat;
-        const float* in;
-        float* out;
-    };
     void so2(const Convolution& conv,Planes in,Planes out,bool back) {
         int rows=in.rows;
-        So2Branch brs[3]={
-            {conv.fused[0],in.pair(1),out.pair(1)},
-            {conv.m0,in.x,out.x},
-            {conv.fused[1],in.pair(2),out.pair(2)}
-        };
-        auto work=[](const So2Branch& b){return size_t(b.mat.k)*b.mat.n;};
-        if (work(brs[1])<work(brs[2])) std::swap(brs[1],brs[2]);
-        if (work(brs[0])<work(brs[1])) std::swap(brs[0],brs[1]);
-        if (work(brs[1])<work(brs[2])) std::swap(brs[1],brs[2]);
         if (warm || !graph) {
-            for (int i=0;i<3;++i) gemm(rows,brs[i].mat,brs[i].in,brs[i].out,back,1.f,false);
-            if (warm && graph) {
-                if (back)
-                    dense.tuneSo2Triple<true>(rows,brs[0].mat,brs[0].in,brs[0].out,
-                                              brs[1].mat,brs[1].in,brs[1].out,
-                                              brs[2].mat,brs[2].in,brs[2].out,
-                                              launch,capture.stream,branch[0].stream,branch[1].stream,
-                                              forkEv.event,joinEv[0].event,joinEv[1].event);
-                else
-                    dense.tuneSo2Triple<false>(rows,brs[0].mat,brs[0].in,brs[0].out,
-                                               brs[1].mat,brs[1].in,brs[1].out,
-                                               brs[2].mat,brs[2].in,brs[2].out,
-                                               launch,capture.stream,branch[0].stream,branch[1].stream,
-                                               forkEv.event,joinEv[0].event,joinEv[1].event);
-            }
+            gemm(rows,conv.m0,in.x,out.x,back,1.f,false);
+            gemm(rows,conv.fused[0],in.pair(1),out.pair(1),back,1.f,false);
+            gemm(rows,conv.fused[1],in.pair(2),out.pair(2),back,1.f,false);
             return;
         }
         cudaStream_t parent=launch;
@@ -656,13 +630,13 @@ struct GpuEngine::Impl {
         check(cudaStreamWaitEvent(br[0].stream,fev.event,0));
         check(cudaStreamWaitEvent(br[1].stream,fev.event,0));
         if (back) {
-            dense.run<true>(rows,brs[0].mat,brs[0].in,brs[0].out,1.f,false,parent,false,0);
-            dense.run<true>(rows,brs[1].mat,brs[1].in,brs[1].out,1.f,false,br[0].stream,false,1);
-            dense.run<true>(rows,brs[2].mat,brs[2].in,brs[2].out,1.f,false,br[1].stream,false,2);
+            dense.run<true>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
+            dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,br[0].stream,false,1);
+            dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,br[1].stream,false,2);
         } else {
-            dense.run<false>(rows,brs[0].mat,brs[0].in,brs[0].out,1.f,false,parent,false,0);
-            dense.run<false>(rows,brs[1].mat,brs[1].in,brs[1].out,1.f,false,br[0].stream,false,1);
-            dense.run<false>(rows,brs[2].mat,brs[2].in,brs[2].out,1.f,false,br[1].stream,false,2);
+            dense.run<false>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
+            dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,br[0].stream,false,1);
+            dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,br[1].stream,false,2);
         }
         check(cudaEventRecord(jev[0].event,br[0].stream));
         check(cudaEventRecord(jev[1].event,br[1].stream));
