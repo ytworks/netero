@@ -456,35 +456,38 @@ class TestMechanicalEmbedding(unittest.TestCase):
                     self.assertAlmostEqual(e_dyn, e_pre, places=8)
                     np.testing.assert_allclose(f_dyn, f_pre, atol=1e-8, rtol=1e-11)
 
-    def test_ml_particle_charge_offset_tracks_pme_subtraction(self):
-        for ml_long_range in (False, True):
-            with self.subTest(mlLongRange=ml_long_range):
-                top, mm_dyn, pos = water_input(True)
-                nb = nonbonded(mm_dyn)
-                nb.addGlobalParameter("offset", 0.0)
-                nb.addParticleParameterOffset("offset", 0, 0.1, 0.0, 0.0)
-                nb.addParticleParameterOffset("offset", 6, -0.1, 0.0, 0.0)
+    def test_ml_particle_charge_offset_matches_without_long_range_and_rejects_long_range(self):
+        top, mm_dyn, pos = water_input(True)
+        nb = nonbonded(mm_dyn)
+        nb.addGlobalParameter("offset", 0.0)
+        nb.addParticleParameterOffset("offset", 0, 0.1, 0.0, 0.0)
+        nb.addParticleParameterOffset("offset", 6, -0.1, 0.0, 0.0)
 
-                _, mm_pre, _ = water_input(True)
-                nb_pre = nonbonded(mm_pre)
-                for idx, dq in ((0, 0.1), (6, -0.1)):
-                    q, s, e = nb_pre.getParticleParameters(idx)
-                    nb_pre.setParticleParameters(idx, q + dq * unit.elementary_charge, s, e)
+        _, mm_pre, _ = water_input(True)
+        nb_pre = nonbonded(mm_pre)
+        for idx, dq in ((0, 0.1), (6, -0.1)):
+            q, s, e = nb_pre.getParticleParameters(idx)
+            nb_pre.setParticleParameters(idx, q + dq * unit.elementary_charge, s, e)
 
-                sys_dyn = self.potential.createMixedSystem(
-                    top, mm_dyn, ML_ATOMS, forceGroup=5, mlLongRange=ml_long_range, **OPTIONS
-                )
-                sys_pre = self.potential.createMixedSystem(
-                    top, mm_pre, ML_ATOMS, forceGroup=5, mlLongRange=ml_long_range, **OPTIONS
-                )
-                ctx_dyn = context_for(sys_dyn, pos)
-                ctx_dyn.setParameter("offset", 1.0)
-                ctx_pre = context_for(sys_pre, pos)
-                for groups in ({0}, -1):
-                    e_dyn, f_dyn = evaluate(ctx_dyn, groups)
-                    e_pre, f_pre = evaluate(ctx_pre, groups)
-                    self.assertAlmostEqual(e_dyn, e_pre, places=8)
-                    np.testing.assert_allclose(f_dyn, f_pre, atol=1e-8, rtol=1e-11)
+        sys_dyn = self.potential.createMixedSystem(
+            top, mm_dyn, ML_ATOMS, forceGroup=5, mlLongRange=False, **OPTIONS
+        )
+        sys_pre = self.potential.createMixedSystem(
+            top, mm_pre, ML_ATOMS, forceGroup=5, mlLongRange=False, **OPTIONS
+        )
+        ctx_dyn = context_for(sys_dyn, pos)
+        ctx_dyn.setParameter("offset", 1.0)
+        ctx_pre = context_for(sys_pre, pos)
+        for groups in ({0}, -1):
+            e_dyn, f_dyn = evaluate(ctx_dyn, groups)
+            e_pre, f_pre = evaluate(ctx_pre, groups)
+            self.assertAlmostEqual(e_dyn, e_pre, places=8)
+            np.testing.assert_allclose(f_dyn, f_pre, atol=1e-8, rtol=1e-11)
+
+        with self.assertRaisesRegex(ValueError, "mlLongRange=True"):
+            self.potential.createMixedSystem(
+                top, mm_dyn, ML_ATOMS, forceGroup=5, mlLongRange=True, **OPTIONS
+            )
 
     def test_periodic_ml_long_range_and_link_atom_projection(self):
         with self.assertRaisesRegex(ValueError, "mlLongRange"):

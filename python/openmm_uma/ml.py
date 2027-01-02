@@ -63,54 +63,16 @@ def fix_ml_nonbonded_offsets(system, ml_atoms, ml_long_range=False):
     if not ml_long_range:
         return
     pme_methods = (openmm.NonbondedForce.PME, openmm.NonbondedForce.LJPME)
-    pme_with_ml_q_offsets = []
     for nb in nonbonded:
         if nb.getNonbondedMethod() not in pme_methods:
             continue
-        offsets = []
         for k in range(nb.getNumParticleParameterOffsets()):
-            param, atom, dq, _ds, _de = nb.getParticleParameterOffset(k)
+            _param, atom, dq, _ds, _de = nb.getParticleParameterOffset(k)
             if atom in ml_set and dq != 0:
-                offsets.append((param, atom, dq))
-        if offsets:
-            pme_with_ml_q_offsets.append((nb, offsets))
-    if not pme_with_ml_q_offsets:
-        return
-
-    cvs = []
-    for i in range(system.getNumForces()):
-        f = system.getForce(i)
-        if (isinstance(f, openmm.CustomCVForce) and f.getEnergyFunction() == "-excludeForce"
-                and f.getNumCollectiveVariables() == 1 and f.getCollectiveVariableName(0) == "excludeForce"):
-            corr = f.getCollectiveVariable(0)
-            if isinstance(corr, openmm.NonbondedForce) and corr.getNonbondedMethod() == openmm.NonbondedForce.PME:
-                cvs.append((f, corr))
-    if len(pme_with_ml_q_offsets) != 1 or len(cvs) != 1:
-        raise ValueError("Unsupported ML particle charge offsets with mlLongRange=True")
-
-    nb, offsets = pme_with_ml_q_offsets[0]
-    cv, correction = cvs[0]
-    defaults = {nb.getGlobalParameterName(i): nb.getGlobalParameterDefaultValue(i)
-                for i in range(nb.getNumGlobalParameters())}
-    cv_params = {cv.getGlobalParameterName(i) for i in range(cv.getNumGlobalParameters())}
-    corr_params = {correction.getGlobalParameterName(i) for i in range(correction.getNumGlobalParameters())}
-    corr_offsets = {
-        (p, a, float(dq), float(ds), float(de))
-        for p, a, dq, ds, de in (
-            correction.getParticleParameterOffset(k) for k in range(correction.getNumParticleParameterOffsets())
-        )
-    }
-    for param, atom, dq in offsets:
-        if param not in cv_params:
-            cv.addGlobalParameter(param, defaults[param])
-            cv_params.add(param)
-        if param not in corr_params:
-            correction.addGlobalParameter(param, defaults[param])
-            corr_params.add(param)
-        entry = (param, atom, float(dq), 0.0, 0.0)
-        if entry not in corr_offsets:
-            correction.addParticleParameterOffset(param, atom, dq, 0.0, 0.0)
-            corr_offsets.add(entry)
+                raise ValueError(
+                    "ML particle charge parameter offsets are unsupported with mlLongRange=True "
+                    "(OpenMM-ML freezes ML-ML exception chargeProd at initial charges)"
+                )
 
 
 def Factory():
