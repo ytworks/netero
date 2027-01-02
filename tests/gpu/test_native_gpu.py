@@ -784,7 +784,7 @@ def test_bucket_boundary_oscillation():
     cpu = _context(env, case, reference=True)
     ctx = _context(env, case)
     diag = _diagnostics(force, ctx)
-    assert "row_buckets=512,576,640,704" in diag["gemm_plan"]
+    assert "pred_plans=" in diag["gemm_plan"] and "pred_plans=0" not in diag["gemm_plan"]
 
     # First verify E/F parity across every bucket boundary (including 0 edges).
     seen_edges = []

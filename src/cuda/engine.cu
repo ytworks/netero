@@ -143,7 +143,7 @@ struct GpuEngine::Impl {
     Dense dense;
     bool graph,grid,warm=false,inBody=false,needsRewarm=false;
     const bool reuse=reuseGeometry();
-    int chunk,cacheMiB,eagerCount=0,activeRows=0;
+    int chunk,cacheMiB,eagerCount=0;
     long long captures=0,replays=0,recaptures=0,syncs=0;
     Device<float> weights,complexWeights,radWeights,csd,limits;
     float *radW1=nullptr,*radB1=nullptr,*radN0G=nullptr,*radN0B=nullptr,
@@ -163,8 +163,8 @@ struct GpuEngine::Impl {
     std::unique_ptr<Storage> storage;
     std::array<Capture,4> graphs;
     Stream capture,body,geometryStream;
-    Stream branch[2],bodyBranch[2];
-    GraphEvent forkEv,joinEv[2],bodyForkEv,bodyJoinEv[2],asyncForkEv,asyncJoinEv,bodyAsyncForkEv,bodyAsyncJoinEv;
+    Stream branch[2];
+    GraphEvent forkEv,joinEv[2],asyncForkEv,asyncJoinEv;
     cudaStream_t queue,launch;
     cudaEvent_t ready=nullptr;
 
@@ -326,12 +326,12 @@ struct GpuEngine::Impl {
         try {
             // Exercise the actual addresses, shapes and epilogues outside
             // capture, with initialized scratch and no coordinate reads.
-            warmAll();
+            Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(true,true);
+            check(cudaPeekAtLastError());
         } catch (...) {
             warm=false;
             for(auto& g:graphs) g.reset();
             storage.swap(next);
-            activeRows=storage?storage->rows:0;
             throw;
         }
         warm=false;
@@ -340,35 +340,6 @@ struct GpuEngine::Impl {
         resetState<<<1,1,0,queue>>>(flags.p);
         next.reset();
         reserveCache();
-    }
-    std::vector<int> rowBuckets() const {
-        if (!storage) return {};
-        int full=storage->rows;
-        if (!graph || !hasBatchedRadial() || full<=192) return {full};
-        std::vector<int> out;
-        auto push=[&](int v) {
-            v=(v/64)*64;
-            if (v>=128 && v<full && (out.empty() || v>out.back())) out.push_back(v);
-        };
-        if (full<=768) {
-            push(full-192);
-            push(full-128);
-            push(full-64);
-        } else {
-            push(int(full*0.55));
-            push(int(full*0.70));
-            push(int(full*0.85));
-        }
-        out.push_back(full);
-        return out;
-    }
-    void warmAll() {
-        for (int bRows:rowBuckets()) {
-            activeRows=bRows;
-            Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(true,true);
-            check(cudaPeekAtLastError());
-        }
-        activeRows=storage->rows;
     }
     void reportFault() const {
         int code=*fault.host;
@@ -537,13 +508,13 @@ struct GpuEngine::Impl {
     }
     float* batchedRadialPtr(int layerIdx) {
         if (layerIdx==0) return storage->radInit;
-        return storage->radOut+size_t(layerIdx-1)*activeRows*6*params->L*params->C;
+        return storage->radOut+size_t(layerIdx-1)*storage->rows*6*params->L*params->C;
     }
     const float* batchedRadialBias(int layerIdx) {
         return layerIdx==0?nullptr:params->layers[layerIdx-1].radial.last.bias;
     }
     float* batchedRadVPtr(int layerIdx) {
-        return storage->radV+size_t(layerIdx)*activeRows*params->C;
+        return storage->radV+size_t(layerIdx)*storage->rows*params->C;
     }
     float* batchedBlkFirst(int i) {return storage->blkFirst[i];}
     float* batchedBlkLast(int i) {return storage->blkLast[i];}
@@ -552,43 +523,41 @@ struct GpuEngine::Impl {
     }
     void launchAsyncGatherLast(Batch b,const float* preX,const float* radPtr,const float* radBias,
                                float* drBuf,Planes px,Matrix lastMat,float* radVDst) {
-        if (warm || !graph) {
+        const int* actM=&window.p->count;
+        if (warm || !graph || inBody) {
             team(b.rows,GatherGrad{b,preX,radPtr,drBuf,px,radBias});
-            dense.run<true>(b.rows,lastMat,drBuf,radVDst,1.f,false,launch,warm,0);
+            dense.run<true>(b.rows,lastMat,drBuf,radVDst,1.f,false,launch,warm,0,actM);
             return;
         }
         cudaStream_t parent=launch;
-        auto& br=inBody?bodyBranch:branch;
-        auto& afev=inBody?bodyAsyncForkEv:asyncForkEv;
-        auto& ajev=inBody?bodyAsyncJoinEv:asyncJoinEv;
-        check(cudaEventRecord(afev.event,parent));
-        check(cudaStreamWaitEvent(br[1].stream,afev.event,0));
-        launch=br[1].stream;
+        check(cudaEventRecord(asyncForkEv.event,parent));
+        check(cudaStreamWaitEvent(branch[1].stream,asyncForkEv.event,0));
+        launch=branch[1].stream;
         try {
             team(b.rows,GatherGrad{b,preX,radPtr,drBuf,px,radBias});
-            dense.run<true>(b.rows,lastMat,drBuf,radVDst,1.f,false,launch,false,2);
+            dense.run<true>(b.rows,lastMat,drBuf,radVDst,1.f,false,launch,false,2,actM);
         } catch (...) {launch=parent; throw;}
-        check(cudaEventRecord(ajev.event,br[1].stream));
+        check(cudaEventRecord(asyncJoinEv.event,branch[1].stream));
         launch=parent;
     }
     void waitAsyncGatherLast() {
-        if (warm || !graph) return;
-        auto& ajev=inBody?bodyAsyncJoinEv:asyncJoinEv;
-        check(cudaStreamWaitEvent(launch,ajev.event,0));
+        if (warm || !graph || inBody) return;
+        check(cudaStreamWaitEvent(launch,asyncJoinEv.event,0));
     }
     template<class F> Batch beginBatchedForward(bool forces,F embedFn) {
         auto& s=*storage;
-        int rows=activeRows,S=int(params->layers.size())+1,C=params->C,B=params->B,Fdim=B+2*C,
+        int rows=s.rows,S=int(params->layers.size())+1,C=params->C,B=params->B,Fdim=B+2*C,
             R=6*params->L*C,nl=int(params->layers.size());
         Batch b{m.l,m.c,rows,window.p,s.edges.p,s.derivative.p};
+        const int* actM=&window.p->count;
         if (warm) {
             dense.runBatched<false>(rows,C,Fdim,S,radW1,int64_t(C)*Fdim,s.actFeatures,0,s.radA,int64_t(rows)*C,launch,true,0);
             dense.runBatched<false>(rows,C,C,S,radW2,int64_t(C)*C,s.radU,int64_t(rows)*C,s.radB,int64_t(rows)*C,launch,true,0);
-            dense.run<false>(rows,params->initial.last,s.radV,s.radInit,1.f,false,launch,true,0);
+            dense.run<false>(rows,params->initial.last,s.radV,s.radInit,1.f,false,launch,true,0,actM);
             dense.runBatched<false>(rows,R,C,nl,radW3,int64_t(R)*C,s.radV+size_t(rows)*C,int64_t(rows)*C,s.radOut,int64_t(rows)*R,launch,true,0);
             return b;
         }
-        GeometryPlan plan(m.n,m.l,s.rows,cacheMiB,reuse);
+        GeometryPlan plan(m.n,m.l,rows,cacheMiB,reuse);
         plan.slots=int(cacheBytes/plan.stride);
         plan.extra=cache.p;
         plan.scratch={s.rotation.p,s.order.p,src.p,dst.p};
@@ -610,7 +579,7 @@ struct GpuEngine::Impl {
                 dense.runBatched<false>(rows,C,C,S,radW2,int64_t(C)*C,s.radU,int64_t(rows)*C,s.radB,int64_t(rows)*C,launch,false,0);
                 batchedNormalizeL0Fast<false,false><<<dim3((rows+3)/4,S),128,0,launch>>>(
                     rows,C,S,s.radB,radB2,radN1G,radN1B,nullptr,s.radV);
-                dense.run<false>(rows,params->initial.last,s.radV,s.radInit,1.f,false,launch,false,0);
+                dense.run<false>(rows,params->initial.last,s.radV,s.radInit,1.f,false,launch,false,0,actM);
                 dense.runBatched<false>(rows,R,C,nl,radW3,int64_t(R)*C,s.radV+size_t(rows)*C,int64_t(rows)*C,s.radOut,int64_t(rows)*R,launch,false,0);
             });
         return b;
@@ -649,47 +618,48 @@ struct GpuEngine::Impl {
     }
     void so2(const Convolution& conv,Planes in,Planes out,bool back) {
         int rows=in.rows;
-        if (warm || !graph) {
-            gemm(rows,conv.m0,in.x,out.x,back,1.f,false);
-            gemm(rows,conv.fused[0],in.pair(1),out.pair(1),back,1.f,false);
-            gemm(rows,conv.fused[1],in.pair(2),out.pair(2),back,1.f,false);
+        const int* actM=&window.p->count;
+        if (warm || !graph || inBody) {
+            if (back) {
+                dense.run<true>(rows,conv.m0,in.x,out.x,1.f,false,launch,warm,0,actM);
+                dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,launch,warm,0,actM);
+                dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,launch,warm,0,actM);
+            } else {
+                dense.run<false>(rows,conv.m0,in.x,out.x,1.f,false,launch,warm,0,actM);
+                dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,launch,warm,0,actM);
+                dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,launch,warm,0,actM);
+            }
             return;
         }
         cudaStream_t parent=launch;
-        auto& br=inBody?bodyBranch:branch;
-        auto& fev=inBody?bodyForkEv:forkEv;
-        auto& jev=inBody?bodyJoinEv:joinEv;
-        check(cudaEventRecord(fev.event,parent));
-        check(cudaStreamWaitEvent(br[0].stream,fev.event,0));
-        check(cudaStreamWaitEvent(br[1].stream,fev.event,0));
+        check(cudaEventRecord(forkEv.event,parent));
+        check(cudaStreamWaitEvent(branch[0].stream,forkEv.event,0));
+        check(cudaStreamWaitEvent(branch[1].stream,forkEv.event,0));
         if (back) {
-            dense.run<true>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
-            dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,br[0].stream,false,1);
-            dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,br[1].stream,false,2);
+            dense.run<true>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0,actM);
+            dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,branch[0].stream,false,1,actM);
+            dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,branch[1].stream,false,2,actM);
         } else {
-            dense.run<false>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
-            dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,br[0].stream,false,1);
-            dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,br[1].stream,false,2);
+            dense.run<false>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0,actM);
+            dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,branch[0].stream,false,1,actM);
+            dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,branch[1].stream,false,2,actM);
         }
-        check(cudaEventRecord(jev[0].event,br[0].stream));
-        check(cudaEventRecord(jev[1].event,br[1].stream));
-        check(cudaStreamWaitEvent(parent,jev[0].event,0));
-        check(cudaStreamWaitEvent(parent,jev[1].event,0));
+        check(cudaEventRecord(joinEv[0].event,branch[0].stream));
+        check(cudaEventRecord(joinEv[1].event,branch[1].stream));
+        check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
+        check(cudaStreamWaitEvent(parent,joinEv[1].event,0));
     }
     template<class A,class B> void fork(A fa,B fb) {
-        if (warm || !graph) {fa(); fb(); return;}
+        if (warm || !graph || inBody) {fa(); fb(); return;}
         cudaStream_t parent=launch;
-        auto& br=inBody?bodyBranch:branch;
-        auto& fev=inBody?bodyForkEv:forkEv;
-        auto& jev=inBody?bodyJoinEv:joinEv;
-        check(cudaEventRecord(fev.event,parent));
-        check(cudaStreamWaitEvent(br[0].stream,fev.event,0));
-        launch=br[0].stream;
+        check(cudaEventRecord(forkEv.event,parent));
+        check(cudaStreamWaitEvent(branch[0].stream,forkEv.event,0));
+        launch=branch[0].stream;
         try {fa();} catch (...) {launch=parent; throw;}
-        check(cudaEventRecord(jev[0].event,br[0].stream));
+        check(cudaEventRecord(joinEv[0].event,branch[0].stream));
         launch=parent;
         fb();
-        check(cudaStreamWaitEvent(parent,jev[0].event,0));
+        check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
     }
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back,const float* residual=nullptr) {
         if (warm) return;
@@ -725,26 +695,11 @@ struct GpuEngine::Impl {
             if (maxChunks<=16) {
                 for (int idx=0;idx<maxChunks;idx++) {
                     int start=idx*rows;
+                    setSlot<<<1,1,0,launch>>>(window.p,flags.p,plan,start,first);
                     bool needPrep=first || !reuse || idx>plan.slots
                                   || (idx==plan.slots && maxChunks>plan.slots+1);
-                    if (idx==0) {
-                        setSlot<<<1,1,0,launch>>>(window.p,flags.p,plan,start,first);
-                        if (needPrep) prepare(launch);
-                        fn(b);
-                    } else {
-                        conditional(parent,body.stream,cudaGraphCondTypeIf,
-                            [&](auto h){setSlotIf<<<1,1,0,parent>>>(window.p,flags.p,plan,start,first,h);},
-                            [&](auto){
-                                struct BodyScope {
-                                    Impl& self; cudaStream_t prevStream; bool prevBody;
-                                    ~BodyScope() { self.launch=prevStream; self.inBody=prevBody; }
-                                } guard{*this,parent,inBody};
-                                launch=body.stream;
-                                inBody=true;
-                                if (needPrep) prepare(launch);
-                                fn(b);
-                            });
-                    }
+                    if (needPrep) prepare(launch);
+                    fn(b);
                 }
             } else {
                 conditional(parent,body.stream,cudaGraphCondTypeWhile,
@@ -792,10 +747,10 @@ struct GpuEngine::Impl {
             launch=queue;
             warm=true;
             try {
-                warmAll();
+                Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(true,true);
+                check(cudaPeekAtLastError());
             } catch (...) {
                 warm=false;
-                activeRows=storage?storage->rows:0;
                 throw;
             }
             warm=false;
@@ -805,31 +760,7 @@ struct GpuEngine::Impl {
             neighbors(xyz,box);
             Vec* fout=f?reinterpret_cast<Vec*>(f):nullptr;
             if (fout) check(cudaMemsetAsync(fout,0,m.n*sizeof(Vec),launch));
-            auto buckets=rowBuckets();
-            if (graph && buckets.size()>1) {
-                cudaStream_t parent=launch;
-                BucketTable table{int(buckets.size()),{}};
-                for (size_t bi=0;bi<buckets.size();++bi) table.limit[bi]=buckets[bi];
-                conditionalSwitch(parent,body.stream,unsigned(buckets.size()),
-                    [&](auto h){setBucketSwitch<<<1,1,0,parent>>>(flags.p,table,h);},
-                    [&](unsigned bi){
-                        struct BucketScope {
-                            Impl& self; cudaStream_t prevStream; bool prevBody; int prevRows;
-                            ~BucketScope() {
-                                self.launch=prevStream;
-                                self.inBody=prevBody;
-                                self.activeRows=prevRows;
-                            }
-                        } guard{*this,parent,inBody,activeRows};
-                        launch=body.stream;
-                        inBody=true;
-                        activeRows=buckets[bi];
-                        Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
-                    });
-            } else {
-                activeRows=storage->rows;
-                Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
-            }
+            Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
             check(cudaPeekAtLastError());
         };
         if (!graph) {launch=queue; run();}
@@ -882,18 +813,7 @@ std::string GpuEngine::edgeCheckpointing() const {
     if (state->storage && !state->storage->actLayers.empty()) return "single_chunk_activation_cache";
     return "recompute_per_chunk";
 }
-std::string GpuEngine::gemmPlanSummary() const {
-    std::string out=state->dense.planSummary();
-    auto buckets=state->rowBuckets();
-    if (buckets.size()>1) {
-        out+=";row_buckets=";
-        for (size_t i=0;i<buckets.size();++i) {
-            if (i) out+=',';
-            out+=std::to_string(buckets[i]);
-        }
-    }
-    return out;
-}
+std::string GpuEngine::gemmPlanSummary() const {return state->dense.planSummary();}
 const int* GpuEngine::deviceFailure() const {return &state->flags.p->invalid;}
 double GpuEngine::evaluate(const float* x,const float* box,float* f,void* stream,bool energy,const float* hostBox) {
     try {return state->evaluate(x,box,f,stream,energy,hostBox);}

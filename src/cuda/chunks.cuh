@@ -100,24 +100,6 @@ __global__ void setSlot(Window* w,GridState* g,GeometryPlan plan,int start,bool 
     Window current=start<g->total?plan.select(start,g->total,first):Window{start,0};
     useWindow(w,current,g,plan.retained(g->total));
 }
-__global__ void setSlotIf(Window* w,GridState* g,GeometryPlan plan,int start,bool first,
-                          cudaGraphConditionalHandle handle) {
-    bool active=start<g->total;
-    if (active) useWindow(w,plan.select(start,g->total,first),g,plan.retained(g->total));
-    cudaGraphSetConditional(handle,active);
-}
-struct BucketTable {
-    int count;
-    int limit[4];
-};
-__global__ void setBucketSwitch(const GridState* g,BucketTable t,cudaGraphConditionalHandle handle) {
-    int total=g->total;
-    unsigned idx=unsigned(t.count-1);
-    for (int i=0;i<t.count-1;++i) {
-        if (total<=t.limit[i]) {idx=unsigned(i); break;}
-    }
-    cudaGraphSetConditional(handle,idx);
-}
 __global__ void setSlotSingle(Window* w,GridState* g,GeometryPlan plan,int extraReuses) {
     Window current=0<g->total?plan.select(0,g->total,true):Window{0,0};
     useWindow(w,current,g,plan.retained(g->total));

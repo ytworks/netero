@@ -71,32 +71,4 @@ void conditional(cudaStream_t parent,cudaStream_t body,cudaGraphConditionalNodeT
     catch (...) {cudaStreamEndCapture(body,&sub); throw;}
     check(cudaStreamEndCapture(body,&sub));
 }
-template<class Set,class Body>
-void conditionalSwitch(cudaStream_t parent,cudaStream_t body,unsigned count,Set set,Body run) {
-    cudaStreamCaptureStatus state;
-    cudaGraph_t graph=nullptr;
-    check(cudaStreamGetCaptureInfo(parent,&state,nullptr,&graph));
-    cudaGraphConditionalHandle handle;
-    check(cudaGraphConditionalHandleCreate(&handle,graph,0,0));
-    set(handle);
-    const cudaGraphNode_t* deps=nullptr;
-    const cudaGraphEdgeData* edges=nullptr;
-    size_t depCount=0;
-    check(cudaStreamGetCaptureInfo(parent,&state,nullptr,&graph,&deps,&edges,&depCount));
-    cudaGraphNodeParams p{};
-    p.type=cudaGraphNodeTypeConditional;
-    p.conditional.type=cudaGraphCondTypeSwitch;
-    p.conditional.handle=handle;
-    p.conditional.size=count;
-    cudaGraphNode_t node;
-    check(cudaGraphAddNode(&node,graph,deps,edges,depCount,&p));
-    check(cudaStreamUpdateCaptureDependencies(parent,&node,nullptr,1,cudaStreamSetCaptureDependencies));
-    for (unsigned i=0;i<count;++i) {
-        cudaGraph_t sub=p.conditional.phGraph_out[i];
-        check(cudaStreamBeginCaptureToGraph(body,sub,nullptr,nullptr,0,cudaStreamCaptureModeThreadLocal));
-        try {run(i);}
-        catch (...) {cudaStreamEndCapture(body,&sub); throw;}
-        check(cudaStreamEndCapture(body,&sub));
-    }
-}
 }

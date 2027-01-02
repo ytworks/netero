@@ -33,7 +33,7 @@ EXPECTATIONS = {
     "test_tf32_advisory": "explicit cuBLASLt TF32, report finite differences separately",
     "test_while_multichunk_17": "16-chunk static vs 17-chunk WHILE graph capture, replay and Reference parity",
     "test_ozaki_advisory": "strict FP32 uses zero Ozaki plans; explicit cuBLASLt Ozaki matches Reference E/F",
-    "test_bucket_boundary_oscillation": "active-edge row buckets match Reference across all boundaries with zero host syncs and zero recaptures",
+    "test_bucket_boundary_oscillation": "device-predicated edge GEMMs match Reference across edge-count boundaries with zero host syncs and zero recaptures",
     "test_ccma_boundary": "checkpoint restore and replay boundary at 1024",
     "test_constraints": "equivalent constrained integration and error per bond",
     "test_ccma_npt": "volume moves and constraint tolerance",

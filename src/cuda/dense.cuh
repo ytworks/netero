@@ -1,6 +1,7 @@
 #pragma once
 #include "dense_plan.h"
 #include "ozaki.cuh"
+#include "predicated_gemm.cuh"
 #include "ops.h"
 #include <cublasLt.h>
 #include <cutlass/gemm/device/gemm.h>
@@ -179,15 +180,17 @@ struct Dense {
     cublasLtHandle_t handle{};
     using Key=std::tuple<int,int,int,bool,const float*,const float*>;
     using BatchKey=std::tuple<int,int,int,int,bool,int64_t,int64_t,int64_t,const float*>;
-    using AlgoKey=std::tuple<int,int,int,bool,bool>;
+    using AlgoKey=std::tuple<int,int,int,bool,bool,bool>;
     using WeightKey=std::tuple<const float*,bool,int,int>;
     using TransKey=std::tuple<const float*,int,int,int>;
     struct TunedAlgo {
-        bool useOzaki=false,useTransposed=false;
+        bool useOzaki=false,useTransposed=false,usePred=false,predUse32=false;
+        int predSplitK=1;
         cublasLtMatmulAlgo_t algo{};
         float ms=1e30f;
     };
     std::map<Key,std::unique_ptr<LtPlan>> plans;
+    std::map<Key,std::unique_ptr<PredPlan>> predPlans;
     std::map<BatchKey,std::unique_ptr<LtPlan>> batchPlans;
     std::map<Key,std::unique_ptr<OzakiPlan>> ozPlans;
     std::map<WeightKey,std::unique_ptr<OzakiWeight>> ozWeights;
@@ -221,10 +224,12 @@ struct Dense {
         size_t nnFwd=0;
         for (const auto& [_,p]:plans) if (p && p->useTransposed) ++nnFwd;
         for (const auto& [_,p]:batchPlans) if (p && p->useTransposed) ++nnFwd;
+        for (const auto& [_,p]:predPlans) if (p && p->useTransposed) ++nnFwd;
         std::ostringstream os;
         os << "backend=" << mode << ";math=" << mathMode
            << ";ozaki_plans=" << ozPlans.size()
            << ";batched_plans=" << batchPlans.size()
+           << ";pred_plans=" << predPlans.size()
            << ";nn_fwd=" << (nnFwd > 0 ? 1 : 0);
         if (!ozPlans.empty()) {
             std::set<std::tuple<int,int,int,bool>> shapes;
@@ -240,7 +245,7 @@ struct Dense {
         }
         return os.str();
     }
-    ~Dense(){ozPlans.clear(); ozWeights.clear(); batchPlans.clear(); plans.clear(); transWeights.clear(); if (handle) cublasLtDestroy(handle);}
+    ~Dense(){ozPlans.clear(); ozWeights.clear(); predPlans.clear(); batchPlans.clear(); plans.clear(); transWeights.clear(); if (handle) cublasLtDestroy(handle);}
     const float* getTransposedWeight(const float* src,int n,int k,int batch,cudaStream_t stream,bool& created) {
         created=false;
         auto tk=TransKey{src,n,k,batch};
@@ -372,8 +377,13 @@ struct Dense {
         for (int s=0;s<3;++s) if (!ozScratch[s].ensure(m,n,k)) return false;
         return true;
     }
+    bool predEligible(int m,int n,int k,float alpha,bool add,const int* activeM) const {
+        return mode=="cublaslt" && !tf32 && !ozakiMode && !forceSeparate && activeM!=nullptr &&
+               alpha==1.f && !add && m>=128 && n>=256 && (n%128)==0 && k>=128 && (k%8)==0;
+    }
     template<bool Back> void run(int m,Matrix a,const float* input,float* dest,float alpha,
-                                 bool add,cudaStream_t stream,bool warm,int wsSlot=0) {
+                                 bool add,cudaStream_t stream,bool warm,int wsSlot=0,
+                                 const int* activeM=nullptr) {
         int n=Back?a.k:a.n,k=Back?a.n:a.k;
         auto bias=Back?nullptr:a.bias;
         float beta=add?1:0;
@@ -383,6 +393,11 @@ struct Dense {
             auto oit=ozPlans.find(key);
             if (oit!=ozPlans.end()) {
                 if (!warm) oit->second->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
+                return;
+            }
+            auto ppit=predPlans.find(key);
+            if (ppit!=predPlans.end()) {
+                if (!warm) ppit->second->run(input,dest,ws,activeM,m,stream);
                 return;
             }
             auto it=plans.find(key);
@@ -395,8 +410,23 @@ struct Dense {
             };
             if (it==plans.end()) {
                 if (!warm) throw std::logic_error("unexpected UMA matrix shape during execution");
-                auto algoKey=AlgoKey{m,n,k,Back,bias!=nullptr};
+                bool canPred=predEligible(m,n,k,alpha,add,activeM);
+                auto algoKey=AlgoKey{m,n,k,Back,bias!=nullptr,canPred};
                 auto ait=tunedAlgos.find(algoKey);
+                if (ait!=tunedAlgos.end() && ait->second.usePred && canPred) {
+                    const float* wPtr=a.w;
+                    bool created=false;
+                    if (!Back) wPtr=getTransposedWeight(a.w,n,k,1,stream,created);
+                    if (wPtr) {
+                        auto pp=std::make_unique<PredPlan>();
+                        pp->execW=wPtr; pp->bias=bias; pp->m=m; pp->n=n; pp->k=k;
+                        pp->splitK=ait->second.predSplitK; pp->use32=ait->second.predUse32;
+                        pp->useTransposed=!Back;
+                        pp->run(input,dest,ws,nullptr,m,stream);
+                        predPlans.emplace(key,std::move(pp));
+                        return;
+                    }
+                }
                 if (ait!=tunedAlgos.end() && ait->second.useOzaki && ozakiEnabled && ozakiEligible(m,n,k)) {
                     if (ensureOzakiScratch(m,n,k)) {
                         if (auto* ow=getOzakiWeight(a.w,Back,n,k,stream)) {
@@ -414,9 +444,9 @@ struct Dense {
                 float bestSimtMs=1e30f;
                 bool simtTimed=false;
                 auto attempt=[&](bool fused) {
-                    auto ak=AlgoKey{m,n,k,Back,fused && bias!=nullptr};
+                    auto ak=AlgoKey{m,n,k,Back,fused && bias!=nullptr,canPred};
                     auto ta=tunedAlgos.find(ak);
-                    if (ta!=tunedAlgos.end() && !ta->second.useOzaki) {
+                    if (ta!=tunedAlgos.end() && !ta->second.useOzaki && !ta->second.usePred) {
                         bool wantT=(!Back && !tf32 && ta->second.useTransposed);
                         const float* wPtr=a.w;
                         bool created=false;
@@ -465,7 +495,7 @@ struct Dense {
                     }
                     bestSimtMs=bestMs;
                     simtTimed=shouldTime;
-                    if (shouldTime) tunedAlgos[ak]={false,pickedTransposed,candidate->result.algo,bestMs};
+                    if (shouldTime) tunedAlgos[ak]={false,pickedTransposed,false,false,1,candidate->result.algo,bestMs};
                     plan=std::move(candidate);
                     return true;
                 };
@@ -476,6 +506,44 @@ struct Dense {
                     throw std::runtime_error(std::string(error.what())+" (m="+std::to_string(m)+
                         ", n="+std::to_string(n)+", k="+std::to_string(k)+
                         (Back?", adjoint":", forward")+(tf32?", tf32)":", fp32)"));
+                }
+                if (plan && simtTimed && canPred && route!=LtRoute::SeparateBias) {
+                    const float* wPtr=Back?a.w:nullptr;
+                    bool created=false;
+                    if (!Back) wPtr=getTransposedWeight(a.w,n,k,1,stream,created);
+                    if (wPtr) {
+                        int tuneM=std::max(1,(m*7)/8);
+                        int kTotal=k>>3;
+                        LtEvent e0,e1;
+                        float bestPredMs=1e30f;
+                        int bestSk=1; bool bestUse32=false; bool foundPred=false;
+                        for (bool use32:{false,true}) {
+                            for (int sk:{1,2,4,6,8}) {
+                                if (sk>kTotal) continue;
+                                if (sk>1 && (!ws || size_t(sk)*m*n*sizeof(float)>workspaceBytes)) continue;
+                                launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,use32,nullptr,tuneM,stream);
+                                launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,use32,nullptr,tuneM,stream);
+                                checkCudaLt(cudaEventRecord(e0.handle,stream));
+                                for (int r=0;r<6;++r)
+                                    launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,use32,nullptr,tuneM,stream);
+                                checkCudaLt(cudaEventRecord(e1.handle,stream));
+                                checkCudaLt(cudaEventSynchronize(e1.handle));
+                                float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,e0.handle,e1.handle));
+                                if (!foundPred || ms<bestPredMs) {
+                                    bestPredMs=ms; bestSk=sk; bestUse32=use32; foundPred=true;
+                                }
+                            }
+                        }
+                        if (foundPred && bestPredMs<bestSimtMs) {
+                            auto pp=std::make_unique<PredPlan>();
+                            pp->execW=wPtr; pp->bias=bias; pp->m=m; pp->n=n; pp->k=k;
+                            pp->splitK=bestSk; pp->use32=bestUse32; pp->useTransposed=!Back;
+                            tunedAlgos[algoKey]={false,!Back,true,bestUse32,bestSk,{},bestPredMs};
+                            predPlans.emplace(key,std::move(pp));
+                            return;
+                        }
+                        if (created) dropTransposedWeight(a.w,n,k,1);
+                    }
                 }
                 if (plan && (simtTimed || ozakiForce) && ozakiEnabled && ozakiEligible(m,n,k) &&
                     route!=LtRoute::SeparateBias && ensureOzakiScratch(m,n,k)) {
@@ -535,7 +603,7 @@ struct Dense {
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
                                         float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
                                         if (ozakiForce || ozMs<bestSimtMs*0.90f) {
-                                            tunedAlgos[algoKey]={true,false,bestOzAlgo,ozMs};
+                                            tunedAlgos[algoKey]={true,false,false,false,1,bestOzAlgo,ozMs};
                                             ozPlans.emplace(key,std::move(op));
                                             cublasLtMatmulPreferenceDestroy(pref);
                                             return;
