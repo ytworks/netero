@@ -293,7 +293,7 @@ struct OzakiPlan {
 inline bool ozakiEligible(int m, int n, int k) {
     return (m & 3) == 0 && (n & 3) == 0 && (k & 15) == 0 &&
            k >= 256 && k <= 16384 &&
-           size_t(m) * size_t(n) * size_t(k) >= 32000000ull;
+           size_t(m) * size_t(n) * size_t(k) >= 64000000ull;
 }
 
 }

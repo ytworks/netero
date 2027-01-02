@@ -195,6 +195,8 @@ struct Engine::Impl {
     float* batchedBlkFirst(int) {return nullptr;}
     float* batchedBlkLast(int) {return nullptr;}
     void zeroDerivative(int) {}
+    void launchAsyncGatherLast(Batch,const float*,const float*,const float*,float*,Planes,Matrix,float*) {}
+    void waitAsyncGatherLast() {}
     void finishBatchedBackward(Batch,float*,Vec*) {}
     float* edgeCache(int) {return nullptr;}
     float* nodeCache(int) {return nullptr;}

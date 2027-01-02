@@ -504,19 +504,18 @@ __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
     }
 }
 
-// Degree-merged warp-level float4 GatherRadial: 1 warp per (edge r, degree l)
-// reads nodes[src/dst, l, 0..2l] once across all 2*lim+1 m values (4.6x fewer node reads)
-// and reads radial once per +-mh pair.
-__global__ void gatherRadialFast(Batch b, const float* nodes,
+// Warp-level float4 GatherRadial: 1 warp per (edge r, lm index) broadcasts
+// rot(r,l,m)[k].v once across all 128 channels (for both src and dst halves).
+__global__ void gatherRadialFast(Batch b, int M, const float* nodes,
                                  const float* radial, const float* radBias, Planes out) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int numL = b.L + 1;
     int idx = blockIdx.x * 4 + warp;
-    if (idx >= b.rows * numL) return;
-    int r = idx / numL, l = idx - r * numL;
-    int lim = l < 2 ? l : 2;
-    int numM = 2 * lim + 1;
+    int total = b.rows * M;
+    if (idx >= total) return;
+    int r = idx / M, lm = idx - r * M;
+    int l, m;
+    harmonics(b.L, lm, l, m);
     int c = b.c, c4 = c >> 2;
     int ch4 = blockIdx.y * 32 + lane;
     bool active = ch4 < c4;
@@ -525,63 +524,40 @@ __global__ void gatherRadialFast(Batch b, const float* nodes,
     if (r >= b.window->count) {
         if (active) {
             float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
-            for (int m = -lim; m <= lim; ++m) {
-                *reinterpret_cast<float4*>(&out.at(r, l, m, ch)) = z;
-                *reinterpret_cast<float4*>(&out.at(r, l, m, c + ch)) = z;
-            }
+            *reinterpret_cast<float4*>(&out.at(r, l, m, ch)) = z;
+            *reinterpret_cast<float4*>(&out.at(r, l, m, c + ch)) = z;
         }
         return;
     }
     const Edge& e = b.edge(r);
     int K = 2 * l + 1;
-    int H = numL * numL;
-    float rv[5];
-    #pragma unroll
-    for (int mi = 0; mi < 5; ++mi) {
-        if (mi < numM) {
-            const Jet* d = b.rot(r, l, mi - lim);
-            rv[mi] = lane < K ? d[lane].v : 0.f;
-        } else {
-            rv[mi] = 0.f;
+    const Jet* d = b.rot(r, l, m);
+    float rv = lane < K ? d[lane].v : 0.f;
+    int H = (b.L + 1) * (b.L + 1);
+    size_t srcBase = (size_t(e.src) * H + l * l) * c + ch;
+    size_t dstBase = (size_t(e.dst) * H + l * l) * c + ch;
+    float4 accS = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 accD = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k = 0; k < K; ++k) {
+        float wv = __shfl_sync(0xffffffffu, rv, k);
+        if (active) {
+            float4 ns = *reinterpret_cast<const float4*>(nodes + srcBase + size_t(k) * c);
+            float4 nd = *reinterpret_cast<const float4*>(nodes + dstBase + size_t(k) * c);
+            accS.x += wv * ns.x; accS.y += wv * ns.y; accS.z += wv * ns.z; accS.w += wv * ns.w;
+            accD.x += wv * nd.x; accD.y += wv * nd.y; accD.z += wv * nd.z; accD.w += wv * nd.w;
         }
     }
-    for (int side = 0; side < 2; ++side) {
-        int atom = side ? e.dst : e.src;
-        int chOff = side ? (c + ch) : ch;
-        size_t nodeBase = (size_t(atom) * H + l * l) * c + ch;
-        float4 acc[5];
-        #pragma unroll
-        for (int mi = 0; mi < 5; ++mi) acc[mi] = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int k = 0; k < K; ++k) {
-            float4 nv = active ? *reinterpret_cast<const float4*>(nodes + nodeBase + size_t(k) * c)
-                               : make_float4(0.f, 0.f, 0.f, 0.f);
-            #pragma unroll
-            for (int mi = 0; mi < 5; ++mi) {
-                if (mi < numM) {
-                    float wv = __shfl_sync(0xffffffffu, rv[mi], k);
-                    acc[mi].x += wv * nv.x; acc[mi].y += wv * nv.y;
-                    acc[mi].z += wv * nv.z; acc[mi].w += wv * nv.w;
-                }
-            }
+    if (active) {
+        float4 radS = *reinterpret_cast<const float4*>(radial + b.radial(r, l, m, ch));
+        float4 radD = *reinterpret_cast<const float4*>(radial + b.radial(r, l, m, c + ch));
+        if (radBias) {
+            radS = add4(radS, *reinterpret_cast<const float4*>(radBias + b.radial(0, l, m, ch)));
+            radD = add4(radD, *reinterpret_cast<const float4*>(radBias + b.radial(0, l, m, c + ch)));
         }
-        if (active) {
-            for (int mh = 0; mh <= lim; ++mh) {
-                float4 rad = *reinterpret_cast<const float4*>(radial + b.radial(r, l, mh, chOff));
-                if (radBias)
-                    rad = add4(rad, *reinterpret_cast<const float4*>(radBias + b.radial(0, l, mh, chOff)));
-                if (mh == 0) {
-                    float4 a0 = acc[lim];
-                    *reinterpret_cast<float4*>(&out.at(r, l, 0, chOff)) =
-                        make_float4(a0.x * rad.x, a0.y * rad.y, a0.z * rad.z, a0.w * rad.w);
-                } else {
-                    float4 ap = acc[lim + mh], am = acc[lim - mh];
-                    *reinterpret_cast<float4*>(&out.at(r, l, mh, chOff)) =
-                        make_float4(ap.x * rad.x, ap.y * rad.y, ap.z * rad.z, ap.w * rad.w);
-                    *reinterpret_cast<float4*>(&out.at(r, l, -mh, chOff)) =
-                        make_float4(am.x * rad.x, am.y * rad.y, am.z * rad.z, am.w * rad.w);
-                }
-            }
-        }
+        *reinterpret_cast<float4*>(&out.at(r, l, m, ch)) =
+            make_float4(accS.x * radS.x, accS.y * radS.y, accS.z * radS.z, accS.w * radS.w);
+        *reinterpret_cast<float4*>(&out.at(r, l, m, c + ch)) =
+            make_float4(accD.x * radD.x, accD.y * radD.y, accD.z * radD.z, accD.w * radD.w);
     }
 }
 

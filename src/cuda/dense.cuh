@@ -205,8 +205,9 @@ struct Dense {
             float bestMs=1e30f; bool found=false; cublasLtMatmulAlgo_t bestAlgo{};
             auto eval=[&](const cublasLtMatmulAlgo_t& algo) {
                 if (!supported(mult(*plan,algo))) return;
+                checkBlas(mult(*plan,algo));
                 checkCudaLt(cudaEventRecord(ev0.handle,stream));
-                for (int rep=0;rep<4;++rep) checkBlas(mult(*plan,algo));
+                for (int rep=0;rep<6;++rep) checkBlas(mult(*plan,algo));
                 checkCudaLt(cudaEventRecord(ev1.handle,stream));
                 checkCudaLt(cudaEventSynchronize(ev1.handle));
                 float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,ev0.handle,ev1.handle));
@@ -333,8 +334,9 @@ struct Dense {
                             bestAlgo=algo; found=true;
                             return true;
                         }
+                        checkBlas(multiplyAlgo(*candidate,algo));
                         checkCudaLt(cudaEventRecord(ev0->handle,stream));
-                        for (int rep=0;rep<4;rep++)
+                        for (int rep=0;rep<6;rep++)
                             checkBlas(multiplyAlgo(*candidate,algo));
                         checkCudaLt(cudaEventRecord(ev1->handle,stream));
                         checkCudaLt(cudaEventSynchronize(ev1->handle));
@@ -402,8 +404,9 @@ struct Dense {
                                     float bestGMs=1e30f; bool foundOz=false; cublasLtMatmulAlgo_t bestOzAlgo{};
                                     auto evalOz=[&](const cublasLtMatmulAlgo_t& cand) {
                                         if (op->runGemm(handle,ozScratch[wsSlot],cand,ws,workspaceBytes,stream)!=CUBLAS_STATUS_SUCCESS) return;
+                                        checkBlas(op->runGemm(handle,ozScratch[wsSlot],cand,ws,workspaceBytes,stream));
                                         checkCudaLt(cudaEventRecord(e0.handle,stream));
-                                        for (int r=0;r<4;++r)
+                                        for (int r=0;r<6;++r)
                                             checkBlas(op->runGemm(handle,ozScratch[wsSlot],cand,ws,workspaceBytes,stream));
                                         checkCudaLt(cudaEventRecord(e1.handle,stream));
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
@@ -434,13 +437,14 @@ struct Dense {
                                     if (foundOz) {
                                         op->algo=bestOzAlgo;
                                         op->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
+                                        op->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
                                         checkCudaLt(cudaEventRecord(e0.handle,stream));
-                                        for (int r=0;r<4;++r)
+                                        for (int r=0;r<6;++r)
                                             op->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
                                         checkCudaLt(cudaEventRecord(e1.handle,stream));
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
                                         float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
-                                        if (ozMs<bestSimtMs*0.97f) {
+                                        if (ozMs<bestSimtMs*0.90f) {
                                             tunedAlgos[algoKey]={true,bestOzAlgo,ozMs};
                                             ozPlans.emplace(key,std::move(op));
                                             cublasLtMatmulPreferenceDestroy(pref);

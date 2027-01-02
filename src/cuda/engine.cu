@@ -153,7 +153,7 @@ struct GpuEngine::Impl {
     std::array<Capture,4> graphs;
     Stream capture,body,geometryStream;
     Stream branch[2];
-    GraphEvent forkEv,joinEv[2];
+    GraphEvent forkEv,joinEv[2],asyncForkEv,asyncJoinEv;
     cudaStream_t queue,launch;
     cudaEvent_t ready=nullptr;
 
@@ -386,8 +386,9 @@ struct GpuEngine::Impl {
             }
         } else if constexpr (std::is_same_v<F,GatherRadial>) {
             if (f.b.c%4==0) {
-                dim3 grid((f.b.rows*(f.b.L+1)+3)/4,((f.b.c>>2)+31)/32);
-                gatherRadialFast<<<grid,128,0,launch>>>(f.b,f.nodes,f.radial,f.radBias,f.out);
+                int M=5*f.b.L-1;
+                dim3 grid((f.b.rows*M+3)/4,((f.b.c>>2)+31)/32);
+                gatherRadialFast<<<grid,128,0,launch>>>(f.b,M,f.nodes,f.radial,f.radBias,f.out);
                 return;
             }
         } else if constexpr (std::is_same_v<F,Gate>) {
@@ -502,6 +503,28 @@ struct GpuEngine::Impl {
     float* batchedBlkLast(int i) {return storage->blkLast[i];}
     void zeroDerivative(int rows) {
         if (!warm) check(cudaMemsetAsync(storage->derivative.p,0,size_t(rows)*sizeof(Vec),launch));
+    }
+    void launchAsyncGatherLast(Batch b,const float* preX,const float* radPtr,const float* radBias,
+                               float* drBuf,Planes px,Matrix lastMat,float* radVDst) {
+        if (warm || !graph) {
+            team(b.rows,GatherGrad{b,preX,radPtr,drBuf,px,radBias});
+            dense.run<true>(b.rows,lastMat,drBuf,radVDst,1.f,false,launch,warm,0);
+            return;
+        }
+        cudaStream_t parent=launch;
+        check(cudaEventRecord(asyncForkEv.event,parent));
+        check(cudaStreamWaitEvent(branch[1].stream,asyncForkEv.event,0));
+        launch=branch[1].stream;
+        try {
+            team(b.rows,GatherGrad{b,preX,radPtr,drBuf,px,radBias});
+            dense.run<true>(b.rows,lastMat,drBuf,radVDst,1.f,false,launch,false,2);
+        } catch (...) {launch=parent; throw;}
+        check(cudaEventRecord(asyncJoinEv.event,branch[1].stream));
+        launch=parent;
+    }
+    void waitAsyncGatherLast() {
+        if (warm || !graph) return;
+        check(cudaStreamWaitEvent(launch,asyncJoinEv.event,0));
     }
     template<class F> Batch beginBatchedForward(bool forces,F embedFn) {
         auto& s=*storage;

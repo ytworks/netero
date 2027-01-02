@@ -268,6 +268,7 @@ public:
             head(x,forces,energy);
             if (!forces) return;
             run.zeroDerivative(rows);
+            bool pendingGather=false;
             for (int i=int(p.layers.size())-1;i>=0;i--) {
                 const Layer& block=p.layers[i];
                 x-=2*a.stride;
@@ -276,6 +277,7 @@ public:
                 float* nodeBuf=run.nodeCache(i);
                 float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
                 if (!nodeBuf) norm(n,block.preEdge,x,preX,nullptr,p.csd);
+                if (pendingGather) {run.waitAsyncGatherLast(); pendingGather=false;}
                 float* radPtr=run.batchedRadialPtr(i+1);
                 const float* radBias=run.batchedRadialBias(i+1);
                 Planes px{e.gathered,L,2*c,rows,0},py{run.batchedBlkFirst(i),L,c,rows,L};
@@ -284,14 +286,12 @@ public:
                 so2(block.conv[1],plast,pz,true);
                 run.map(rows,c,Gate{py,pz,nullptr,nullptr,true});
                 so2(block.conv[0],py,px,true);
-                run.fork(
-                    [&]{run.map(n,w,Segments{b,px,radPtr,a.delta,6.f,false,radBias,true,nullptr});},
-                    [&]{
-                        run.team(rows,GatherGrad{b,preX,radPtr,e.dr,px,radBias});
-                        linear(rows,block.radial.last,e.dr,run.batchedRadVPtr(i+1),true);
-                    });
+                run.launchAsyncGatherLast(b,preX,radPtr,radBias,e.dr,px,block.radial.last,run.batchedRadVPtr(i+1));
+                pendingGather=true;
+                run.map(n,w,Segments{b,px,radPtr,a.delta,6.f,false,radBias,true,nullptr});
                 norm(n,block.preEdge,x,a.grad,a.delta,nullptr,true);
             }
+            if (pendingGather) run.waitAsyncGatherLast();
             Planes dinit{e.dr,L,c,rows,0};
             run.team(rows,ScatterGrad{b,initRad,dinit,a.grad,6.f,true,true});
             linear(rows,p.initial.last,e.dr,run.batchedRadVPtr(0),true);
