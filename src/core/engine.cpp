@@ -186,6 +186,8 @@ struct Engine::Impl {
         }
     }
     float* edgeCache(int) {return nullptr;}
+    float* nodeCache(int) {return nullptr;}
+    float* sharedFeatures() {return nullptr;}
     void zero(float* x,size_t n) {std::fill_n(x,n,0.f);}
     void copy(float* y,const float* x,size_t n) {std::copy_n(x,n,y);}
     void energy(const float* e,int n) {

@@ -192,34 +192,61 @@ struct Dense {
                     int count=candidate->heuristics(handle,results,16);
                     if (count<=0) return false;
                     bool shouldTime=size_t(m)*n*k>=1000000ull && count>1;
-                    int tested=0,bestIdx=-1;
+                    int tested=0;
+                    bool found=false;
                     float bestMs=1e30f;
+                    cublasLtMatmulAlgo_t bestAlgo{};
                     std::unique_ptr<LtEvent> ev0,ev1;
                     if (shouldTime) {
                         ev0=std::make_unique<LtEvent>();
                         ev1=std::make_unique<LtEvent>();
                     }
-                    for (int i=0;i<count && tested<10;i++) {
-                        if (results[i].state!=CUBLAS_STATUS_SUCCESS ||
-                            results[i].workspaceSize>workspaceBytes) continue;
-                        if (!supported(multiplyAlgo(*candidate,results[i].algo))) continue;
+                    auto evalCandidate=[&](const cublasLtMatmulAlgo_t& algo) {
+                        if (!supported(multiplyAlgo(*candidate,algo))) return false;
                         ++tested;
                         if (!shouldTime) {
-                            bestIdx=i;
-                            break;
+                            bestAlgo=algo; found=true;
+                            return true;
                         }
                         checkCudaLt(cudaEventRecord(ev0->handle,stream));
                         for (int rep=0;rep<2;rep++)
-                            checkBlas(multiplyAlgo(*candidate,results[i].algo));
+                            checkBlas(multiplyAlgo(*candidate,algo));
                         checkCudaLt(cudaEventRecord(ev1->handle,stream));
                         checkCudaLt(cudaEventSynchronize(ev1->handle));
                         float ms=0;
                         checkCudaLt(cudaEventElapsedTime(&ms,ev0->handle,ev1->handle));
-                        if (ms<bestMs) {bestMs=ms; bestIdx=i;}
+                        if (!found || ms<bestMs) {bestMs=ms; bestAlgo=algo; found=true;}
+                        return true;
+                    };
+                    for (int i=0;i<count && tested<10;i++) {
+                        if (results[i].state!=CUBLAS_STATUS_SUCCESS ||
+                            results[i].workspaceSize>workspaceBytes) continue;
+                        if (!evalCandidate(results[i].algo)) continue;
+                        if (!shouldTime) break;
+                        if (i<4 && !tf32) {
+                            int skSup=0; size_t ret=0;
+                            if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
+                                    CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
+                                && skSup) {
+                                for (int sk:{2,4}) {
+                                    cublasLtMatmulAlgo_t alt=results[i].algo;
+                                    uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                                    cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
+                                    cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
+                                    cublasLtMatmulHeuristicResult_t chk{};
+                                    if (cublasLtMatmulAlgoCheck(handle,candidate->op,candidate->w,candidate->x,
+                                            candidate->y,candidate->y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
+                                        && chk.workspaceSize<=workspaceBytes)
+                                        evalCandidate(alt);
+                                }
+                            }
+                        }
                     }
-                    if (bestIdx<0) return false;
-                    candidate->result=results[bestIdx];
-                    tunedAlgos[algoKey]=candidate->result.algo;
+                    if (!found) return false;
+                    candidate->result.algo=bestAlgo;
+                    candidate->result.state=CUBLAS_STATUS_SUCCESS;
+                    candidate->result.workspaceSize=workspaceBytes;
+                    tunedAlgos[algoKey]=bestAlgo;
                     plan=std::move(candidate);
                     return true;
                 };

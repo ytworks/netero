@@ -21,8 +21,8 @@ __device__ inline float warpDownSum32(float v) {
     return v;
 }
 
-// Warp-cooperative float4 Segments: 4 warps per (atom, l) split edges in
-// deterministic stride-4 order, reuse x and radial across all 2l+1 k-slices,
+// 8-warp (256-thread) float4 Segments: 8 warps per (atom, l) split edges in
+// deterministic stride-8 order, reuse x and radial across all 2l+1 k-slices,
 // and broadcast rot(r,l,m)[k].v once per warp.
 template<bool HasRadial, bool Initial, int MaxK>
 __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
@@ -52,7 +52,7 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         const int* offsets = side ? g.srcOffsets : g.dstOffsets;
         int beg = offsets[atom], end = offsets[atom + 1];
         int chOff = HasRadial ? ((side ? 0 : c) + ch) : ch;
-        for (int p = beg + warp; p < end; p += 4) {
+        for (int p = beg + warp; p < end; p += 8) {
             int r = side ? g.bySrc[p] : p;
             float envScale = 1.f;
             if constexpr (!HasRadial) {
@@ -85,7 +85,7 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         }
     }
 
-    __shared__ float4 sh[3][MaxK][32];
+    __shared__ float4 sh[7][MaxK][32];
     if (warp > 0) {
         #pragma unroll
         for (int k = 0; k < MaxK; ++k) {
@@ -99,9 +99,10 @@ __global__ void segmentsFast(int n, Batch b, Planes x, const float* radial,
         #pragma unroll
         for (int k = 0; k < MaxK; ++k) {
             if (k < K) {
-                float4 s = add4(add4(acc[k], sh[0][k][lane]), add4(sh[1][k][lane], sh[2][k][lane]));
+                float4 s0 = add4(add4(acc[k], sh[0][k][lane]), add4(sh[1][k][lane], sh[2][k][lane]));
+                float4 s1 = add4(add4(sh[3][k][lane], sh[4][k][lane]), add4(sh[5][k][lane], sh[6][k][lane]));
                 float4* dst = reinterpret_cast<float4*>(out + base + size_t(k) * c);
-                *dst = add4(*dst, s);
+                *dst = add4(*dst, add4(s0, s1));
             }
         }
     }
@@ -151,7 +152,114 @@ __global__ void normalizeL0Fast(int rows, int c, Norm weights,
     }
 }
 
-// Vectorized float4 equivariant RMSNorm for L > 0 (c % 4 == 0).
+// Register-cached 256-thread float4 RMSNorm for c == 128 and L in {2, 4}.
+// Reads x (and dy) once from global memory; 1 __syncthreads() fwd, 2 bwd.
+template<bool HasDy, bool HasCsd, bool Add, int Ldeg>
+__global__ void normalizeLFastReg(Norm weights, const float* x,
+                                  const float* dy, const float* csd, float* y) {
+    constexpr int H = (Ldeg + 1) * (Ldeg + 1);
+    constexpr int w4 = H * 32;
+    constexpr int MaxV = (w4 + 255) / 256;
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    size_t base = size_t(row) * H * 128;
+    const float4* x4 = reinterpret_cast<const float4*>(x + base);
+    const float4* dy4 = HasDy ? reinterpret_cast<const float4*>(dy + base) : nullptr;
+    float4* y4 = reinterpret_cast<float4*>(y + base);
+    const float4* gamma4 = reinterpret_cast<const float4*>(weights.gamma);
+    const float4* bias4 = reinterpret_cast<const float4*>(weights.bias);
+    const float4* csd4 = HasCsd ? reinterpret_cast<const float4*>(csd) : nullptr;
+
+    float4 xv[MaxV];
+    #pragma unroll
+    for (int p = 0; p < MaxV; ++p) {
+        int idx = tid + p * 256;
+        xv[p] = idx < w4 ? x4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if (warp == 0) {
+        float mean = warpSum32(xv[0].x + xv[0].y + xv[0].z + xv[0].w) * (1.f / 128.f);
+        xv[0] = make_float4(xv[0].x - mean, xv[0].y - mean, xv[0].z - mean, xv[0].w - mean);
+    }
+    float sq = 0.f;
+    #pragma unroll
+    for (int p = 0; p < MaxV; ++p) {
+        int idx = tid + p * 256;
+        if (idx < w4) {
+            int l = degree(idx >> 5);
+            float4 u = xv[p];
+            sq += (u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w) / float(2 * l + 1);
+        }
+    }
+    sq = warpDownSum32(sq);
+    __shared__ float shSq[8];
+    if (lane == 0) shSq[warp] = sq;
+    __syncthreads();
+    float totSq = (shSq[0] + shSq[1]) + (shSq[2] + shSq[3]) + (shSq[4] + shSq[5]) + (shSq[6] + shSq[7]);
+    float inv = 1.f / sqrtf(1.e-5f + totSq / float((Ldeg + 1) * 128));
+
+    if constexpr (!HasDy) {
+        #pragma unroll
+        for (int p = 0; p < MaxV; ++p) {
+            int idx = tid + p * 256;
+            if (idx < w4) {
+                int h = idx >> 5, ch = idx & 31;
+                int l = degree(h);
+                float4 u = xv[p];
+                float4 g = gamma4[l * 32 + ch];
+                float4 outv = make_float4(inv * u.x * g.x, inv * u.y * g.y,
+                                          inv * u.z * g.z, inv * u.w * g.w);
+                if (h == 0) {
+                    outv = add4(outv, bias4[ch]);
+                    if constexpr (HasCsd) outv = add4(outv, csd4[ch]);
+                }
+                y4[idx] = Add ? add4(y4[idx], outv) : outv;
+            }
+        }
+    } else {
+        float4 av[MaxV];
+        float proj = 0.f, avg = 0.f;
+        #pragma unroll
+        for (int p = 0; p < MaxV; ++p) {
+            int idx = tid + p * 256;
+            if (idx < w4) {
+                int h = idx >> 5, ch = idx & 31;
+                int l = degree(h);
+                float4 d = dy4[idx];
+                float4 g = gamma4[l * 32 + ch];
+                float4 a = make_float4(d.x * g.x, d.y * g.y, d.z * g.z, d.w * g.w);
+                av[p] = a;
+                float4 u = xv[p];
+                proj += a.x * u.x + a.y * u.y + a.z * u.z + a.w * u.w;
+                if (h == 0) avg += a.x + a.y + a.z + a.w;
+            }
+        }
+        proj = warpDownSum32(proj);
+        avg = warpDownSum32(avg);
+        __shared__ float shP[8], shA[8];
+        if (lane == 0) { shP[warp] = proj; shA[warp] = avg; }
+        __syncthreads();
+        float totP = (shP[0] + shP[1]) + (shP[2] + shP[3]) + (shP[4] + shP[5]) + (shP[6] + shP[7]);
+        proj = totP * inv * inv / float((Ldeg + 1) * 128);
+        avg = shA[0] * (1.f / 128.f); // only warp 0 has h == 0
+        #pragma unroll
+        for (int p = 0; p < MaxV; ++p) {
+            int idx = tid + p * 256;
+            if (idx < w4) {
+                int h = idx >> 5;
+                int l = degree(h);
+                float4 a = av[p], u = xv[p];
+                float s = proj / float(2 * l + 1);
+                float av0 = h == 0 ? avg : 0.f;
+                float4 outv = make_float4(inv * (a.x - av0 - u.x * s), inv * (a.y - av0 - u.y * s),
+                                          inv * (a.z - av0 - u.z * s), inv * (a.w - av0 - u.w * s));
+                y4[idx] = Add ? add4(y4[idx], outv) : outv;
+            }
+        }
+    }
+}
+
+// Generic vectorized float4 equivariant RMSNorm for arbitrary c % 4 == 0, L > 0.
 template<bool HasDy, bool HasCsd, bool Add>
 __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
                                const float* dy, const float* csd, float* y) {
@@ -168,9 +276,7 @@ __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
     const float4* bias4 = reinterpret_cast<const float4*>(weights.bias);
     const float4* csd4 = HasCsd ? reinterpret_cast<const float4*>(csd) : nullptr;
 
-    __shared__ float sh[4];
-    __shared__ float sh2[4];
-
+    __shared__ float sh[4], sh2[4];
     float msum = 0.f;
     for (int i = tid; i < c4; i += 128) {
         float4 v = x4[i];
@@ -179,9 +285,7 @@ __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
     msum = warpDownSum32(msum);
     if (lane == 0) sh[warp] = msum;
     __syncthreads();
-    if (tid == 0) sh[0] = (sh[0] + sh[1] + sh[2] + sh[3]) / c;
-    __syncthreads();
-    float mean = sh[0];
+    float mean = ((sh[0] + sh[1]) + (sh[2] + sh[3])) / c;
 
     float sq = 0.f;
     for (int i = tid; i < w4; i += 128) {
@@ -189,15 +293,12 @@ __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
         int l = degree(h);
         float4 v = x4[i];
         if (h == 0) v = make_float4(v.x - mean, v.y - mean, v.z - mean, v.w - mean);
-        float scale = 1.f / float(2 * l + 1);
-        sq += (v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) * scale;
+        sq += (v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) / float(2 * l + 1);
     }
     sq = warpDownSum32(sq);
-    if (lane == 0) sh[warp] = sq;
+    if (lane == 0) sh2[warp] = sq;
     __syncthreads();
-    if (tid == 0) sh[0] = 1.f / sqrtf(1.e-5f + (sh[0] + sh[1] + sh[2] + sh[3]) / ((L + 1) * c));
-    __syncthreads();
-    float inv = sh[0];
+    float inv = 1.f / sqrtf(1.e-5f + ((sh2[0] + sh2[1]) + (sh2[2] + sh2[3])) / ((L + 1) * c));
 
     float proj = 0.f, avg = 0.f;
     if constexpr (HasDy) {
@@ -214,15 +315,11 @@ __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
         }
         proj = warpDownSum32(proj);
         avg = warpDownSum32(avg);
-        if (lane == 0) { sh[warp] = proj; sh2[warp] = avg; }
+        __shared__ float shP[4], shA[4];
+        if (lane == 0) { shP[warp] = proj; shA[warp] = avg; }
         __syncthreads();
-        if (tid == 0) {
-            sh[0] = (sh[0] + sh[1] + sh[2] + sh[3]) * inv * inv / ((L + 1) * c);
-            sh2[0] = (sh2[0] + sh2[1] + sh2[2] + sh2[3]) / c;
-        }
-        __syncthreads();
-        proj = sh[0];
-        avg = sh2[0];
+        proj = ((shP[0] + shP[1]) + (shP[2] + shP[3])) * inv * inv / ((L + 1) * c);
+        avg = ((shA[0] + shA[1]) + (shA[2] + shA[3])) / c;
     }
 
     for (int i = tid; i < w4; i += 128) {
@@ -242,8 +339,7 @@ __global__ void normalizeLFast(int c, int L, Norm weights, const float* x,
         } else {
             outv = make_float4(inv * u.x * g.x, inv * u.y * g.y, inv * u.z * g.z, inv * u.w * g.w);
             if (h == 0) {
-                float4 b = bias4[ch];
-                outv = add4(outv, b);
+                outv = add4(outv, bias4[ch]);
                 if constexpr (HasCsd) outv = add4(outv, csd4[ch]);
             }
         }
@@ -304,30 +400,27 @@ __global__ void gatherRadialFast(Batch b, int M, const float* nodes,
     }
 }
 
-// Warp-level float4 GatherGrad (c <= 128, c % 4 == 0): 1 warp per edge, 4 edges/block,
-// zero __syncthreads(), zero shared memory, rot(r,l,m) loaded once per warp.
+// 4-warp-per-edge float4 GatherGrad (c <= 128, c % 4 == 0): splits j across
+// 4 warps with deterministic shared-memory Vec reduction (1 __syncthreads()).
 __global__ void gatherGradFast(Batch b, const float* nodes, const float* radial,
                                float* dr, Planes grad) {
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int r = blockIdx.x * 4 + warp;
-    if (r >= b.rows) return;
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
     int c = b.c, L = b.L, c4 = c >> 2;
-    bool active = lane < c4;
-    int ch = lane << 2;
     if (r >= b.window->count) {
-        if (active) {
-            float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
-            float4* dr4 = reinterpret_cast<float4*>(dr + size_t(r) * 6 * L * c);
-            int total4 = 6 * L * c4;
-            for (int i = lane; i < total4; i += 32) dr4[i] = z;
-        }
+        float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4* dr4 = reinterpret_cast<float4*>(dr + size_t(r) * 6 * L * c);
+        int total4 = 6 * L * c4;
+        for (int i = tid; i < total4; i += 128) dr4[i] = z;
         return;
     }
+    bool active = lane < c4;
+    int ch = lane << 2;
     const Edge& e = b.edge(r);
     int H = (L + 1) * (L + 1);
     float sx = 0.f, sy = 0.f, sz = 0.f;
-    for (int j = 0; j < 3 * L; ++j) {
+    for (int j = warp; j < 3 * L; j += 4) {
         int h = j <= L ? 0 : (j <= 2 * L ? 1 : 2);
         int l = h == 0 ? j : (h == 1 ? j - L : j - 2 * L + 1);
         int K = 2 * l + 1;
@@ -374,20 +467,26 @@ __global__ void gatherGradFast(Batch b, const float* nodes, const float* radial,
     sx = warpDownSum32(sx);
     sy = warpDownSum32(sy);
     sz = warpDownSum32(sz);
-    if (lane == 0) {
+    __shared__ float3 sh[4];
+    if (lane == 0) sh[warp] = make_float3(sx, sy, sz);
+    __syncthreads();
+    if (tid == 0) {
         Vec prev = b.derivative[r];
-        b.derivative[r] = {prev.x + sx, prev.y + sy, prev.z + sz};
+        b.derivative[r] = {
+            prev.x + ((sh[0].x + sh[1].x) + (sh[2].x + sh[3].x)),
+            prev.y + ((sh[0].y + sh[1].y) + (sh[2].y + sh[3].y)),
+            prev.z + ((sh[0].z + sh[1].z) + (sh[2].z + sh[3].z))
+        };
     }
 }
 
-// Warp-level float4 ScatterGrad (c <= 128, c % 4 == 0): 1 warp per edge, 4 edges/block,
-// zero __syncthreads(), zero shared memory, rot(r,l,m) loaded once per warp.
+// 4-warp-per-edge float4 ScatterGrad (c <= 128, c % 4 == 0): splits lm across
+// 4 warps with deterministic shared-memory Vec reduction (1 __syncthreads()).
 template<bool Initial>
 __global__ void scatterGradFast(Batch b, Planes x, Planes grad, const float* nodes, float cutoff) {
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int r = blockIdx.x * 4 + warp;
-    if (r >= b.rows) return;
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
     int c = b.c, L = b.L, c4 = c >> 2;
     bool active = lane < c4;
     int ch = lane << 2;
@@ -395,13 +494,13 @@ __global__ void scatterGradFast(Batch b, Planes x, Planes grad, const float* nod
     if (r >= b.window->count) {
         if (active) {
             float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
-            for (int lm = 0; lm < M; ++lm) {
+            for (int lm = warp; lm < M; lm += 4) {
                 int l, m;
                 harmonics(L, lm, l, m);
                 *reinterpret_cast<float4*>(&grad.at(r, l, m, ch)) = z;
             }
         }
-        if (lane == 0) b.derivative[r] = Vec{};
+        if (tid == 0) b.derivative[r] = Vec{};
         return;
     }
     const Edge& e = b.edge(r);
@@ -412,7 +511,7 @@ __global__ void scatterGradFast(Batch b, Planes x, Planes grad, const float* nod
     float coeff = Initial ? 0.2f : 1.f;
     float envCoeff = coeff * env;
     float sx = 0.f, sy = 0.f, sz = 0.f;
-    for (int lm = 0; lm < M; ++lm) {
+    for (int lm = warp; lm < M; lm += 4) {
         int l, m;
         harmonics(L, lm, l, m);
         int K = 2 * l + 1;
@@ -459,10 +558,20 @@ __global__ void scatterGradFast(Batch b, Planes x, Planes grad, const float* nod
     sx = warpDownSum32(sx);
     sy = warpDownSum32(sy);
     sz = warpDownSum32(sz);
-    if (lane == 0) b.derivative[r] = {sx, sy, sz};
+    __shared__ float3 sh[4];
+    if (lane == 0) sh[warp] = make_float3(sx, sy, sz);
+    __syncthreads();
+    if (tid == 0) {
+        b.derivative[r] = {
+            (sh[0].x + sh[1].x) + (sh[2].x + sh[3].x),
+            (sh[0].y + sh[1].y) + (sh[2].y + sh[3].y),
+            (sh[0].z + sh[1].z) + (sh[2].z + sh[3].z)
+        };
+    }
 }
 
-// Vectorized float4 Gate for both edge planes (scalar == nullptr) and node tensors.
+// Degree-parallel (r, l, ch4) float4 Gate for both edge planes and node tensors.
+// Grid: ((rows*(c/4)+255)/256, L+1), Block: 256.
 template<bool HasScalar, bool Reverse>
 __global__ void gateFast(int rows, Planes in, Planes out, float* scalar, float* dscalar) {
     int c = in.c, c4 = c >> 2, L = in.L;
@@ -471,61 +580,59 @@ __global__ void gateFast(int rows, Planes in, Planes out, float* scalar, float* 
     int r = int(idx / c4);
     int ch4 = int(idx - size_t(r) * c4);
     int ch = ch4 << 2;
+    int l = blockIdx.y;
     size_t base = size_t(r) * (L + 1) * (L + 1) * c + ch;
 
-    for (int l = 0; l <= L; ++l) {
-        size_t gi = l ? (size_t(r) * L + l - 1) * c + ch : 0;
-        float4 pre = make_float4(0,0,0,0), s = make_float4(0,0,0,0);
-        if (l) {
-            pre = HasScalar ? *reinterpret_cast<const float4*>(scalar + gi)
-                            : *reinterpret_cast<const float4*>(&in.gate(r, l, ch));
-            if constexpr (HasScalar) {
-                s = make_float4(sigmoid(silu(pre.x)), sigmoid(silu(pre.y)),
-                                sigmoid(silu(pre.z)), sigmoid(silu(pre.w)));
+    size_t gi = l ? (size_t(r) * L + l - 1) * c + ch : 0;
+    float4 pre = make_float4(0,0,0,0), s = make_float4(0,0,0,0);
+    if (l) {
+        pre = HasScalar ? *reinterpret_cast<const float4*>(scalar + gi)
+                        : *reinterpret_cast<const float4*>(&in.gate(r, l, ch));
+        if constexpr (HasScalar) {
+            s = make_float4(sigmoid(silu(pre.x)), sigmoid(silu(pre.y)),
+                            sigmoid(silu(pre.z)), sigmoid(silu(pre.w)));
+        } else {
+            s = make_float4(sigmoid(pre.x), sigmoid(pre.y), sigmoid(pre.z), sigmoid(pre.w));
+        }
+    }
+    float4 sum = make_float4(0,0,0,0);
+    int limit = HasScalar ? l : (l > 2 ? 2 : l);
+    for (int m = -limit; m <= limit; ++m) {
+        size_t j = base + size_t(l * l + l + m) * c;
+        float4* ap = reinterpret_cast<float4*>(HasScalar ? (in.x + j) : &in.at(r, l, m, ch));
+        float4* bp = reinterpret_cast<float4*>(HasScalar ? (out.x + j) : &out.at(r, l, m, ch));
+        float4 a = *ap;
+        if constexpr (Reverse) {
+            float4 b = *bp;
+            sum.x += b.x * a.x; sum.y += b.y * a.y; sum.z += b.z * a.z; sum.w += b.w * a.w;
+            if (l) {
+                *ap = make_float4(b.x * s.x, b.y * s.y, b.z * s.z, b.w * s.w);
             } else {
-                s = make_float4(sigmoid(pre.x), sigmoid(pre.y), sigmoid(pre.z), sigmoid(pre.w));
+                *ap = make_float4(b.x * siluGrad(a.x), b.y * siluGrad(a.y),
+                                  b.z * siluGrad(a.z), b.w * siluGrad(a.w));
+            }
+        } else {
+            if (l) {
+                *bp = make_float4(a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w);
+            } else {
+                *bp = make_float4(silu(a.x), silu(a.y), silu(a.z), silu(a.w));
             }
         }
-        float4 sum = make_float4(0,0,0,0);
-        int limit = HasScalar ? l : (l > 2 ? 2 : l);
-        for (int m = -limit; m <= limit; ++m) {
-            size_t j = base + size_t(l * l + l + m) * c;
-            float4* ap = reinterpret_cast<float4*>(HasScalar ? (in.x + j) : &in.at(r, l, m, ch));
-            float4* bp = reinterpret_cast<float4*>(HasScalar ? (out.x + j) : &out.at(r, l, m, ch));
-            float4 a = *ap;
-            if constexpr (Reverse) {
-                float4 b = *bp;
-                sum.x += b.x * a.x; sum.y += b.y * a.y; sum.z += b.z * a.z; sum.w += b.w * a.w;
-                if (l) {
-                    *ap = make_float4(b.x * s.x, b.y * s.y, b.z * s.z, b.w * s.w);
-                } else {
-                    *ap = make_float4(b.x * siluGrad(a.x), b.y * siluGrad(a.y),
-                                      b.z * siluGrad(a.z), b.w * siluGrad(a.w));
-                }
-            } else {
-                if (l) {
-                    *bp = make_float4(a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w);
-                } else {
-                    *bp = make_float4(silu(a.x), silu(a.y), silu(a.z), silu(a.w));
-                }
-            }
-        }
-        if (l && Reverse) {
-            float4 g = make_float4(sum.x * s.x * (1.f - s.x), sum.y * s.y * (1.f - s.y),
-                                   sum.z * s.z * (1.f - s.z), sum.w * s.w * (1.f - s.w));
-            if constexpr (HasScalar) {
-                *reinterpret_cast<float4*>(dscalar + gi) =
-                    make_float4(g.x * siluGrad(pre.x), g.y * siluGrad(pre.y),
-                                g.z * siluGrad(pre.z), g.w * siluGrad(pre.w));
-            } else {
-                *reinterpret_cast<float4*>(&in.gate(r, l, ch)) = g;
-            }
+    }
+    if (l && Reverse) {
+        float4 g = make_float4(sum.x * s.x * (1.f - s.x), sum.y * s.y * (1.f - s.y),
+                               sum.z * s.z * (1.f - s.z), sum.w * s.w * (1.f - s.w));
+        if constexpr (HasScalar) {
+            *reinterpret_cast<float4*>(dscalar + gi) =
+                make_float4(g.x * siluGrad(pre.x), g.y * siluGrad(pre.y),
+                            g.z * siluGrad(pre.z), g.w * siluGrad(pre.w));
+        } else {
+            *reinterpret_cast<float4*>(&in.gate(r, l, ch)) = g;
         }
     }
 }
 
 // 16 x 32 x 32 float4-vectorized SO(3) linear kernel for high SM occupancy at small N.
-// Grid: ((n+31)/32, (rows+15)/16, H), Block: (8, 16) = 128 threads.
 template<bool Back>
 __global__ void so3Fast(int rows, Matrix a, const float* input, float* out, int H) {
     __shared__ float xs[16][32];

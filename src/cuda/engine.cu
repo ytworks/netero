@@ -54,7 +54,8 @@ struct Storage {
     Device<Vec> derivative;
     Device<int> key,sorted,index,order;
     Device<float> arena,actArena;
-    std::vector<float*> actLayers;
+    std::vector<float*> actLayers,nodeLayers;
+    float* actFeatures=nullptr;
     Storage(const Parameters& p,int degree,int chunk,bool cacheAct,cudaStream_t stream)
         :stride(degree),capacity(degree*p.N),rows(int(std::min(size_t(chunk),(size_t(capacity)+15)/16*16))) {
         candidates.allocate(capacity); edges.allocate(capacity);
@@ -64,19 +65,26 @@ struct Storage {
         arena.allocate(size);
         check(cudaMemsetAsync(arena.p,0,size*sizeof(float),stream));
         if (cacheAct && capacity<=chunk) {
+            size_t featSz=(size_t(rows)*(p.B+2*p.C)+63)/64*64;
             size_t initSz=SavedEdge(p,rows,true,nullptr).total;
             size_t blkSz=SavedEdge(p,rows,false,nullptr).total;
-            size_t total=initSz+p.layers.size()*blkSz;
+            size_t nodeSz=SavedNode(p,nullptr).total;
+            size_t total=featSz+initSz+p.layers.size()*(blkSz+nodeSz);
             if (total<=((size_t(1536)<<20)/sizeof(float))) {
                 try {
                     actArena.allocate(total);
                     check(cudaMemsetAsync(actArena.p,0,total*sizeof(float),stream));
+                    actFeatures=actArena.p;
+                    float* cur=actArena.p+featSz;
                     actLayers.resize(p.layers.size()+1);
-                    actLayers[0]=actArena.p;
-                    for (size_t i=0;i<p.layers.size();++i)
-                        actLayers[i+1]=actArena.p+initSz+i*blkSz;
+                    actLayers[0]=cur; cur+=initSz;
+                    for (size_t i=0;i<p.layers.size();++i) {actLayers[i+1]=cur; cur+=blkSz;}
+                    nodeLayers.resize(p.layers.size());
+                    for (size_t i=0;i<p.layers.size();++i) {nodeLayers[i]=cur; cur+=nodeSz;}
                 } catch (const DeviceOutOfMemory&) {
+                    actFeatures=nullptr;
                     actLayers.clear();
+                    nodeLayers.clear();
                 }
             }
         }
@@ -296,10 +304,10 @@ struct GpuEngine::Impl {
                 dim3 grid(n,f.b.L+1,((f.b.c>>2)+31)/32);
                 auto launchSeg=[&](auto hasRad,auto isInit) {
                     if (f.b.L==2)
-                        segmentsFast<hasRad.value,isInit.value,5><<<grid,128,0,launch>>>(
+                        segmentsFast<hasRad.value,isInit.value,5><<<grid,256,0,launch>>>(
                             n,f.b,f.x,f.radial,f.out,f.cutoff);
                     else
-                        segmentsFast<hasRad.value,isInit.value,9><<<grid,128,0,launch>>>(
+                        segmentsFast<hasRad.value,isInit.value,9><<<grid,256,0,launch>>>(
                             n,f.b,f.x,f.radial,f.out,f.cutoff);
                 };
                 if (f.radial) {
@@ -321,13 +329,13 @@ struct GpuEngine::Impl {
         } else if constexpr (std::is_same_v<F,Gate>) {
             if (f.in.c%4==0) {
                 size_t total4=size_t(n)*(f.in.c>>2);
-                int blocks=int((total4+255)/256);
+                dim3 grid(int((total4+255)/256),f.in.L+1);
                 if (f.scalar) {
-                    if (f.reverse) gateFast<true,true><<<blocks,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
-                    else gateFast<true,false><<<blocks,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
+                    if (f.reverse) gateFast<true,true><<<grid,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
+                    else gateFast<true,false><<<grid,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
                 } else {
-                    if (f.reverse) gateFast<false,true><<<blocks,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
-                    else gateFast<false,false><<<blocks,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
+                    if (f.reverse) gateFast<false,true><<<grid,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
+                    else gateFast<false,false><<<grid,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
                 }
                 return;
             }
@@ -349,6 +357,27 @@ struct GpuEngine::Impl {
                     }
                     return;
                 } else if (f.L>0) {
+                    if (f.c==128 && (f.L==2 || f.L==4)) {
+                        auto launchReg=[&](auto hasDy,auto hasCsd,auto isAdd) {
+                            if (f.L==2)
+                                normalizeLFastReg<hasDy.value,hasCsd.value,isAdd.value,2><<<n,256,0,launch>>>(
+                                    f.weights,f.x,f.dy,f.csd,f.y);
+                            else
+                                normalizeLFastReg<hasDy.value,hasCsd.value,isAdd.value,4><<<n,256,0,launch>>>(
+                                    f.weights,f.x,f.dy,f.csd,f.y);
+                        };
+                        if (f.dy) {
+                            if (f.add) launchReg(std::true_type{},std::false_type{},std::true_type{});
+                            else launchReg(std::true_type{},std::false_type{},std::false_type{});
+                        } else if (f.csd) {
+                            if (f.add) launchReg(std::false_type{},std::true_type{},std::true_type{});
+                            else launchReg(std::false_type{},std::true_type{},std::false_type{});
+                        } else {
+                            if (f.add) launchReg(std::false_type{},std::false_type{},std::true_type{});
+                            else launchReg(std::false_type{},std::false_type{},std::false_type{});
+                        }
+                        return;
+                    }
                     if (f.dy) {
                         if (f.add) normalizeLFast<true,false,true><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,f.dy,nullptr,f.y);
                         else normalizeLFast<true,false,false><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,f.dy,nullptr,f.y);
@@ -364,13 +393,13 @@ struct GpuEngine::Impl {
             }
         } else if constexpr (std::is_same_v<F,GatherGrad>) {
             if (f.b.c%4==0 && f.b.c<=128) {
-                gatherGradFast<<<(n+3)/4,128,0,launch>>>(f.b,f.nodes,f.radial,f.dr,f.grad);
+                gatherGradFast<<<n,128,0,launch>>>(f.b,f.nodes,f.radial,f.dr,f.grad);
                 return;
             }
         } else if constexpr (std::is_same_v<F,ScatterGrad>) {
             if (f.b.c%4==0 && f.b.c<=128) {
-                if (f.initial) scatterGradFast<true><<<(n+3)/4,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
-                else scatterGradFast<false><<<(n+3)/4,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                if (f.initial) scatterGradFast<true><<<n,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                else scatterGradFast<false><<<n,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
                 return;
             }
         }
@@ -379,6 +408,13 @@ struct GpuEngine::Impl {
     float* edgeCache(int layerIdx) {
         return layerIdx>=0 && layerIdx<int(storage->actLayers.size())
             ? storage->actLayers[layerIdx] : nullptr;
+    }
+    float* nodeCache(int layerIdx) {
+        return layerIdx>=0 && layerIdx<int(storage->nodeLayers.size())
+            ? storage->nodeLayers[layerIdx] : nullptr;
+    }
+    float* sharedFeatures() {
+        return storage->actFeatures;
     }
     void zero(float* p,size_t n) {
         if (!warm) check(cudaMemsetAsync(p,0,n*sizeof(float),launch));

@@ -78,6 +78,15 @@ struct SavedEdge : Scratch {
         }
     }
 };
+struct SavedNode : Scratch {
+    float *preEdgeX,*gates,*projection;
+    SavedNode(const Parameters& p,float* memory):Scratch{0,memory} {
+        size_t stride=size_t(p.N)*p.H*p.C;
+        preEdgeX=take(1,stride);
+        gates=take(p.N,p.L*p.C);
+        projection=take(1,stride);
+    }
+};
 
 // Backends supply bulk primitives (GEMM, grouped SO3, team reductions, CSR windows).
 // There is no opcode dispatch or per-edge tensor program. GPU capture records this
@@ -98,9 +107,10 @@ template<class Backend> class Network {
               const float* csd=nullptr, bool add=false, bool ln=false) {
         run.team(rows,Normalize{c,ln?0:L,weights,x,dy,csd,y,add});
     }
-    void radialMLP(const Radial& m,Chunk& e,int rows,Batch b,bool back,bool recomputeBasis=false) {
+    void radialMLP(const Radial& m,Chunk& e,int rows,Batch b,bool back,bool skipFeatures=false,bool recomputeBasis=false) {
         if (!back) {
-            run.map(rows,p.B+2*c,Features{b,p.B,p.z,p.source,p.target,e.features});
+            if (!skipFeatures)
+                run.map(rows,p.B+2*c,Features{b,p.B,p.z,p.source,p.target,e.features});
             linear(rows,m.first,e.features,e.a);
             norm(rows,m.norm[0],e.a,e.u,nullptr,nullptr,false,true);
             linear(rows,m.second,e.u,e.b);
@@ -118,14 +128,16 @@ template<class Backend> class Network {
     void so2(const Convolution& conv, Planes in, Planes out, bool back) {
         run.so2(conv,in,out,back);
     }
-    void edges(const Layer* layer,int layerIndex,float* output,bool reverse,bool useCache) {
+    void edges(const Layer* layer,int layerIndex,const float* nodeIn,float* output,bool reverse,bool useCache) {
         if (reverse && layer) run.zero(a.delta,a.stride);
         float* savedBuf=useCache?run.edgeCache(layerIndex):nullptr;
+        float* sharedFeat=run.sharedFeatures();
         run.chunks(!layer && !reverse,[&](Batch b) {
             const bool initial=layer==nullptr;
             const auto& m=initial?p.initial:layer->radial;
             int rows=b.rows;
             Chunk e(p,rows,scratch);
+            if (sharedFeat) e.features=sharedFeat;
             if (savedBuf) {
                 SavedEdge sv(p,rows,initial,savedBuf);
                 e.a=sv.a; e.b=sv.b; e.radial=sv.radial;
@@ -134,9 +146,10 @@ template<class Backend> class Network {
             Planes x{e.gathered,L,2*c,rows,0}, y{e.first,L,c,rows,L};
             Planes z{e.hidden,L,c,rows,0}, last{initial?e.radial:e.last,L,c,rows,0};
             if (!reverse || !savedBuf) {
-                radialMLP(m,e,rows,b,false);
+                bool skipFeat=sharedFeat!=nullptr && (reverse || !initial);
+                radialMLP(m,e,rows,b,false,skipFeat);
                 if (!initial) {
-                    run.map(rows,p.M*2*c,GatherRadial{b,a.x,e.radial,x});
+                    run.map(rows,p.M*2*c,GatherRadial{b,nodeIn,e.radial,x});
                     so2(layer->conv[0],x,y,false);
                     run.map(rows,c,Gate{y,z,nullptr,nullptr,false});
                     so2(layer->conv[1],z,last,false);
@@ -157,22 +170,27 @@ template<class Backend> class Network {
                 run.fork(
                     [&]{run.map(n,w,Segments{b,x,e.radial,a.delta,6.f,false});},
                     [&]{
-                        run.team(rows,GatherGrad{b,a.x,e.radial,e.dr,x});
-                        radialMLP(m,e,rows,b,true,savedBuf!=nullptr);
+                        run.team(rows,GatherGrad{b,nodeIn,e.radial,e.dr,x});
+                        radialMLP(m,e,rows,b,true,false,savedBuf!=nullptr && sharedFeat==nullptr);
                         run.map(n,1,PairForce{b,force});
                     });
             } else {
-                radialMLP(m,e,rows,b,true,savedBuf!=nullptr);
+                radialMLP(m,e,rows,b,true,false,savedBuf!=nullptr && sharedFeat==nullptr);
                 run.map(n,1,PairForce{b,force});
             }
         });
     }
-    void spectral(const Layer& block,float* residual,float* out,bool reverse) {
-        norm(n,block.preAtom,residual,a.x);
-        run.map(n,c,Scalar{c,w,a.x,a.scalar,false});
-        linear(n,block.scalar,a.scalar,a.gates);
-        run.so3(n,p.H,block.spectral[0],a.x,a.projection,false);
-        Gate gate{{a.projection,L,c,n,0},{a.activated,L,c,n,0},a.gates,a.dgate,reverse};
+    void spectral(const Layer& block,int layerIdx,float* residual,float* out,bool reverse,bool useCache) {
+        float* nodeBuf=useCache?run.nodeCache(layerIdx):nullptr;
+        float* gatesPtr=nodeBuf?SavedNode(p,nodeBuf).gates:a.gates;
+        float* projPtr=nodeBuf?SavedNode(p,nodeBuf).projection:a.projection;
+        if (!reverse || !nodeBuf) {
+            norm(n,block.preAtom,residual,a.x);
+            run.map(n,c,Scalar{c,w,a.x,a.scalar,false});
+            linear(n,block.scalar,a.scalar,gatesPtr);
+            run.so3(n,p.H,block.spectral[0],a.x,projPtr,false);
+        }
+        Gate gate{{projPtr,L,c,n,0},{a.activated,L,c,n,0},gatesPtr,a.dgate,reverse};
         if (!reverse) {
             run.map(n,c,gate);
             run.so3(n,p.H,block.spectral[1],a.activated,out,false);
@@ -180,7 +198,7 @@ template<class Backend> class Network {
         } else {
             run.so3(n,p.H,block.spectral[1],a.grad,a.activated,true);
             run.map(n,c,gate);
-            run.so3(n,p.H,block.spectral[0],a.projection,a.delta,true);
+            run.so3(n,p.H,block.spectral[0],projPtr,a.delta,true);
             linear(n,block.scalar,a.dgate,a.ds,true);
             run.map(n,c,Scalar{c,w,a.ds,a.delta,true});
             norm(n,block.preAtom,residual,a.grad,a.delta,nullptr,true);
@@ -215,17 +233,19 @@ public:
         n(p.N),c(p.C),L(p.L),w(c*p.H) {}
     void evaluate(bool forces,bool energy) {
         run.map(n,w,Embed{p.z,p.sphere,p.csd,a.saved,w,c});
-        edges(nullptr,0,a.saved,false,forces);
+        edges(nullptr,0,a.x,a.saved,false,forces);
         run.trace("edge_degree_embedding",a.saved,a.stride);
         float* x=a.saved;
         for (size_t i=0;i<p.layers.size();i++,x+=2*a.stride) {
             const Layer& block=p.layers[i];
             float* residual=x+a.stride;
-            norm(n,block.preEdge,x,a.x,nullptr,p.csd);
+            float* nodeBuf=forces?run.nodeCache(int(i)):nullptr;
+            float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
+            norm(n,block.preEdge,x,preX,nullptr,p.csd);
             run.copy(residual,x,a.stride);
-            edges(&block,int(i)+1,residual,false,forces);
+            edges(&block,int(i)+1,preX,residual,false,forces);
             float* output=residual+a.stride;
-            spectral(block,residual,output,false);
+            spectral(block,int(i),residual,output,false,forces);
             run.trace("blocks."+std::to_string(i),output,a.stride);
             if (L==2) run.team(3,Balance{n,w,output,float(p.Q)});
         }
@@ -235,12 +255,14 @@ public:
             const Layer& block=p.layers[i];
             x-=2*a.stride;
             if (L==2) run.team(3,Balance{n,w,a.grad,0});
-            spectral(block,x+a.stride,nullptr,true);
-            norm(n,block.preEdge,x,a.x,nullptr,p.csd);
-            edges(&block,i+1,nullptr,true,true);
+            spectral(block,i,x+a.stride,nullptr,true,true);
+            float* nodeBuf=run.nodeCache(i);
+            float* preX=nodeBuf?SavedNode(p,nodeBuf).preEdgeX:a.x;
+            if (!nodeBuf) norm(n,block.preEdge,x,preX,nullptr,p.csd);
+            edges(&block,i+1,preX,nullptr,true,true);
             norm(n,block.preEdge,x,a.grad,a.delta,nullptr,true);
         }
-        edges(nullptr,0,nullptr,true,true);
+        edges(nullptr,0,a.x,nullptr,true,true);
     }
 };
 }
