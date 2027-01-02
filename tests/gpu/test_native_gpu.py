@@ -794,7 +794,7 @@ def test_bucket_boundary_oscillation():
         ref = _values(env, cpu)
         act = _values(env, ctx)
         _check(env, ref, act, atoms=27)
-        seen_edges.append(force.getActiveEdgeCount(ctx))
+        seen_edges.append(force.getEdgeCount(ctx))
     assert any(0 < e <= 512 for e in seen_edges)
     assert any(512 < e <= 576 for e in seen_edges)
     assert any(576 < e <= 640 for e in seen_edges)
@@ -805,11 +805,11 @@ def test_bucket_boundary_oscillation():
     ctx.setPositions(frames[0])
     ctx.getState(getForces=True)  # capture force-only graph
     syncs0 = force.getHostSyncCount(ctx)
-    recap0 = force.getGraphRecaptureCount(ctx)
-    replays0 = force.getGraphReplayCount(ctx)
+    recap0 = force.getGraphRecaptures(ctx)
+    replays0 = force.getGraphReplays(ctx)
     for x in frames:
         ctx.setPositions(x)
         ctx.getState(getForces=True)
     assert force.getHostSyncCount(ctx) == syncs0
-    assert force.getGraphRecaptureCount(ctx) == recap0
-    assert force.getGraphReplayCount(ctx) == replays0 + len(frames)
+    assert force.getGraphRecaptures(ctx) == recap0
+    assert force.getGraphReplays(ctx) == replays0 + len(frames)

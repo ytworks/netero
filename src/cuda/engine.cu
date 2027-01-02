@@ -808,27 +808,24 @@ struct GpuEngine::Impl {
             auto buckets=rowBuckets();
             if (graph && buckets.size()>1) {
                 cudaStream_t parent=launch;
-                for (size_t bi=0;bi<buckets.size();++bi) {
-                    int lo=bi==0?0:buckets[bi-1]+1;
-                    int hi=bi+1==buckets.size()?INT_MAX:buckets[bi];
-                    int bRows=buckets[bi];
-                    conditional(parent,body.stream,cudaGraphCondTypeIf,
-                        [&](auto h){setBucket<<<1,1,0,parent>>>(flags.p,lo,hi,h);},
-                        [&](auto){
-                            struct BucketScope {
-                                Impl& self; cudaStream_t prevStream; bool prevBody; int prevRows;
-                                ~BucketScope() {
-                                    self.launch=prevStream;
-                                    self.inBody=prevBody;
-                                    self.activeRows=prevRows;
-                                }
-                            } guard{*this,parent,inBody,activeRows};
-                            launch=body.stream;
-                            inBody=true;
-                            activeRows=bRows;
-                            Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
-                        });
-                }
+                BucketTable table{int(buckets.size()),{}};
+                for (size_t bi=0;bi<buckets.size();++bi) table.limit[bi]=buckets[bi];
+                conditionalSwitch(parent,body.stream,unsigned(buckets.size()),
+                    [&](auto h){setBucketSwitch<<<1,1,0,parent>>>(flags.p,table,h);},
+                    [&](unsigned bi){
+                        struct BucketScope {
+                            Impl& self; cudaStream_t prevStream; bool prevBody; int prevRows;
+                            ~BucketScope() {
+                                self.launch=prevStream;
+                                self.inBody=prevBody;
+                                self.activeRows=prevRows;
+                            }
+                        } guard{*this,parent,inBody,activeRows};
+                        launch=body.stream;
+                        inBody=true;
+                        activeRows=buckets[bi];
+                        Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
+                    });
             } else {
                 activeRows=storage->rows;
                 Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
