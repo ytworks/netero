@@ -12,9 +12,15 @@ struct Stream {
     Stream() {check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));}
     ~Stream() {cudaStreamDestroy(stream);}
 };
+struct GraphEvent {
+    cudaEvent_t event{};
+    GraphEvent() {check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));}
+    ~GraphEvent() {cudaEventDestroy(event);}
+};
 struct Capture {
     cudaGraphExec_t instance{};
     const float *xyz=nullptr,*box=nullptr;
+    float *f=nullptr;
     bool recorded=false;
     void reset() {if (instance) cudaGraphExecDestroy(instance); instance=nullptr;}
     ~Capture(){reset();}

@@ -1,10 +1,11 @@
 #include "gpu.h"
 #include "graph.cuh"
-#include "chunks.cuh"
+#include "fast_ops.cuh"
 #include "dense.cuh"
 #include "workspace.h"
 #include <array>
 #include <cstdlib>
+#include <type_traits>
 #include <utility>
 
 namespace netero {
@@ -105,6 +106,8 @@ struct GpuEngine::Impl {
     std::unique_ptr<Storage> storage;
     std::array<Capture,4> graphs;
     Stream capture,body,geometryStream;
+    Stream branch[2];
+    GraphEvent forkEv,joinEv[2];
     cudaStream_t queue,launch;
     cudaEvent_t ready=nullptr;
 
@@ -161,7 +164,7 @@ struct GpuEngine::Impl {
         check(cub::DeviceScan::ExclusiveSum(nullptr,scanBytes,indices.p+4*n,indices.p+3*n,n,queue));
         scan.allocate(scanBytes);
         if (backend!="custom") {
-            workspace.allocate(workspaceBytes);
+            workspace.allocate(3*workspaceBytes);
             dense.workspace=workspace.p;
         }
         check(cudaMemsetAsync(flags.p,0,sizeof(GridState),queue));
@@ -287,10 +290,91 @@ struct GpuEngine::Impl {
         if (!graph) {++syncs; eagerCount=status().total;}
     }
     template<class F> void map(int n,int w,F f) {
-        if (!warm) bulk<<<(size_t(n)*w+255)/256,256,0,launch>>>(n,w,f);
+        if (warm) return;
+        if constexpr (std::is_same_v<F,Segments>) {
+            if (f.b.c%4==0 && (f.b.L==2 || f.b.L==4)) {
+                dim3 grid(n,f.b.L+1,((f.b.c>>2)+31)/32);
+                auto launchSeg=[&](auto hasRad,auto isInit) {
+                    if (f.b.L==2)
+                        segmentsFast<hasRad.value,isInit.value,5><<<grid,128,0,launch>>>(
+                            n,f.b,f.x,f.radial,f.out,f.cutoff);
+                    else
+                        segmentsFast<hasRad.value,isInit.value,9><<<grid,128,0,launch>>>(
+                            n,f.b,f.x,f.radial,f.out,f.cutoff);
+                };
+                if (f.radial) {
+                    if (f.initial) launchSeg(std::true_type{},std::true_type{});
+                    else launchSeg(std::true_type{},std::false_type{});
+                } else {
+                    if (f.initial) launchSeg(std::false_type{},std::true_type{});
+                    else launchSeg(std::false_type{},std::false_type{});
+                }
+                return;
+            }
+        } else if constexpr (std::is_same_v<F,GatherRadial>) {
+            if (f.b.c%4==0) {
+                int M=5*f.b.L-1;
+                dim3 grid((f.b.rows*M+3)/4,((f.b.c>>2)+31)/32);
+                gatherRadialFast<<<grid,128,0,launch>>>(f.b,M,f.nodes,f.radial,f.out);
+                return;
+            }
+        } else if constexpr (std::is_same_v<F,Gate>) {
+            if (f.in.c%4==0) {
+                size_t total4=size_t(n)*(f.in.c>>2);
+                int blocks=int((total4+255)/256);
+                if (f.scalar) {
+                    if (f.reverse) gateFast<true,true><<<blocks,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
+                    else gateFast<true,false><<<blocks,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
+                } else {
+                    if (f.reverse) gateFast<false,true><<<blocks,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
+                    else gateFast<false,false><<<blocks,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
+                }
+                return;
+            }
+        }
+        bulk<<<(size_t(n)*w+255)/256,256,0,launch>>>(n,w,f);
     }
     template<class F> void team(int n,F f) {
-        if (!warm) perRow<<<n,Team::size,0,launch>>>(f);
+        if (warm) return;
+        if constexpr (std::is_same_v<F,Normalize>) {
+            if (f.c%4==0) {
+                if (f.L==0 && f.c<=128) {
+                    int blocks=(n+3)/4;
+                    if (f.dy) {
+                        if (f.add) normalizeL0Fast<true,true><<<blocks,128,0,launch>>>(n,f.c,f.weights,f.x,f.dy,f.y);
+                        else normalizeL0Fast<true,false><<<blocks,128,0,launch>>>(n,f.c,f.weights,f.x,f.dy,f.y);
+                    } else {
+                        if (f.add) normalizeL0Fast<false,true><<<blocks,128,0,launch>>>(n,f.c,f.weights,f.x,nullptr,f.y);
+                        else normalizeL0Fast<false,false><<<blocks,128,0,launch>>>(n,f.c,f.weights,f.x,nullptr,f.y);
+                    }
+                    return;
+                } else if (f.L>0) {
+                    if (f.dy) {
+                        if (f.add) normalizeLFast<true,false,true><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,f.dy,nullptr,f.y);
+                        else normalizeLFast<true,false,false><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,f.dy,nullptr,f.y);
+                    } else if (f.csd) {
+                        if (f.add) normalizeLFast<false,true,true><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,nullptr,f.csd,f.y);
+                        else normalizeLFast<false,true,false><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,nullptr,f.csd,f.y);
+                    } else {
+                        if (f.add) normalizeLFast<false,false,true><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,nullptr,nullptr,f.y);
+                        else normalizeLFast<false,false,false><<<n,128,0,launch>>>(f.c,f.L,f.weights,f.x,nullptr,nullptr,f.y);
+                    }
+                    return;
+                }
+            }
+        } else if constexpr (std::is_same_v<F,GatherGrad>) {
+            if (f.b.c%4==0 && f.b.c<=128) {
+                gatherGradFast<<<(n+3)/4,128,0,launch>>>(f.b,f.nodes,f.radial,f.dr,f.grad);
+                return;
+            }
+        } else if constexpr (std::is_same_v<F,ScatterGrad>) {
+            if (f.b.c%4==0 && f.b.c<=128) {
+                if (f.initial) scatterGradFast<true><<<(n+3)/4,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                else scatterGradFast<false><<<(n+3)/4,128,0,launch>>>(f.b,f.x,f.grad,f.nodes,f.cutoff);
+                return;
+            }
+        }
+        perRow<<<n,Team::size,0,launch>>>(f);
     }
     float* edgeCache(int layerIdx) {
         return layerIdx>=0 && layerIdx<int(storage->actLayers.size())
@@ -307,12 +391,57 @@ struct GpuEngine::Impl {
         if (!warm) reduceEnergy<<<1,256,0,launch>>>(x,sum.p,n,m.scale,m.offset);
     }
     void gemm(int rows,Matrix a,const float* x,float* y,bool back,float alpha,bool add) {
-        if (back) dense.run<true>(rows,a,x,y,alpha,add,launch,warm);
-        else dense.run<false>(rows,a,x,y,alpha,add,launch,warm);
+        if (back) dense.run<true>(rows,a,x,y,alpha,add,launch,warm,0);
+        else dense.run<false>(rows,a,x,y,alpha,add,launch,warm,0);
     }
-    void so2Pair(int,Matrix,const float*,float*,bool) {}
+    void so2(const Convolution& conv,Planes in,Planes out,bool back) {
+        int rows=in.rows;
+        if (warm || !graph) {
+            gemm(rows,conv.m0,in.x,out.x,back,1.f,false);
+            gemm(rows,conv.fused[0],in.pair(1),out.pair(1),back,1.f,false);
+            gemm(rows,conv.fused[1],in.pair(2),out.pair(2),back,1.f,false);
+            return;
+        }
+        cudaStream_t parent=launch;
+        check(cudaEventRecord(forkEv.event,parent));
+        check(cudaStreamWaitEvent(branch[0].stream,forkEv.event,0));
+        check(cudaStreamWaitEvent(branch[1].stream,forkEv.event,0));
+        if (back) {
+            dense.run<true>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
+            dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,branch[0].stream,false,1);
+            dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,branch[1].stream,false,2);
+        } else {
+            dense.run<false>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
+            dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,branch[0].stream,false,1);
+            dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,branch[1].stream,false,2);
+        }
+        check(cudaEventRecord(joinEv[0].event,branch[0].stream));
+        check(cudaEventRecord(joinEv[1].event,branch[1].stream));
+        check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
+        check(cudaStreamWaitEvent(parent,joinEv[1].event,0));
+    }
+    template<class A,class B> void fork(A fa,B fb) {
+        if (warm || !graph) {fa(); fb(); return;}
+        cudaStream_t parent=launch;
+        check(cudaEventRecord(forkEv.event,parent));
+        check(cudaStreamWaitEvent(branch[0].stream,forkEv.event,0));
+        launch=branch[0].stream;
+        try {fa();} catch (...) {launch=parent; throw;}
+        check(cudaEventRecord(joinEv[0].event,branch[0].stream));
+        launch=parent;
+        fb();
+        check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
+    }
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back) {
-        if (!warm) tiles(n,a,x,y,back,H,1,false,launch);
+        if (warm) return;
+        if (a.k%4==0 && a.n%4==0 && n<=16*65535) {
+            int outN=back?a.k:a.n;
+            dim3 grid((outN+31)/32,(n+15)/16,H);
+            if (back) so3Fast<true><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,H);
+            else so3Fast<false><<<grid,dim3(8,16),0,launch>>>(n,a,x,y,H);
+            return;
+        }
+        tiles(n,a,x,y,back,H,1,false,launch);
     }
     template<class F> void chunks(bool first,F fn) {
         auto& s=*storage;
@@ -381,25 +510,25 @@ struct GpuEngine::Impl {
         grow(bound(hostBox));
         auto run=[&] {
             neighbors(xyz,box);
-            if (f) check(cudaMemsetAsync(force.p,0,m.n*sizeof(Vec),launch));
-            Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(f!=nullptr,energy);
+            Vec* fout=f?reinterpret_cast<Vec*>(f):nullptr;
+            if (fout) check(cudaMemsetAsync(fout,0,m.n*sizeof(Vec),launch));
+            Network<Impl>(*this,*params,storage->arena.p,fout).evaluate(f!=nullptr,energy);
             check(cudaPeekAtLastError());
         };
         if (!graph) {launch=queue; run();}
         else {
             auto& slot=graphs[2*int(f!=nullptr)+int(energy)];
-            if (slot.xyz!=xyz || slot.box!=box) slot.reset();
+            if (slot.xyz!=xyz || slot.box!=box || slot.f!=f) slot.reset();
             if (!slot.instance) {
                 launch=capture.stream;
                 bool again=slot.recorded;
                 slot.record(launch,run);
-                slot.xyz=xyz; slot.box=box;
+                slot.xyz=xyz; slot.box=box; slot.f=f;
                 ++captures;
                 if (again) ++recaptures;
             } else ++replays;
             check(cudaGraphLaunch(slot.instance,queue));
         }
-        if (f) check(cudaMemcpyAsync(f,force.p,m.n*sizeof(Vec),cudaMemcpyDeviceToDevice,queue));
         double result=0;
         if (energy) {
             check(cudaMemcpyAsync(&result,sum.p,sizeof(result),cudaMemcpyDeviceToHost,queue));

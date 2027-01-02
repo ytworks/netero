@@ -23,14 +23,17 @@ class ProfileTests(unittest.TestCase):
             "neighbors": ("selectLimits", "compact<false>", "finishSearch", "buildCandidates"),
             "control": ("setRebuild", "setWindow", "setSlot", "eagerWindow"),
             "edge_sort": ("boundaries", "sortEdges"),
-            "rotation": ("rotations", "bulk<struct netero::GatherRadial>"),
+            "rotation": ("rotations", "bulk<struct netero::GatherRadial>", "gatherRadialFast"),
             "features": ("bulk<netero::Features>",),
-            "aggregation": ("bulk<netero::Segments>",),
+            "aggregation": ("bulk<netero::Segments>", "segmentsFast<false, false, 5>"),
             "backward": ("perRow<netero::ScatterGrad>", "perRow<netero::GatherGrad>",
                          "perRow<netero::FeatureGrad>", "bulk<netero::PairForce>",
-                         "bulk<netero::Seed>", "tiled<true>"),
-            "gemm": ("tiled<false>", "addBias"),
-            "other_uma": ("bulk<netero::Gate>", "perRow<netero::Normalize>", "reduceEnergy"),
+                         "bulk<netero::Seed>", "tiled<true>", "so3Fast<true>",
+                         "gatherGradFast", "scatterGradFast<false>"),
+            "gemm": ("tiled<false>", "so3Fast<false>", "addBias"),
+            "other_uma": ("bulk<netero::Gate>", "perRow<netero::Normalize>", "reduceEnergy",
+                          "normalizeL0Fast<false, false>", "normalizeLFast<false, true, false>",
+                          "gateFast<false, false>"),
         }.items():
             for name in names:
                 with self.subTest(kernel=name):

@@ -116,16 +116,7 @@ template<class Backend> class Network {
         }
     }
     void so2(const Convolution& conv, Planes in, Planes out, bool back) {
-        // (R+iI)(x+iy) and its conjugate transpose. Use the pre-packed 2N x 2K
-        // real block matrix on GPU to fuse 4 GEMMs into 1 without beta=1 RMW.
-        int rows=in.rows;
-        linear(rows,conv.m0,in.x,out.x,back);
-        for (int m=1;m<=2;m++) {
-            if (conv.fused[m-1].w)
-                linear(rows,conv.fused[m-1],in.pair(m),out.pair(m),back);
-            else
-                run.so2Pair(rows,conv.positive[m-1],in.pair(m),out.pair(m),back);
-        }
+        run.so2(conv,in,out,back);
     }
     void edges(const Layer* layer,int layerIndex,float* output,bool reverse,bool useCache) {
         if (reverse && layer) run.zero(a.delta,a.stride);
@@ -163,11 +154,17 @@ template<class Backend> class Network {
                 so2(layer->conv[1],last,z,true);
                 run.map(rows,c,Gate{y,z,nullptr,nullptr,true});
                 so2(layer->conv[0],y,x,true);
-                run.team(rows,GatherGrad{b,a.x,e.radial,e.dr,x});
-                run.map(n,w,Segments{b,x,e.radial,a.delta,6.f,false});
+                run.fork(
+                    [&]{run.map(n,w,Segments{b,x,e.radial,a.delta,6.f,false});},
+                    [&]{
+                        run.team(rows,GatherGrad{b,a.x,e.radial,e.dr,x});
+                        radialMLP(m,e,rows,b,true,savedBuf!=nullptr);
+                        run.map(n,1,PairForce{b,force});
+                    });
+            } else {
+                radialMLP(m,e,rows,b,true,savedBuf!=nullptr);
+                run.map(n,1,PairForce{b,force});
             }
-            radialMLP(m,e,rows,b,true,savedBuf!=nullptr);
-            run.map(n,1,PairForce{b,force});
         });
     }
     void spectral(const Layer& block,float* residual,float* out,bool reverse) {

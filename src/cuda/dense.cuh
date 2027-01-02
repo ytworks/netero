@@ -156,16 +156,17 @@ struct Dense {
     }
     ~Dense(){plans.clear(); if (handle) cublasLtDestroy(handle);}
     template<bool Back> void run(int m,Matrix a,const float* input,float* dest,float alpha,
-                                 bool add,cudaStream_t stream,bool warm) {
+                                 bool add,cudaStream_t stream,bool warm,int wsSlot=0) {
         int n=Back?a.k:a.n,k=Back?a.n:a.k;
         auto bias=Back?nullptr:a.bias;
         float beta=add?1:0;
+        void* ws=workspace?static_cast<unsigned char*>(workspace)+size_t(wsSlot)*workspaceBytes:nullptr;
         if (mode=="cublaslt") {
             auto key=Key{m,n,k,Back,bias};
             auto it=plans.find(key);
             auto multiplyAlgo=[&](const LtPlan& p,const cublasLtMatmulAlgo_t& algo) {
                 return cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
-                                     dest,p.y,dest,p.y,&algo,workspace,workspaceBytes,stream);
+                                     dest,p.y,dest,p.y,&algo,ws,workspaceBytes,stream);
             };
             auto multiply=[&](const LtPlan& p) {
                 return multiplyAlgo(p,p.result.algo);
@@ -256,7 +257,7 @@ struct Dense {
             if (n>1 && k>1 && Kernel::can_implement(args)==cutlass::Status::kSuccess &&
                 Kernel::get_workspace_size(args)<=workspaceBytes) {
                 Kernel kernel;
-                if (kernel(args,workspace,stream)!=cutlass::Status::kSuccess)
+                if (kernel(args,ws,stream)!=cutlass::Status::kSuccess)
                     throw std::runtime_error("CUTLASS FP32 GEMM failed");
                 if (bias) addBias<<<(size_t(m)*n+255)/256,256,0,stream>>>(dest,bias,size_t(m)*n,n);
                 return;

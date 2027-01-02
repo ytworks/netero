@@ -148,6 +148,12 @@ struct Engine::Impl {
             }
         }
     }
+    void so2(const Convolution& conv,Planes in,Planes out,bool back) {
+        int rows=in.rows;
+        gemm(rows,conv.m0,in.x,out.x,back,1.f,false);
+        for (int m=1;m<=2;m++) so2Pair(rows,conv.positive[m-1],in.pair(m),out.pair(m),back);
+    }
+    template<class A,class B> void fork(A fa,B fb) {fa(); fb();}
     void so2Pair(int rows,Matrix re,const float* x,float* y,bool back) {
         Matrix im=re;
         im.w+=size_t(im.k)*im.n;

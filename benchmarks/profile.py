@@ -30,10 +30,13 @@ def stage(name):
             return "neighbors"
         if kernel in ("setwindow", "setslot", "eagerwindow", "setrebuild"):
             return "control"
-        if kernel == "tiled":
-            return "backward" if param and param.strip() == "true" else "gemm"
-        return {"rotations": "rotation", "boundaries": "edge_sort",
-                "sortedges": "edge_sort", "addbias": "gemm"}.get(kernel, "other_uma")
+        if kernel in ("tiled", "so3fast"):
+            return "backward" if param and param.strip() in ("true", "(bool)1") else "gemm"
+        return {"rotations": "rotation", "gatherradialfast": "rotation",
+                "boundaries": "edge_sort", "sortedges": "edge_sort",
+                "segmentsfast": "aggregation",
+                "gathergradfast": "backward", "scattergradfast": "backward",
+                "addbias": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"
