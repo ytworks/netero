@@ -125,13 +125,23 @@ struct Storage {
             }
         }
     }
+    bool hasOptionalMemory() const { return actArena.p != nullptr; }
+    void releaseActivations() {
+        if (actArena.p) check(cudaFree(actArena.p));
+        actArena.p = nullptr;
+        actFeatures = radA = radU = radB = radV = radUPacked = radInit = radOut = nullptr;
+        actLayers.clear();
+        nodeLayers.clear();
+        blkFirst.clear();
+        blkLast.clear();
+    }
 };
 }
 using namespace cuda_native;
 struct GpuEngine::Impl {
     Model m;
     Dense dense;
-    bool graph,grid,warm=false;
+    bool graph,grid,warm=false,inBody=false,needsRewarm=false;
     const bool reuse=reuseGeometry();
     int chunk,cacheMiB,eagerCount=0;
     long long captures=0,replays=0,recaptures=0,syncs=0;
@@ -153,8 +163,8 @@ struct GpuEngine::Impl {
     std::unique_ptr<Storage> storage;
     std::array<Capture,4> graphs;
     Stream capture,body,geometryStream;
-    Stream branch[2];
-    GraphEvent forkEv,joinEv[2],asyncForkEv,asyncJoinEv;
+    Stream branch[2],bodyBranch[2];
+    GraphEvent forkEv,joinEv[2],bodyForkEv,bodyJoinEv[2],asyncForkEv,asyncJoinEv;
     cudaStream_t queue,launch;
     cudaEvent_t ready=nullptr;
 
@@ -300,11 +310,15 @@ struct GpuEngine::Impl {
     void grow(int degree) {
         if (degree>INT_MAX/m.n) throw std::overflow_error("UMA candidate count exceeds 32-bit indices");
         if (storage && degree<=storage->stride) return;
-        auto next=growWorkspace(cache.p!=nullptr,
+        bool reclaimable=cache.p!=nullptr || (storage && storage->hasOptionalMemory());
+        auto next=growWorkspace(reclaimable,
             [&]{return std::make_unique<Storage>(*params,degree,chunk,reuse,radW1!=nullptr,queue);},
             [&]{
+                if (ready) check(cudaEventSynchronize(ready));
                 for (auto& g:graphs) g.reset();
                 releaseCache();
+                if (storage) storage->releaseActivations();
+                needsRewarm=true;
             });
         storage.swap(next);
         launch=queue;
@@ -321,6 +335,7 @@ struct GpuEngine::Impl {
             throw;
         }
         warm=false;
+        needsRewarm=false;
         for(auto& g:graphs) g.reset();
         resetState<<<1,1,0,queue>>>(flags.p);
         next.reset();
@@ -572,13 +587,13 @@ struct GpuEngine::Impl {
         int rows=b.rows,S=int(params->layers.size())+1,C=params->C,B=params->B;
         Matrix firstBasis{radW1Basis,nullptr,B,S*C};
         if (warm) {
-            dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radV,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,true,0);
+            dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radUPacked,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,true,0);
             dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,true,0);
             return;
         }
         batchedNormalizeL0Fast<true,false><<<dim3((rows+3)/4,S),128,0,launch>>>(
-            rows,C,S,s.radB,radB2,radN1G,radN1B,s.radV,s.radV);
-        dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radV,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,false,0);
+            rows,C,S,s.radB,radB2,radN1G,radN1B,s.radV,s.radUPacked);
+        dense.runBatched<true>(rows,C,C,S,radW2,int64_t(C)*C,s.radUPacked,int64_t(rows)*C,s.radU,int64_t(rows)*C,launch,false,0);
         batchedNormalizeL0Fast<true,true><<<dim3((rows+3)/4,S),128,0,launch>>>(
             rows,C,S,s.radA,radB1,radN0G,radN0B,s.radU,s.radUPacked);
         dense.run<true>(rows,firstBasis,s.radUPacked,dfBuf,1.f,false,launch,false,0);
@@ -608,34 +623,40 @@ struct GpuEngine::Impl {
             return;
         }
         cudaStream_t parent=launch;
-        check(cudaEventRecord(forkEv.event,parent));
-        check(cudaStreamWaitEvent(branch[0].stream,forkEv.event,0));
-        check(cudaStreamWaitEvent(branch[1].stream,forkEv.event,0));
+        auto& br=inBody?bodyBranch:branch;
+        auto& fev=inBody?bodyForkEv:forkEv;
+        auto& jev=inBody?bodyJoinEv:joinEv;
+        check(cudaEventRecord(fev.event,parent));
+        check(cudaStreamWaitEvent(br[0].stream,fev.event,0));
+        check(cudaStreamWaitEvent(br[1].stream,fev.event,0));
         if (back) {
             dense.run<true>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
-            dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,branch[0].stream,false,1);
-            dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,branch[1].stream,false,2);
+            dense.run<true>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,br[0].stream,false,1);
+            dense.run<true>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,br[1].stream,false,2);
         } else {
             dense.run<false>(rows,conv.m0,in.x,out.x,1.f,false,parent,false,0);
-            dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,branch[0].stream,false,1);
-            dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,branch[1].stream,false,2);
+            dense.run<false>(rows,conv.fused[0],in.pair(1),out.pair(1),1.f,false,br[0].stream,false,1);
+            dense.run<false>(rows,conv.fused[1],in.pair(2),out.pair(2),1.f,false,br[1].stream,false,2);
         }
-        check(cudaEventRecord(joinEv[0].event,branch[0].stream));
-        check(cudaEventRecord(joinEv[1].event,branch[1].stream));
-        check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
-        check(cudaStreamWaitEvent(parent,joinEv[1].event,0));
+        check(cudaEventRecord(jev[0].event,br[0].stream));
+        check(cudaEventRecord(jev[1].event,br[1].stream));
+        check(cudaStreamWaitEvent(parent,jev[0].event,0));
+        check(cudaStreamWaitEvent(parent,jev[1].event,0));
     }
     template<class A,class B> void fork(A fa,B fb) {
         if (warm || !graph) {fa(); fb(); return;}
         cudaStream_t parent=launch;
-        check(cudaEventRecord(forkEv.event,parent));
-        check(cudaStreamWaitEvent(branch[0].stream,forkEv.event,0));
-        launch=branch[0].stream;
+        auto& br=inBody?bodyBranch:branch;
+        auto& fev=inBody?bodyForkEv:forkEv;
+        auto& jev=inBody?bodyJoinEv:joinEv;
+        check(cudaEventRecord(fev.event,parent));
+        check(cudaStreamWaitEvent(br[0].stream,fev.event,0));
+        launch=br[0].stream;
         try {fa();} catch (...) {launch=parent; throw;}
-        check(cudaEventRecord(joinEv[0].event,branch[0].stream));
+        check(cudaEventRecord(jev[0].event,br[0].stream));
         launch=parent;
         fb();
-        check(cudaStreamWaitEvent(parent,joinEv[0].event,0));
+        check(cudaStreamWaitEvent(parent,jev[0].event,0));
     }
     void so3(int n,int H,Matrix a,const float* x,float* y,bool back,const float* residual=nullptr) {
         if (warm) return;
@@ -681,11 +702,15 @@ struct GpuEngine::Impl {
                 conditional(parent,body.stream,cudaGraphCondTypeWhile,
                     [&](auto h){setWindow<<<1,1,0,parent>>>(window.p,flags.p,plan,h,true,first);},
                     [&](auto h){
+                        struct BodyScope {
+                            Impl& self; cudaStream_t prevStream; bool prevBody;
+                            ~BodyScope() { self.launch=prevStream; self.inBody=prevBody; }
+                        } guard{*this,parent,inBody};
                         launch=body.stream;
+                        inBody=true;
                         if (first || !reuse || maxChunks>plan.slots+1) prepare(launch);
                         fn(b);
                         setWindow<<<1,1,0,launch>>>(window.p,flags.p,plan,h,false,first);
-                        launch=parent;
                     });
             }
         } else for (int i=0;i<eagerCount;) {
@@ -715,6 +740,19 @@ struct GpuEngine::Impl {
         }
         if (bool(box)!=bool(hostBox)) throw std::invalid_argument("UMA box mismatch");
         grow(bound(hostBox));
+        if (needsRewarm) {
+            launch=queue;
+            warm=true;
+            try {
+                Network<Impl>(*this,*params,storage->arena.p,force.p).evaluate(true,true);
+                check(cudaPeekAtLastError());
+            } catch (...) {
+                warm=false;
+                throw;
+            }
+            warm=false;
+            needsRewarm=false;
+        }
         auto run=[&] {
             neighbors(xyz,box);
             Vec* fout=f?reinterpret_cast<Vec*>(f):nullptr;
@@ -767,6 +805,12 @@ long long GpuEngine::geometryBuildCount() const {return state->status().stats.bu
 long long GpuEngine::geometryReuseCount() const {return state->status().stats.reuses;}
 long long GpuEngine::syncs() const {return state->syncs;}
 long long GpuEngine::edges() const {return state->status().total;}
+std::string GpuEngine::edgeCheckpointing() const {
+    if (state->hasBatchedRadial()) return "single_chunk_batched_radial_cache";
+    if (state->storage && !state->storage->actLayers.empty()) return "single_chunk_activation_cache";
+    return "recompute_per_chunk";
+}
+std::string GpuEngine::gemmPlanSummary() const {return state->dense.planSummary();}
 const int* GpuEngine::deviceFailure() const {return &state->flags.p->invalid;}
 double GpuEngine::evaluate(const float* x,const float* box,float* f,void* stream,bool energy,const float* hostBox) {
     try {return state->evaluate(x,box,f,stream,energy,hostBox);}

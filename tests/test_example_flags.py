@@ -33,7 +33,9 @@ class ExampleFlags(unittest.TestCase):
         invalid = [("--fs", v) for v in ("nan", "inf", "-1", "0")]
         invalid += [("--geometry-cache-mib", v) for v in ("-1", "2147483648", "1.5")]
         invalid += [("--math-mode", "tf32"), ("--math-mode", "tf32", "--platform", "CUDA",
-                                              "--backend", "cutlass")]
+                                              "--backend", "cutlass"),
+                    ("--math-mode", "ozaki"), ("--math-mode", "ozaki", "--platform", "CUDA",
+                                               "--backend", "cutlass")]
         for example, required in LAUNCHERS:
             for flags in invalid:
                 with self.subTest(example=example.__name__, flags=flags), redirect_stderr(io.StringIO()):

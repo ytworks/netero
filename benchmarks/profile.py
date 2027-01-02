@@ -151,6 +151,7 @@ def analyze(folder, profile):
         "graph",
         "search",
         "edge_checkpointing",
+        "gemm_plan",
         "geometry_policy",
         "geometry_cache_mib",
     ):

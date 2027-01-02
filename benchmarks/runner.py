@@ -34,6 +34,10 @@ def authorize():
 def check_timing_options():
     if os.environ.get("NETERO_SEPARATE_BIAS", "0") != "0":
         raise ValueError("NETERO_SEPARATE_BIAS is a test override. Disable it before timing.")
+    if os.environ.get("NETERO_OZAKI_FORCE", "0") != "0":
+        raise ValueError("NETERO_OZAKI_FORCE is a test override. Disable it before timing.")
+    if "NETERO_OZAKI" in os.environ:
+        raise ValueError("NETERO_OZAKI is obsolete; use explicit --math-mode ozaki instead.")
 
 
 def counter_delta(before, after, require_cupo, require_graph):
@@ -47,18 +51,19 @@ def counter_delta(before, after, require_cupo, require_graph):
 
 def checkpoint_policy(baseline, mode, geometry_cache_mib=256):
     if baseline:
-        return dict(edge_checkpointing=None, geometry_policy=None, geometry_cache_mib=None)
+        return dict(geometry_policy=None, geometry_cache_mib=None)
     check_geometry_limit(geometry_cache_mib)
     if mode not in GEOMETRY_POLICIES:
         raise ValueError("NETERO_RECOMPUTE must be 0 or 1")
-    return dict(edge_checkpointing=EDGE_CHECKPOINTING, geometry_policy=GEOMETRY_POLICIES[mode],
-                geometry_cache_mib=geometry_cache_mib)
+    return dict(geometry_policy=GEOMETRY_POLICIES[mode], geometry_cache_mib=geometry_cache_mib)
 
 
 def native_snapshot(force, context):
     """Outside the timer, before another energy request can change the last evaluation."""
     return dict(
         edges=force.getEdgeCount(context) if force else None,
+        edge_checkpointing=force.getEdgeCheckpointing(context) if force else None,
+        gemm_plan=force.getGemmPlanSummary(context) if force else None,
         captures=force.getGraphCaptures(context) if force else 0,
         replays=force.getGraphReplays(context) if force else 0,
         recaptures=force.getGraphRecaptures(context) if force else 0,
@@ -449,7 +454,7 @@ def main():
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--backend", choices=("custom", "cublaslt", "cutlass"), default="cublaslt")
-    p.add_argument("--math-mode", choices=("fp32", "tf32"), default="fp32")
+    p.add_argument("--math-mode", choices=("fp32", "tf32", "ozaki"), default="fp32")
     p.add_argument("--chunk-size", type=int, choices=(512, 1024, 2048, 4096), default=4096)
     p.add_argument("--geometry-cache-mib", type=int, default=256)
     p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
@@ -458,8 +463,8 @@ def main():
     p.add_argument("--index", type=int)
     args = p.parse_args()
     check_geometry_limit(args.geometry_cache_mib)
-    if args.math_mode == "tf32" and args.backend != "cublaslt":
-        p.error("TF32 reference timing requires --backend cublaslt")
+    if args.math_mode != "fp32" and args.backend != "cublaslt":
+        p.error(f"{args.math_mode.upper()} reference timing requires --backend cublaslt")
     record = load(args.manifest)
     cfg = record["settings"]
     hw = hardware()

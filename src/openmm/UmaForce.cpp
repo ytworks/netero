@@ -162,10 +162,10 @@ UmaForce::UmaForce(const std::string& modelPath, const std::vector<int>& atomicN
         throw OpenMMException("Invalid UMA task, charge or spin");
     if (backend != "custom" && backend != "cublaslt" && backend != "cutlass")
         throw OpenMMException("Unknown UMA matrix backend: " + backend);
-    if (mathMode != "fp32" && mathMode != "tf32")
-        throw OpenMMException("Expected UMA math mode fp32 or tf32");
-    if (mathMode == "tf32" && backend != "cublaslt")
-        throw OpenMMException("Explicit tf32 requires the cublaslt backend");
+    if (mathMode != "fp32" && mathMode != "tf32" && mathMode != "ozaki")
+        throw OpenMMException("Expected UMA math mode fp32, tf32 or ozaki");
+    if (mathMode != "fp32" && backend != "cublaslt")
+        throw OpenMMException("Explicit tf32 or ozaki requires the cublaslt backend");
     if (chunkSize != 512 && chunkSize != 1024 && chunkSize != 2048 && chunkSize != 4096)
         throw OpenMMException("Expected UMA chunk size 512, 1024, 2048 or 4096");
     if (geometryCacheMiB < 0)
@@ -226,6 +226,14 @@ long long UmaForce::getHostSyncCount(Context& context) const {
 
 long long UmaForce::getEdgeCount(Context& context) const {
     return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().edges();
+}
+
+std::string UmaForce::getEdgeCheckpointing(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().edgeCheckpointing();
+}
+
+std::string UmaForce::getGemmPlanSummary(Context& context) const {
+    return dynamic_cast<UmaForceImpl&>(getImplInContext(context)).implementation().gemmPlanSummary();
 }
 
 int UmaForce::getReorderedParticleCount(Context& context) const {

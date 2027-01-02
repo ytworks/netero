@@ -171,9 +171,9 @@ def compare(actual, baseline, stock):
 
 
 def validate_errors(row, limits):
-    """Return FP32 numerical eligibility. TF32 samples are always informational."""
+    """Return FP32 numerical eligibility. TF32 and Ozaki samples are advisory only."""
     mode = row.get("math_mode")
-    if mode not in ("fp32", "tf32") or (mode == "tf32" and row["backend"] != "cublaslt"):
+    if mode not in ("fp32", "tf32", "ozaki") or (mode != "fp32" and row["backend"] != "cublaslt"):
         raise ValueError("Unsupported UMA arithmetic or backend")
     for name in ML_METRICS + (MM_METRICS + TOTAL_ABS_METRICS if row["mixed"] else ()):
         value = row.get(name)

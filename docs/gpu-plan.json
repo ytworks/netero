@@ -131,6 +131,14 @@
       "expect": "explicit cuBLASLt TF32, report finite differences separately"
     },
     {
+      "id": "tests/gpu/test_native_gpu.py::test_while_multichunk_17",
+      "expect": "16-chunk static vs 17-chunk WHILE graph capture, replay and Reference parity"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_ozaki_advisory",
+      "expect": "strict FP32 uses zero Ozaki plans; explicit cuBLASLt Ozaki matches Reference E/F"
+    },
+    {
       "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-single]",
       "expect": "checkpoint restore and replay boundary at 1024"
     },

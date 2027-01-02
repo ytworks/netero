@@ -91,6 +91,8 @@ class TestNativeForce(unittest.TestCase):
         self.assertEqual(uma(system).getSeparateBiasCount(context), 0)
         self.assertEqual(uma(system).getGeometryCacheBytes(context), 0)
         self.assertEqual(uma(system).getEdgeCount(context), edges)
+        self.assertEqual(uma(system).getEdgeCheckpointing(context), "recompute_per_chunk")
+        self.assertIn("ozaki_plans=0", uma(system).getGemmPlanSummary(context))
         self.assertEqual(uma(system).getGraphCaptures(context), 0)
         self.assertEqual(uma(system).getGraphReplays(context), 0)
         self.assertEqual(uma(system).getReorderedParticleCount(context), 0)
@@ -261,17 +263,21 @@ class TestNativeForce(unittest.TestCase):
                                  (dict(chunk_size=513), "chunk"), (dict(chunk_size=8192), "chunk"),
                                  (dict(math_mode="fp16"), "math mode"),
                                  (dict(math_mode="tf32", backend="custom"), "cublaslt"),
-                                 (dict(math_mode="tf32", backend="cutlass"), "cublaslt")):
+                                 (dict(math_mode="tf32", backend="cutlass"), "cublaslt"),
+                                 (dict(math_mode="ozaki", backend="custom"), "cublaslt"),
+                                 (dict(math_mode="ozaki", backend="cutlass"), "cublaslt")):
             with self.subTest(options=invalid), self.assertRaisesRegex(RuntimeError, message):
                 self.potential.createSystem(self.top, **dict(OPTIONS, **invalid))
 
     def test_explicit_tf32_serializes_but_cannot_fall_back_to_reference(self):
-        system = self.potential.createSystem(self.top, **OPTIONS, math_mode="tf32", chunk_size=512)
-        restored = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
-        self.assertEqual(uma(restored).getMathMode(), "tf32")
-        self.assertEqual(uma(restored).getChunkSize(), 512)
-        with self.assertRaisesRegex(Exception, "tf32 requires CUDA"):
-            context_for(restored, self.pos)
+        for mode in ("tf32", "ozaki"):
+            with self.subTest(mode=mode):
+                system = self.potential.createSystem(self.top, **OPTIONS, math_mode=mode, chunk_size=512)
+                restored = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+                self.assertEqual(uma(restored).getMathMode(), mode)
+                self.assertEqual(uma(restored).getChunkSize(), 512)
+                with self.assertRaisesRegex(Exception, "requires CUDA"):
+                    context_for(restored, self.pos)
 
     def test_installed_wheel_has_no_development_checkout_dependency(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("NETERO_")}
@@ -418,6 +424,67 @@ class TestMechanicalEmbedding(unittest.TestCase):
         f_mm[ML_ATOMS] += f_ml
         np.testing.assert_allclose(f, f_mm, atol=1e-8, rtol=1e-11)
         self.assertAlmostEqual(evaluate(ctx, {5})[0], e_ml, places=9)
+
+    def test_ml_ml_exception_offset_zeroed_while_ml_mm_offset_survives(self):
+        for ml_long_range in (False, True):
+            with self.subTest(mlLongRange=ml_long_range):
+                top, mm_dyn, pos = water_input(True)
+                nb = nonbonded(mm_dyn)
+                e_ml = nb.addException(0, 6, 0.21, 0.28, 0.31)
+                e_cross = nb.addException(0, 3, 0.27, 0.29, 0.37)
+                nb.addGlobalParameter("offset", 0.0)
+                nb.addExceptionParameterOffset("offset", e_ml, 0.1, 0.0, 0.0)
+                nb.addExceptionParameterOffset("offset", e_cross, 0.1, 0.02, 0.05)
+
+                _, mm_pre, _ = water_input(True)
+                nb_pre = nonbonded(mm_pre)
+                nb_pre.addException(0, 6, 0.21 + 0.33 * 0.1, 0.28, 0.31)
+                nb_pre.addException(0, 3, 0.27 + 0.33 * 0.1, 0.29 + 0.33 * 0.02, 0.37 + 0.33 * 0.05)
+
+                sys_dyn = self.potential.createMixedSystem(
+                    top, mm_dyn, ML_ATOMS, forceGroup=5, mlLongRange=ml_long_range, **OPTIONS
+                )
+                sys_pre = self.potential.createMixedSystem(
+                    top, mm_pre, ML_ATOMS, forceGroup=5, mlLongRange=ml_long_range, **OPTIONS
+                )
+                ctx_dyn = context_for(sys_dyn, pos)
+                ctx_dyn.setParameter("offset", 0.33)
+                ctx_pre = context_for(sys_pre, pos)
+                for groups in ({0}, -1):
+                    e_dyn, f_dyn = evaluate(ctx_dyn, groups)
+                    e_pre, f_pre = evaluate(ctx_pre, groups)
+                    self.assertAlmostEqual(e_dyn, e_pre, places=8)
+                    np.testing.assert_allclose(f_dyn, f_pre, atol=1e-8, rtol=1e-11)
+
+    def test_ml_particle_charge_offset_tracks_pme_subtraction(self):
+        for ml_long_range in (False, True):
+            with self.subTest(mlLongRange=ml_long_range):
+                top, mm_dyn, pos = water_input(True)
+                nb = nonbonded(mm_dyn)
+                nb.addGlobalParameter("offset", 0.0)
+                nb.addParticleParameterOffset("offset", 0, 0.1, 0.0, 0.0)
+                nb.addParticleParameterOffset("offset", 6, -0.1, 0.0, 0.0)
+
+                _, mm_pre, _ = water_input(True)
+                nb_pre = nonbonded(mm_pre)
+                for idx, dq in ((0, 0.1), (6, -0.1)):
+                    q, s, e = nb_pre.getParticleParameters(idx)
+                    nb_pre.setParticleParameters(idx, q + dq * unit.elementary_charge, s, e)
+
+                sys_dyn = self.potential.createMixedSystem(
+                    top, mm_dyn, ML_ATOMS, forceGroup=5, mlLongRange=ml_long_range, **OPTIONS
+                )
+                sys_pre = self.potential.createMixedSystem(
+                    top, mm_pre, ML_ATOMS, forceGroup=5, mlLongRange=ml_long_range, **OPTIONS
+                )
+                ctx_dyn = context_for(sys_dyn, pos)
+                ctx_dyn.setParameter("offset", 1.0)
+                ctx_pre = context_for(sys_pre, pos)
+                for groups in ({0}, -1):
+                    e_dyn, f_dyn = evaluate(ctx_dyn, groups)
+                    e_pre, f_pre = evaluate(ctx_pre, groups)
+                    self.assertAlmostEqual(e_dyn, e_pre, places=8)
+                    np.testing.assert_allclose(f_dyn, f_pre, atol=1e-8, rtol=1e-11)
 
     def test_periodic_ml_long_range_and_link_atom_projection(self):
         with self.assertRaisesRegex(ValueError, "mlLongRange"):

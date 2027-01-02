@@ -17,7 +17,7 @@ def positive_fs(value):
 
 
 def settings(args):
-    label = "fp32" if args.math_mode == "fp32" else "tf32 (advisory only)"
+    label = "fp32" if args.math_mode == "fp32" else f"{args.math_mode} (advisory only)"
     return f"{label} chunk={args.chunk_size} geometry_cache_mib={args.geometry_cache_mib} fs={args.fs}"
 
 
@@ -29,8 +29,8 @@ def launch(parser, run, *, default_fs=0.1):
     parser.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--backend", choices=["custom", "cublaslt", "cutlass"], default="cublaslt")
     parser.add_argument("--chunk-size", type=int, choices=[512, 1024, 2048, 4096], default=4096)
-    parser.add_argument("--math-mode", choices=["fp32", "tf32"], default="fp32",
-                        help="TF32 is for separate CUDA cuBLASLt experiments only")
+    parser.add_argument("--math-mode", choices=["fp32", "tf32", "ozaki"], default="fp32",
+                        help="TF32 and Ozaki are for separate CUDA cuBLASLt experiments only")
     parser.add_argument("--geometry-cache-mib", type=int, default=256,
                         help="Additional geometry storage per Force and Context in MiB")
     args = parser.parse_args()
@@ -38,8 +38,8 @@ def launch(parser, run, *, default_fs=0.1):
         parser.error("Use a positive step count")
     if not 0 <= args.geometry_cache_mib < 2**31:
         parser.error("--geometry-cache-mib must be an integer from 0 through 2147483647")
-    if args.math_mode == "tf32" and (args.backend != "cublaslt" or args.platform != "CUDA"):
-        parser.error("TF32 requires --platform CUDA --backend cublaslt")
+    if args.math_mode != "fp32" and (args.backend != "cublaslt" or args.platform != "CUDA"):
+        parser.error(f"{args.math_mode.upper()} requires --platform CUDA --backend cublaslt")
     if args.platform == "Reference":
         if "cupotential" in (getattr(args, "mode", None), getattr(args, "mm_backend", None), args.integrator):
             parser.error("cuPotential requires --platform CUDA")

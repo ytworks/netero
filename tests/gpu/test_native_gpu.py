@@ -111,6 +111,8 @@ def _diagnostics(force, ctx):
     return {"model_sha256": force.getModelSha256(), "backend": force.getBackend(),
             "math_mode": force.getMathMode(), "chunk_size": force.getChunkSize(),
             "edges": force.getEdgeCount(ctx), "captures": force.getGraphCaptures(ctx),
+            "edge_checkpointing": force.getEdgeCheckpointing(ctx),
+            "gemm_plan": force.getGemmPlanSummary(ctx),
             "fallbacks": force.getFallbackCount(ctx), "host_syncs": force.getHostSyncCount(ctx),
             "separate_bias": force.getSeparateBiasCount(ctx),
             "geometry_cache_mib": force.getGeometryCacheMiB(),
@@ -684,3 +686,73 @@ def test_tf32_advisory(record_property):
                force_rmse_ev_A=float(env.np.sqrt(env.np.mean(delta**2))),
                force_max_ev_A=float(env.np.max(env.np.abs(delta))))
     record_property("tf32_advisory", json.dumps(row))
+
+
+def test_while_multichunk_17(record_property):
+    env = _approved()
+    np = env.np
+    rng = np.random.default_rng(92)
+    # 24-atom cluster (552 edges > chunk_size=512 -> 2 active chunks) plus
+    # well-separated atoms so N=91 -> maxChunks=16 (static) and N=92 -> maxChunks=17 (WHILE).
+    cluster = np.array([(.1 * (i % 4), .1 * ((i // 4) % 4), .1 * (i // 16)) for i in range(24)])
+    cluster += rng.uniform(-.002, .002, size=cluster.shape)
+    records = []
+    for n in (91, 92):
+        extra = np.array([[2.0 + 1.0 * i, 0.0, 0.0] for i in range(n - 24)])
+        xyz = np.vstack([cluster, extra])
+        case = _atoms(env, [6] * n, xyz, graph=True, chunk_size=512, geometry_cache_mib=16)
+        cpu = _context(env, case, reference=True)
+        expected = _values(env, cpu)
+        ctx = _context(env, case)
+        first = _values(env, ctx)
+        second = _values(env, ctx)
+        _check(env, expected, first, atoms=n)
+        _check(env, expected, second, atoms=n)
+        row = _diagnostics(case.force, ctx)
+        assert row["edges"] == 552
+        assert row["captures"] > 0 and row["replays"] > 0 and row["recaptures"] == 0
+        assert row["edge_checkpointing"] == "recompute_per_chunk"
+        records.append(dict(row, n=n))
+        del cpu, ctx
+    record_property("while_multichunk_17", json.dumps(records))
+
+
+def test_ozaki_advisory(monkeypatch, record_property):
+    env = _approved()
+    np = env.np
+    # 24-atom dense cluster gives 552 edges (rows=560 -> ozakiEligible on both UMA-S and UMA-M).
+    xyz = np.array([(.1 * (i % 4), .1 * ((i // 4) % 4), .1 * (i // 16)) for i in range(24)])
+    xyz += np.random.default_rng(77).uniform(-.002, .002, size=xyz.shape)
+    top = env.app.Topology()
+    res = top.addResidue("ML", top.addChain())
+    for i in range(24):
+        top.addAtom(f"C{i}", env.app.Element.getByAtomicNumber(6), res)
+    strict_sys = env.potential.createSystem(top, task="omol", charge=0, spin=1, graph=True,
+                                            backend="cublaslt", math_mode="fp32", forceGroup=5)
+    strict_force, = (env.force.cast(f) for f in strict_sys.getForces() if env.force.isinstance(f))
+    strict_case = SimpleNamespace(top=top, system=strict_sys, force=strict_force, x=xyz)
+    cpu = _context(env, strict_case, reference=True)
+    ref_cpu = _values(env, cpu)
+    strict_ctx = _context(env, strict_case)
+    ref_gpu = _values(env, strict_ctx)
+    _check(env, ref_cpu, ref_gpu, atoms=24)
+    strict_diag = _diagnostics(strict_force, strict_ctx)
+    assert "ozaki_plans=0" in strict_diag["gemm_plan"]
+    del cpu, strict_ctx
+
+    monkeypatch.setenv("NETERO_OZAKI_FORCE", "1")
+    oz_sys = env.potential.createSystem(top, task="omol", charge=0, spin=1, graph=True,
+                                        backend="cublaslt", math_mode="ozaki", forceGroup=5)
+    oz_force, = (env.force.cast(f) for f in oz_sys.getForces() if env.force.isinstance(f))
+    oz_case = SimpleNamespace(top=top, system=oz_sys, force=oz_force, x=xyz)
+    oz_ctx = _context(env, oz_case)
+    actual = _values(env, oz_ctx)
+    row = _diagnostics(oz_force, oz_ctx)
+    assert row["math_mode"] == "ozaki" and "ozaki_plans=0" not in row["gemm_plan"]
+    delta = actual[1] - ref_gpu[1]
+    assert np.isfinite(actual[0]) and np.isfinite(delta).all()
+    _check(env, ref_cpu, actual, atoms=24)
+    row.update(eligible=False, energy_abs_ev=abs(actual[0] - ref_gpu[0]),
+               force_rmse_ev_A=float(np.sqrt(np.mean(delta**2))),
+               force_max_ev_A=float(np.max(np.abs(delta))))
+    record_property("ozaki_advisory", json.dumps(row))

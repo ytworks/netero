@@ -62,6 +62,11 @@ def split_with_virtual_sites(potential, topology, system, atoms, *, returnInfo=T
 
     info = potential.createMixedSystem(topology, system, particles, embedding="mechanical",
                                        returnInfo=True, **options)
+    from .ml import fix_ml_nonbonded_offsets
+
+    fix_ml_nonbonded_offsets(
+        info["system"], [info["oldToNew"][i] for i in particles], bool(options.get("mlLongRange"))
+    )
     if sites:
         output = list(info["topology"].atoms())
         for i in sites:

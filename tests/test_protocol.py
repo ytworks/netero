@@ -35,6 +35,7 @@ def trials():
             math_mode="fp32",
             chunk_size=4096,
             edge_checkpointing=None if label == "A" else "recompute_per_chunk",
+            gemm_plan=None if label == "A" else "backend=cublaslt;math=fp32;ozaki_plans=0;batched_plans=0",
             geometry_policy=None if label == "A" else "bounded_frame_cache",
             geometry_cache_mib=None if label == "A" else 256,
             geometry_cache_bytes=None if label == "A" else 0,
@@ -102,14 +103,21 @@ class ProtocolTests(unittest.TestCase):
 
         for mode, policy in (("0", "bounded_frame_cache"), ("1", "recompute_per_layer")):
             settings = checkpoint_policy(False, mode)
-            self.assertEqual(settings, dict(edge_checkpointing="recompute_per_chunk",
-                                            geometry_policy=policy, geometry_cache_mib=256))
+            self.assertEqual(settings, dict(geometry_policy=policy, geometry_cache_mib=256))
             rows = [dict(row, **settings) if row["case"] != "A" else row for row in trials()]
             stats = summarize(rows)["timings"]
             for key in settings:
                 self.assertEqual(stats["C"][key], settings[key])
                 self.assertIsNone(stats["A"][key])
                 self.assertIsNone(checkpoint_policy(True, mode)[key])
+        # Single-chunk activation/batched-radial modes are valid under bounded_frame_cache
+        # and rejected when recompute_per_layer is forced.
+        for ec in ("single_chunk_activation_cache", "single_chunk_batched_radial_cache"):
+            rows = [dict(row, edge_checkpointing=ec) if row["case"] != "A" else row for row in trials()]
+            self.assertEqual(summarize(rows)["timings"]["B"]["edge_checkpointing"], ec)
+            rows_bad = [dict(row, geometry_policy="recompute_per_layer") if row["case"] != "A" else row for row in rows]
+            with self.assertRaisesRegex(ValueError, "Geometry reuse"):
+                summarize(rows_bad)
         with self.assertRaisesRegex(ValueError, "NETERO_RECOMPUTE"):
             checkpoint_policy(False, "auto")
         for budget in (0, 128, 2**31-1):
@@ -126,7 +134,10 @@ class ProtocolTests(unittest.TestCase):
         for method, value in dict(getGeometryCacheBytes=125000, getGeometryCachedChunks=2,
                                   getGeometryBuildCount=24, getGeometryReuseCount=42,
                                   getFallbackCount=1, getSeparateBiasCount=3,
-                                  getEdgeCount=10000, getGraphCaptures=2, getGraphReplays=12,
+                                  getEdgeCount=10000,
+                                  getEdgeCheckpointing="single_chunk_batched_radial_cache",
+                                  getGemmPlanSummary="backend=cublaslt;math=fp32;ozaki_plans=0;batched_plans=4",
+                                  getGraphCaptures=2, getGraphReplays=12,
                                   getGraphRecaptures=0).items():
             getattr(force, method).return_value = value
         row = native_snapshot(force, ctx)
@@ -134,14 +145,24 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(row["separate_bias_plans"], 3)
         self.assertEqual(row["geometry_reuses"], 42)
         self.assertEqual(row["edges"], 10000)
+        self.assertEqual(row["edge_checkpointing"], "single_chunk_batched_radial_cache")
+        self.assertEqual(row["gemm_plan"], "backend=cublaslt;math=fp32;ozaki_plans=0;batched_plans=4")
         self.assertIsNone(native_snapshot(None, ctx)["fallback_plans"])
+        self.assertIsNone(native_snapshot(None, ctx)["edge_checkpointing"])
+        self.assertIsNone(native_snapshot(None, ctx)["gemm_plan"])
         rows = trials()
+        for r in rows:
+            if r["case"] != "A":
+                r["edge_checkpointing"] = row["edge_checkpointing"]
+                r["gemm_plan"] = row["gemm_plan"]
         rows[2].update(**row)
         c = summarize(rows)["timings"]["C"]
         self.assertEqual(c["max_geometry_cache_bytes"], 125000)
         self.assertEqual(c["max_geometry_cached_chunks"], 2)
         self.assertEqual(c["max_geometry_builds"], 24)
         self.assertEqual(c["max_geometry_reuses"], 42)
+        self.assertEqual(c["edge_checkpointing"], "single_chunk_batched_radial_cache")
+        self.assertEqual(c["gemm_plan"], "backend=cublaslt;math=fp32;ozaki_plans=0;batched_plans=4")
         force.getEdgeCount.side_effect = RuntimeError("invalid device state")
         with self.assertRaisesRegex(RuntimeError, "invalid device state"):
             native_snapshot(force, ctx)
@@ -164,6 +185,12 @@ class ProtocolTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"NETERO_SEPARATE_BIAS": "1"}):
             with self.assertRaisesRegex(ValueError, "NETERO_SEPARATE_BIAS"):
+                check_timing_options()
+        with patch.dict(os.environ, {"NETERO_OZAKI_FORCE": "1"}):
+            with self.assertRaisesRegex(ValueError, "NETERO_OZAKI_FORCE"):
+                check_timing_options()
+        with patch.dict(os.environ, {"NETERO_OZAKI": "0"}):
+            with self.assertRaisesRegex(ValueError, "NETERO_OZAKI"):
                 check_timing_options()
 
     def test_pme_helper_can_be_imported_before_ml_registry_discovery(self):
@@ -188,18 +215,20 @@ assert 'openmmml' not in sys.modules and 'openmm' not in sys.modules
         self.assertGreater(result["remaining_factor"], 1)
 
     def test_tf32_measurement_is_ineligible_even_when_errors_are_small(self):
-        rows = [dict(r, math_mode="tf32", passed=False) if r["case"] != "A" else r for r in trials()]
-        result = summarize(rows)
-        self.assertFalse(result["qualified"])
-        self.assertFalse(result["achieved_100x"])
-        self.assertEqual(result["math_mode"], "tf32")
-        self.assertIsNone(result["accuracy_passed"])
-        # Large TF32 ML deviations are reported without granting qualification.
-        rows[-1]["energy_abs_ev"] = 0.04
-        self.assertEqual(summarize(rows)["timings"]["D"]["energy_abs_ev"], 0.04)
-        rows[-1]["math_mode"] = "fp32"
-        with self.assertRaises(ValueError):
-            summarize(rows)
+        for mode in ("tf32", "ozaki"):
+            with self.subTest(mode=mode):
+                rows = [dict(r, math_mode=mode, passed=False) if r["case"] != "A" else r for r in trials()]
+                result = summarize(rows)
+                self.assertFalse(result["qualified"])
+                self.assertFalse(result["achieved_100x"])
+                self.assertEqual(result["math_mode"], mode)
+                self.assertIsNone(result["accuracy_passed"])
+                # Large deviations are reported without granting qualification.
+                rows[-1]["energy_abs_ev"] = 0.04
+                self.assertEqual(summarize(rows)["timings"]["D"]["energy_abs_ev"], 0.04)
+                rows[-1]["math_mode"] = "fp32"
+                with self.assertRaises(ValueError):
+                    summarize(rows)
 
     def test_missing_or_inaccurate_mm_data_cannot_pass(self):
         for name in ("mm_force_relative", "mm_energy_relative", "total_energy_relative",
@@ -404,6 +433,9 @@ runpy.run_module(module,run_name="__main__")
             ("geometry_policy", "recompute_per_layer"),
             ("geometry_cache_mib", 128),
             ("edge_checkpointing", "store"),
+            ("edge_checkpointing", "single_chunk_batched_radial_cache"),
+            ("gemm_plan", "backend=cublaslt;math=fp32;ozaki_plans=1;batched_plans=0"),
+            ("gemm_plan", ""),
             ("elapsed_ns", 1),
         ):
             data = trials()

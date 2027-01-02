@@ -25,6 +25,8 @@ public:
     long long geometryReuseCount() const;
     long long syncs() const;
     long long edges() const;
+    std::string edgeCheckpointing() const;
+    std::string gemmPlanSummary() const;
     const int* deviceFailure() const;
 };
 }

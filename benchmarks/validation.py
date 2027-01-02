@@ -31,6 +31,8 @@ EXPECTATIONS = {
     "test_force_only_no_host_sync": "no steady force-only host synchronization, fallback or recapture",
     "test_generic_model_contexts": "one NETUMA02 model across compositions, task, charge and spin",
     "test_tf32_advisory": "explicit cuBLASLt TF32, report finite differences separately",
+    "test_while_multichunk_17": "16-chunk static vs 17-chunk WHILE graph capture, replay and Reference parity",
+    "test_ozaki_advisory": "strict FP32 uses zero Ozaki plans; explicit cuBLASLt Ozaki matches Reference E/F",
     "test_ccma_boundary": "checkpoint restore and replay boundary at 1024",
     "test_constraints": "equivalent constrained integration and error per bond",
     "test_ccma_npt": "volume moves and constraint tolerance",
@@ -45,7 +47,7 @@ def inventory():
         cmd, text=True, env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     )
     ids = [s.strip() for s in result.splitlines() if "::" in s]
-    if len(ids) != 45 or len(set(ids)) != len(ids):
+    if len(ids) != 47 or len(set(ids)) != len(ids):
         raise ValueError("GPU inventory changed, audit the test catalog")
     return [{"id": i, "expect": EXPECTATIONS[i.split("::")[-1].split("[")[0]]} for i in ids]
 

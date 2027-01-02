@@ -17,7 +17,7 @@ public:
 
     void initialize(const System&, const UmaForce& force) override {
         if (force.getMathMode() != "fp32")
-            throw OpenMMException("Reference supports fp32 only. Explicit tf32 requires CUDA cuBLASLt.");
+            throw OpenMMException("Reference supports fp32 only. Explicit tf32 or ozaki requires CUDA cuBLASLt.");
         for (int i = 0; i < force.getNumParticles(); ++i)
             particles.push_back(force.getParticle(i));
         periodic = force.usesPeriodicBoundaryConditions();
@@ -66,6 +66,8 @@ public:
     long long geometryReuseCount() const override { return engine->geometryReuseCount(); }
     long long syncs() const override { return 0; }
     long long edges() const override { return static_cast<long long>(engine->edges()); }
+    std::string edgeCheckpointing() const override { return "recompute_per_chunk"; }
+    std::string gemmPlanSummary() const override { return "backend=reference;math=fp32;ozaki_plans=0;batched_plans=0"; }
     int reordered(const UmaForce&) const override { return 0; }
 
 private:

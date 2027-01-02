@@ -13,6 +13,11 @@ from .accuracy import MM_METRICS, TOTAL_ABS_METRICS, validate_errors
 
 LIMITS = json.loads((Path(__file__).resolve().parents[1] / "acceptance.json").read_text())
 EDGE_CHECKPOINTING = "recompute_per_chunk"
+EDGE_CHECKPOINTING_MODES = (
+    "recompute_per_chunk",
+    "single_chunk_activation_cache",
+    "single_chunk_batched_radial_cache",
+)
 GEOMETRY_POLICIES = {"0": "bounded_frame_cache", "1": "recompute_per_layer"}
 GEOMETRY_COUNTS = ("geometry_cache_bytes", "geometry_cached_chunks", "geometry_builds", "geometry_reuses")
 NATIVE_COUNTS = ("fallback_plans", "separate_bias_plans", *GEOMETRY_COUNTS)
@@ -66,16 +71,18 @@ def summarize(samples):
             if row["math_mode"] != "fp32" or row["backend"] != "single_point":
                 raise ValueError("The official reference must use FP32 single_point")
             if any(row.get(key) is not None for key in (
-                    "edge_checkpointing", "geometry_policy", "geometry_cache_mib", *NATIVE_COUNTS)):
+                    "edge_checkpointing", "gemm_plan", "geometry_policy", "geometry_cache_mib", *NATIVE_COUNTS)):
                 raise ValueError("Native checkpoint policies and counters do not apply to the official reference")
         else:
             if row["chunk_size"] not in (512, 1024, 2048, 4096):
                 raise ValueError("Invalid edge chunk size")
             if row["backend"] not in ("custom", "cublaslt", "cutlass"):
                 raise ValueError("Unknown GEMM backend")
-            if (row.get("edge_checkpointing") != EDGE_CHECKPOINTING
+            if (row.get("edge_checkpointing") not in EDGE_CHECKPOINTING_MODES
                     or row.get("geometry_policy") not in GEOMETRY_POLICIES.values()):
                 raise ValueError("Unknown edge checkpointing or geometry policy")
+            if not isinstance(row.get("gemm_plan"), str) or not row["gemm_plan"]:
+                raise ValueError("Missing or invalid gemm_plan")
             check_geometry_limit(row.get("geometry_cache_mib"))
             for count in NATIVE_COUNTS:
                 if type(row.get(count)) is not int or row[count] < 0:
@@ -83,11 +90,12 @@ def summarize(samples):
             if row["geometry_cache_bytes"] > row["geometry_cache_mib"] * 2**20:
                 raise ValueError("Geometry allocation exceeds the configured limit")
             if row["geometry_policy"] == "recompute_per_layer" and (
-                    row["geometry_cache_bytes"] or row["geometry_cached_chunks"] or row["geometry_reuses"]):
+                    row["edge_checkpointing"] != "recompute_per_chunk"
+                    or row["geometry_cache_bytes"] or row["geometry_cached_chunks"] or row["geometry_reuses"]):
                 raise ValueError("Geometry reuse was disabled")
             settings = tuple(row.get(k) for k in ("math_mode", "chunk_size", "backend", "graph",
-                                                   "search", "edge_checkpointing", "geometry_policy",
-                                                   "geometry_cache_mib"))
+                                                   "search", "edge_checkpointing", "gemm_plan",
+                                                   "geometry_policy", "geometry_cache_mib"))
             if native is not None and settings != native:
                 raise ValueError("Native execution settings differ between cases")
             native = settings
@@ -147,6 +155,7 @@ def summarize(samples):
             math_mode=group[0]["math_mode"],
             chunk_size=group[0]["chunk_size"],
             edge_checkpointing=group[0].get("edge_checkpointing"),
+            gemm_plan=group[0].get("gemm_plan"),
             geometry_policy=group[0].get("geometry_policy"),
             geometry_cache_mib=group[0].get("geometry_cache_mib"),
             max_fallbacks=counts["fallback_plans"],
@@ -230,7 +239,11 @@ def write(folder):
         writer.writeheader()
         for k, v in result["timings"].items():
             writer.writerow(dict(case=k, **v))
-    status = "FP32 数値検収合格" if result["accuracy_passed"] else "TF32 参考測定・検収対象外"
+    status = (
+        "FP32 数値検収合格"
+        if result["accuracy_passed"]
+        else f"{result['math_mode'].upper()} 参考測定・検収対象外"
+    )
     speed = "参考値" if not result["qualified"] else ("目標到達" if result["achieved_100x"] else "目標未達")
     text = [
         f"# {result['model']}  {status}",
@@ -274,6 +287,7 @@ def write(folder):
         for k, v in result["timings"].items():
             text.append(f"| {k} | " + " | ".join(f"{v[name]:.3g}" for name in MM_METRICS) + " |")
     text += ["", f"独自推論の辺の中間値は {result['timings']['B']['edge_checkpointing']}、"
+             f"GEMM 計画は `{result['timings']['B']['gemm_plan']}`、"
              f"回転と整列の設定は {result['timings']['B']['geometry_policy']}、"
              f"追加容量の上限は {result['timings']['B']['geometry_cache_mib']} MiB。",
              "", "以下の計画数は初期化と再計画を含む Context ごとの累計で、各構成で試行間の最大値を示す。",

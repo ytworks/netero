@@ -6,6 +6,8 @@
 #include <cutlass/gemm/device/gemm.h>
 #include <memory>
 #include <cstdlib>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <tuple>
 #include <map>
@@ -159,27 +161,47 @@ struct Dense {
     std::map<WeightKey,std::unique_ptr<OzakiWeight>> ozWeights;
     std::map<AlgoKey,TunedAlgo> tunedAlgos;
     OzakiScratch ozScratch[3];
-    std::string mode;
-    bool tf32,forceSeparate=false,ozakiEnabled=false;
+    std::string mode,mathMode;
+    bool tf32,ozakiMode,forceSeparate=false,ozakiEnabled=false,ozakiForce=false;
     void* workspace=nullptr;
     // Count distinct plans (including the bias address), not graph launches.
     long long fallbacks=0,separateBiasPlans=0;
-    Dense(const std::string& backend,const std::string& math):mode(backend),tf32(math=="tf32") {
-        if (math!="fp32" && !(tf32 && mode=="cublaslt"))
-            throw std::invalid_argument("UMA TF32 requires explicit cuBLASLt selection");
+    Dense(const std::string& backend,const std::string& math)
+        :mode(backend),mathMode(math),tf32(math=="tf32"),ozakiMode(math=="ozaki") {
+        if (math!="fp32" && !((tf32 || ozakiMode) && mode=="cublaslt"))
+            throw std::invalid_argument("UMA TF32 and Ozaki require explicit cuBLASLt selection");
         if (auto option=std::getenv("NETERO_SEPARATE_BIAS")) {
             forceSeparate=std::string(option)=="1";
             if (!forceSeparate && std::string(option)!="0")
                 throw std::invalid_argument("NETERO_SEPARATE_BIAS must be 0 or 1");
         }
-        ozakiEnabled=(mode=="cublaslt" && !tf32 && !forceSeparate);
-        if (auto option=std::getenv("NETERO_OZAKI")) {
-            if (std::string(option)=="0") ozakiEnabled=false;
-            else if (std::string(option)!="1")
-                throw std::invalid_argument("NETERO_OZAKI must be 0 or 1");
+        ozakiEnabled=(ozakiMode && mode=="cublaslt" && !forceSeparate);
+        if (auto option=std::getenv("NETERO_OZAKI_FORCE")) {
+            ozakiForce=std::string(option)=="1";
+            if (!ozakiForce && std::string(option)!="0")
+                throw std::invalid_argument("NETERO_OZAKI_FORCE must be 0 or 1");
         }
         if (mode=="cublaslt") checkBlas(cublasLtCreate(&handle));
         else if (mode!="cutlass" && mode!="custom") throw std::invalid_argument("unknown UMA GEMM backend");
+    }
+    std::string planSummary() const {
+        std::ostringstream os;
+        os << "backend=" << mode << ";math=" << mathMode
+           << ";ozaki_plans=" << ozPlans.size()
+           << ";batched_plans=" << batchPlans.size();
+        if (!ozPlans.empty()) {
+            std::set<std::tuple<int,int,int,bool>> shapes;
+            for (const auto& [key,_]:ozPlans)
+                shapes.emplace(std::get<0>(key),std::get<1>(key),std::get<2>(key),std::get<3>(key));
+            os << ";ozaki_shapes=";
+            bool first=true;
+            for (const auto& [m,n,k,back]:shapes) {
+                if (!first) os << ',';
+                first=false;
+                os << m << 'x' << n << 'x' << k << (back ? ":bwd" : ":fwd");
+            }
+        }
+        return os.str();
     }
     ~Dense(){ozPlans.clear(); ozWeights.clear(); batchPlans.clear(); plans.clear(); if (handle) cublasLtDestroy(handle);}
     template<bool Back> void runBatched(int m,int n,int k,int batch,const float* w,int64_t sw,
@@ -387,7 +409,7 @@ struct Dense {
                         ", n="+std::to_string(n)+", k="+std::to_string(k)+
                         (Back?", adjoint":", forward")+(tf32?", tf32)":", fp32)"));
                 }
-                if (plan && simtTimed && ozakiEnabled && ozakiEligible(m,n,k) &&
+                if (plan && (simtTimed || ozakiForce) && ozakiEnabled && ozakiEligible(m,n,k) &&
                     route!=LtRoute::SeparateBias && ensureOzakiScratch(m,n,k)) {
                     if (auto* ow=getOzakiWeight(a.w,Back,n,k,stream)) {
                         auto op=std::make_unique<OzakiPlan>();
@@ -444,7 +466,7 @@ struct Dense {
                                         checkCudaLt(cudaEventRecord(e1.handle,stream));
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
                                         float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
-                                        if (ozMs<bestSimtMs*0.90f) {
+                                        if (ozakiForce || ozMs<bestSimtMs*0.90f) {
                                             tunedAlgos[algoKey]={true,bestOzAlgo,ozMs};
                                             ozPlans.emplace(key,std::move(op));
                                             cublasLtMatmulPreferenceDestroy(pref);

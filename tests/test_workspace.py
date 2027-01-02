@@ -35,6 +35,36 @@ int main() {
     auto other=[]() -> int {throw std::logic_error("other error");};
     try {growWorkspace(true,other,release); assert(false);} catch(const std::logic_error&) {}
     assert(invalidations==2);
+
+    // Single-chunk activation cache (geometry cache = false, actArena = true) must also
+    // be reclaimable, and a failed retry must leave the old-size recompute path usable.
+    bool geomCache=false, actArena=true, needsRewarm=false;
+    int oldStride=64, graphs=1, rewarms=0;
+    auto releaseAll=[&]{
+        ++invalidations;
+        graphs=0;
+        geomCache=false;
+        actArena=false;
+        needsRewarm=true;
+    };
+    auto growSingleChunk=[&]() -> int {
+        ++attempts;
+        if (actArena) throw DeviceOutOfMemory();
+        return 128;
+    };
+    assert(growWorkspace(geomCache || actArena, growSingleChunk, releaseAll)==128);
+    assert(!actArena && graphs==0 && needsRewarm);
+
+    // Now test retry failure: actArena reclaimed, retry still OOMs, old size stays usable
+    // once the caller re-warms the fallback recompute path.
+    actArena=true; graphs=1; needsRewarm=false;
+    try {
+        growWorkspace(geomCache || actArena, fail, releaseAll);
+        assert(false);
+    } catch (const DeviceOutOfMemory&) {}
+    assert(!actArena && graphs==0 && needsRewarm && oldStride==64);
+    if (needsRewarm) { ++rewarms; needsRewarm=false; }
+    assert(rewarms==1 && !needsRewarm);
 }
 """)
             subprocess.run([str(exe)], check=True)

@@ -29,6 +29,8 @@ public:
     virtual long long geometryReuseCount() const = 0;
     virtual long long syncs() const = 0;
     virtual long long edges() const = 0;
+    virtual std::string edgeCheckpointing() const = 0;
+    virtual std::string gemmPlanSummary() const = 0;
     virtual int reordered(const UmaForce& force) const = 0;
 };
 

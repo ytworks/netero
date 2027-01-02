@@ -140,6 +140,8 @@ public:
     long long geometryReuseCount() const override { return diagnostic(&GpuEngine::geometryReuseCount); }
     long long syncs() const override { return diagnostic(&GpuEngine::syncs); }
     long long edges() const override { return diagnostic(&GpuEngine::edges); }
+    std::string edgeCheckpointing() const override { return diagnosticString(&GpuEngine::edgeCheckpointing); }
+    std::string gemmPlanSummary() const override { return diagnosticString(&GpuEngine::gemmPlanSummary); }
     int reordered(const UmaForce& force) const override {
         ContextSelector selector(cu);
         data->engine->checkCompletion();
@@ -156,6 +158,11 @@ private:
     // Explicit counter reads, including host-only counters, acknowledge a
     // pending force-only failure. No such wait occurs on the execute path.
     long long diagnostic(long long (GpuEngine::*query)() const) const {
+        ContextSelector selector(cu);
+        data->engine->checkCompletion();
+        return (data->engine.get()->*query)();
+    }
+    std::string diagnosticString(std::string (GpuEngine::*query)() const) const {
         ContextSelector selector(cu);
         data->engine->checkCompletion();
         return (data->engine.get()->*query)();

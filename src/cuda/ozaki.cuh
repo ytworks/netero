@@ -1,4 +1,5 @@
 #pragma once
+#include "ozaki_math.h"
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -13,38 +14,6 @@ __device__ inline float ozWarpMaxAbs(float v) {
     for (int d = 16; d > 0; d >>= 1)
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d));
     return v;
-}
-
-__device__ inline int8_t ozSplitByte(float u, int8_t& q1, int8_t& q2) {
-    int i0 = __float2int_rn(u * 256.f);
-    float r1 = u - float(i0) * (1.f / 256.f);
-    int i1 = __float2int_rn(r1 * 65536.f);
-    float r2 = r1 - float(i1) * (1.f / 65536.f);
-    int i2 = __float2int_rn(r2 * 16777216.f);
-    if (i2 == 128) { i1 += 1; i2 = -128; }
-    if (i1 == 128) { i0 += 1; i1 = -128; }
-    q1 = int8_t(i1);
-    q2 = int8_t(i2);
-    return int8_t(i0);
-}
-
-// Pure-FP32 exact recombination of (s0*2^-16 + s1*2^-24 + s2*2^-32 + s3*2^-40) * 2^exp2.
-// Splits s0 and m1 at 8-bit boundaries so every intermediate fits exactly in FP32 (0 FP64 ops).
-// Uses IEEE bit-exact power-of-2 multiply for normal exponents (avoids slow ldexpf call).
-__device__ inline float ozCombineF32(int32_t s0, int32_t s1, int32_t s2, int32_t s3, int exp2) {
-    int32_t s0_hi = s0 >> 8;
-    int32_t s0_lo = s0 - (s0_hi << 8);
-    int32_t m1 = (s0_lo << 8) + s1;
-    int32_t m1_hi = m1 >> 8;
-    int32_t m1_lo = m1 - (m1_hi << 8);
-    int32_t m2 = (m1_lo << 8) + s2;
-    float v = float(s0_hi) * (1.f / 256.f)
-            + (float(m1_hi) * (1.f / 65536.f)
-            + (float(m2) * (1.f / 4294967296.f)
-            + float(s3) * (1.f / 1099511627776.f)));
-    if (exp2 >= -126 && exp2 <= 127)
-        return v * __uint_as_float(uint32_t(exp2 + 127) << 23);
-    return ldexpf(v, exp2);
 }
 
 // Transpose [rows, cols] -> [cols, rows] (used once at warmup for backward weight pre-quantization).
@@ -93,17 +62,7 @@ __global__ void quantize3Slabs(const float* __restrict__ in, int8_t* __restrict_
     __syncthreads();
     float rowMax = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3]));
     int ex = 0;
-    float scale = 0.5f;
-    if (rowMax > 0.f && isfinite(rowMax)) {
-        ex = ilogbf(rowMax) + 1;
-        scale = ldexpf(1.f, -(ex + 1));
-        if (rowMax * scale >= 126.f / 256.f) {
-            ++ex;
-            scale *= 0.5f;
-        }
-    } else if (!isfinite(rowMax)) {
-        scale = 0.f;
-    }
+    float scale = ozRowScale(rowMax, ex);
     if (tid == 0) exps[r] = ex;
 
     size_t slab = size_t(rows) * k4;
@@ -154,12 +113,12 @@ __global__ void combine3Mx3N(const int32_t* __restrict__ buf, const int* __restr
     const int4* r2 = reinterpret_cast<const int4*>(buf + size_t(2 * m + r) * 3 * n);
     int4 a00 = r0[c4], a01 = r0[n4 + c4], a02 = r0[2 * n4 + c4];
     int4 a10 = r1[c4], a11 = r1[n4 + c4], a12 = r1[2 * n4 + c4];
-    int4 a20 = r2[c4], a21 = r2[n4 + c4];
+    int4 a20 = r2[c4], a21 = r2[n4 + c4], a22 = r2[2 * n4 + c4];
     float4 y;
-    y.x = ozCombineF32(a00.x, a01.x + a10.x, a02.x + a11.x + a20.x, a12.x + a21.x, exx + ew.x);
-    y.y = ozCombineF32(a00.y, a01.y + a10.y, a02.y + a11.y + a20.y, a12.y + a21.y, exx + ew.y);
-    y.z = ozCombineF32(a00.z, a01.z + a10.z, a02.z + a11.z + a20.z, a12.z + a21.z, exx + ew.z);
-    y.w = ozCombineF32(a00.w, a01.w + a10.w, a02.w + a11.w + a20.w, a12.w + a21.w, exx + ew.w);
+    y.x = ozCombineF32(a00.x, a01.x + a10.x, a02.x + a11.x + a20.x, a12.x + a21.x, a22.x, exx + ew.x);
+    y.y = ozCombineF32(a00.y, a01.y + a10.y, a02.y + a11.y + a20.y, a12.y + a21.y, a22.y, exx + ew.y);
+    y.z = ozCombineF32(a00.z, a01.z + a10.z, a02.z + a11.z + a20.z, a12.z + a21.z, a22.z, exx + ew.z);
+    y.w = ozCombineF32(a00.w, a01.w + a10.w, a02.w + a11.w + a20.w, a12.w + a21.w, a22.w, exx + ew.w);
     if (alpha != 1.f) { y.x *= alpha; y.y *= alpha; y.z *= alpha; y.w *= alpha; }
     if constexpr (HasBias) {
         float4 bv = reinterpret_cast<const float4*>(bias)[c4];

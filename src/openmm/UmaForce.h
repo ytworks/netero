@@ -46,6 +46,8 @@ public:
     long long getGeometryReuseCount(OpenMM::Context& context) const;
     long long getHostSyncCount(OpenMM::Context& context) const;
     long long getEdgeCount(OpenMM::Context& context) const;
+    std::string getEdgeCheckpointing(OpenMM::Context& context) const;
+    std::string getGemmPlanSummary(OpenMM::Context& context) const;
     int getReorderedParticleCount(OpenMM::Context& context) const;
 protected:
     OpenMM::ForceImpl* createImpl() const override;
