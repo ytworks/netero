@@ -43,7 +43,7 @@ def stage(name):
                 "featuregradfast": "backward",
                 "addbias": "gemm", "quantize3slabs": "gemm",
                 "combine3mx3n": "gemm", "transposef32": "gemm",
-                "packfirstbasis": "gemm"}.get(kernel, "other_uma")
+                "transposebatchf32": "gemm", "packfirstbasis": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"

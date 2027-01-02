@@ -35,26 +35,27 @@ struct LtEvent {
 };
 constexpr size_t workspaceBytes=32u<<20;
 
-// X W^T is W X^T in column-major notation. In the adjoint the first
-// operand is transposed, and the reduction dimension and output swap.
+// X W^T is W X^T in column-major notation. In the adjoint (or forward with
+// pre-transposed W^T), the first operand is non-transposed (NN layout).
 struct LtPlan {
     cublasLtMatmulDesc_t op{};
     cublasLtMatrixLayout_t w{},x{},y{};
     cublasLtMatmulPreference_t pref{};
     cublasLtMatmulHeuristicResult_t result{};
-    bool separateBias=false;
-    bool create(int m,int n,int k,bool back,const float* bias,bool tf32,
+    bool separateBias=false,useTransposed=false;
+    const float* execW=nullptr;
+    bool create(int m,int n,int k,bool transA,const float* bias,bool tf32,
                 int batch=1,int64_t sw=0,int64_t sx=0,int64_t sy=0) {
         auto compute=tf32?CUBLAS_COMPUTE_32F_FAST_TF32:CUBLAS_COMPUTE_32F;
         checkBlas(cublasLtMatmulDescCreate(&op,compute,CUDA_R_32F));
-        cublasOperation_t t=back?CUBLAS_OP_N:CUBLAS_OP_T;
+        cublasOperation_t t=transA?CUBLAS_OP_T:CUBLAS_OP_N;
         checkBlas(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSA,&t,sizeof(t)));
         auto ep=bias?CUBLASLT_EPILOGUE_BIAS:CUBLASLT_EPILOGUE_DEFAULT;
         if (!supported(cublasLtMatmulDescSetAttribute(
                 op,CUBLASLT_MATMUL_DESC_EPILOGUE,&ep,sizeof(ep)))) return false;
         if (bias && !supported(cublasLtMatmulDescSetAttribute(
                 op,CUBLASLT_MATMUL_DESC_BIAS_POINTER,&bias,sizeof(bias)))) return false;
-        checkBlas(cublasLtMatrixLayoutCreate(&w,CUDA_R_32F,back?n:k,back?k:n,back?n:k));
+        checkBlas(cublasLtMatrixLayoutCreate(&w,CUDA_R_32F,transA?k:n,transA?n:k,transA?k:n));
         checkBlas(cublasLtMatrixLayoutCreate(&x,CUDA_R_32F,k,m,k));
         checkBlas(cublasLtMatrixLayoutCreate(&y,CUDA_R_32F,n,m,n));
         if (batch>1) {
@@ -144,14 +145,45 @@ __global__ void addBias(float* out,const float* bias,size_t count,int n) {
     size_t j=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if (j<count) out[j]+=bias[j%n];
 }
+// Transpose [batch, rows, cols] -> [batch, cols, rows] once at warmup so forward
+// SIMT FP32 GEMMs can use SM120's faster NN layout without approximation.
+__global__ void transposeBatchF32(const float* __restrict__ in,float* __restrict__ out,int rows,int cols) {
+    __shared__ float tile[16][17];
+    int b=blockIdx.z;
+    size_t plane=size_t(rows)*cols;
+    const float* src=in+size_t(b)*plane;
+    float* dst=out+size_t(b)*plane;
+    int x=blockIdx.x*16+threadIdx.x;
+    int y=blockIdx.y*16+threadIdx.y;
+    if (x<cols && y<rows) tile[threadIdx.y][threadIdx.x]=src[size_t(y)*cols+x];
+    __syncthreads();
+    int ox=blockIdx.y*16+threadIdx.x;
+    int oy=blockIdx.x*16+threadIdx.y;
+    if (ox<rows && oy<cols) dst[size_t(oy)*rows+ox]=tile[threadIdx.x][threadIdx.y];
+}
+struct TransposedWeight {
+    float* p=nullptr;
+    TransposedWeight()=default;
+    TransposedWeight(const TransposedWeight&)=delete;
+    TransposedWeight& operator=(const TransposedWeight&)=delete;
+    ~TransposedWeight() { if (p) cudaFree(p); }
+    bool build(const float* src,int n,int k,int batch,cudaStream_t stream) {
+        size_t elems=size_t(batch)*n*k;
+        if (cudaMalloc(&p,elems*sizeof(float))!=cudaSuccess) { cudaGetLastError(); return false; }
+        dim3 grid((k+15)/16,(n+15)/16,batch);
+        transposeBatchF32<<<grid,dim3(16,16),0,stream>>>(src,p,n,k);
+        return cudaPeekAtLastError()==cudaSuccess;
+    }
+};
 struct Dense {
     cublasLtHandle_t handle{};
     using Key=std::tuple<int,int,int,bool,const float*,const float*>;
-    using BatchKey=std::tuple<int,int,int,int,bool,int64_t,int64_t,int64_t>;
+    using BatchKey=std::tuple<int,int,int,int,bool,int64_t,int64_t,int64_t,const float*>;
     using AlgoKey=std::tuple<int,int,int,bool,bool>;
     using WeightKey=std::tuple<const float*,bool,int,int>;
+    using TransKey=std::tuple<const float*,int,int,int>;
     struct TunedAlgo {
-        bool useOzaki=false;
+        bool useOzaki=false,useTransposed=false;
         cublasLtMatmulAlgo_t algo{};
         float ms=1e30f;
     };
@@ -159,6 +191,7 @@ struct Dense {
     std::map<BatchKey,std::unique_ptr<LtPlan>> batchPlans;
     std::map<Key,std::unique_ptr<OzakiPlan>> ozPlans;
     std::map<WeightKey,std::unique_ptr<OzakiWeight>> ozWeights;
+    std::map<TransKey,std::unique_ptr<TransposedWeight>> transWeights;
     std::map<AlgoKey,TunedAlgo> tunedAlgos;
     OzakiScratch ozScratch[3];
     std::string mode,mathMode;
@@ -185,10 +218,14 @@ struct Dense {
         else if (mode!="cutlass" && mode!="custom") throw std::invalid_argument("unknown UMA GEMM backend");
     }
     std::string planSummary() const {
+        size_t nnFwd=0;
+        for (const auto& [_,p]:plans) if (p && p->useTransposed) ++nnFwd;
+        for (const auto& [_,p]:batchPlans) if (p && p->useTransposed) ++nnFwd;
         std::ostringstream os;
         os << "backend=" << mode << ";math=" << mathMode
            << ";ozaki_plans=" << ozPlans.size()
-           << ";batched_plans=" << batchPlans.size();
+           << ";batched_plans=" << batchPlans.size()
+           << ";nn_fwd=" << (nnFwd > 0 ? 1 : 0);
         if (!ozPlans.empty()) {
             std::set<std::tuple<int,int,int,bool>> shapes;
             for (const auto& [key,_]:ozPlans)
@@ -203,68 +240,123 @@ struct Dense {
         }
         return os.str();
     }
-    ~Dense(){ozPlans.clear(); ozWeights.clear(); batchPlans.clear(); plans.clear(); if (handle) cublasLtDestroy(handle);}
+    ~Dense(){ozPlans.clear(); ozWeights.clear(); batchPlans.clear(); plans.clear(); transWeights.clear(); if (handle) cublasLtDestroy(handle);}
+    const float* getTransposedWeight(const float* src,int n,int k,int batch,cudaStream_t stream,bool& created) {
+        created=false;
+        auto tk=TransKey{src,n,k,batch};
+        auto it=transWeights.find(tk);
+        if (it!=transWeights.end()) return it->second->p;
+        auto tw=std::make_unique<TransposedWeight>();
+        if (!tw->build(src,n,k,batch,stream)) return nullptr;
+        float* raw=tw->p;
+        transWeights.emplace(tk,std::move(tw));
+        created=true;
+        return raw;
+    }
+    void dropTransposedWeight(const float* src,int n,int k,int batch) {
+        transWeights.erase(TransKey{src,n,k,batch});
+    }
+    bool tuneCandidate(LtPlan& cand,const float* wPtr,const float* input,float* dest,
+                       float alpha,float beta,void* ws,cudaStream_t stream,
+                       bool shouldTime,int maxTested,float& outMs) {
+        cublasLtMatmulHeuristicResult_t results[16];
+        int count=cand.heuristics(handle,results,16);
+        if (count<=0) return false;
+        auto runAlgo=[&](const cublasLtMatmulAlgo_t& algo) {
+            return cublasLtMatmul(handle,cand.op,&alpha,wPtr,cand.w,input,cand.x,&beta,
+                                  dest,cand.y,dest,cand.y,&algo,ws,workspaceBytes,stream);
+        };
+        int tested=0;
+        bool found=false;
+        float bestMs=1e30f;
+        cublasLtMatmulAlgo_t bestAlgo{};
+        std::unique_ptr<LtEvent> ev0,ev1;
+        if (shouldTime) {
+            ev0=std::make_unique<LtEvent>();
+            ev1=std::make_unique<LtEvent>();
+        }
+        auto eval=[&](const cublasLtMatmulAlgo_t& algo) {
+            if (!supported(runAlgo(algo))) return false;
+            ++tested;
+            if (!shouldTime) { bestAlgo=algo; found=true; return true; }
+            checkBlas(runAlgo(algo));
+            checkCudaLt(cudaEventRecord(ev0->handle,stream));
+            for (int rep=0;rep<6;++rep) checkBlas(runAlgo(algo));
+            checkCudaLt(cudaEventRecord(ev1->handle,stream));
+            checkCudaLt(cudaEventSynchronize(ev1->handle));
+            float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,ev0->handle,ev1->handle));
+            if (!found || ms<bestMs) { bestMs=ms; bestAlgo=algo; found=true; }
+            return true;
+        };
+        for (int i=0;i<count && tested<maxTested;++i) {
+            if (results[i].state!=CUBLAS_STATUS_SUCCESS || results[i].workspaceSize>workspaceBytes) continue;
+            if (!eval(results[i].algo)) continue;
+            if (!shouldTime) break;
+            if (i<4 && !tf32) {
+                int skSup=0; size_t ret=0;
+                if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
+                        CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
+                    && skSup) {
+                    for (int sk:{2,4}) {
+                        cublasLtMatmulAlgo_t alt=results[i].algo;
+                        uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                        cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
+                        cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
+                        cublasLtMatmulHeuristicResult_t chk{};
+                        if (cublasLtMatmulAlgoCheck(handle,cand.op,cand.w,cand.x,
+                                cand.y,cand.y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
+                            && chk.workspaceSize<=workspaceBytes)
+                            eval(alt);
+                    }
+                }
+            }
+        }
+        if (!found) return false;
+        cand.result.algo=bestAlgo;
+        cand.result.state=CUBLAS_STATUS_SUCCESS;
+        cand.result.workspaceSize=workspaceBytes;
+        cand.execW=wPtr;
+        outMs=bestMs;
+        return true;
+    }
     template<bool Back> void runBatched(int m,int n,int k,int batch,const float* w,int64_t sw,
                                         const float* input,int64_t sx,float* dest,int64_t sy,
                                         cudaStream_t stream,bool warm,int wsSlot=0) {
         float alpha=1.f,beta=0.f;
         void* ws=workspace?static_cast<unsigned char*>(workspace)+size_t(wsSlot)*workspaceBytes:nullptr;
-        auto key=BatchKey{m,n,k,batch,Back,sw,sx,sy};
+        auto key=BatchKey{m,n,k,batch,Back,sw,sx,sy,w};
         auto it=batchPlans.find(key);
-        auto mult=[&](const LtPlan& p,const cublasLtMatmulAlgo_t& algo) {
-            return cublasLtMatmul(handle,p.op,&alpha,w,p.w,input,p.x,&beta,
-                                  dest,p.y,dest,p.y,&algo,ws,workspaceBytes,stream);
-        };
         if (it==batchPlans.end()) {
             if (!warm) throw std::logic_error("unexpected batched UMA matrix shape during execution");
             auto plan=std::make_unique<LtPlan>();
-            if (!plan->create(m,n,k,Back,nullptr,tf32,batch,sw,sx,sy))
+            if (!plan->create(m,n,k,!Back,nullptr,tf32,batch,sw,sx,sy))
                 throw std::runtime_error("failed to create batched cuBLASLt plan");
-            cublasLtMatmulHeuristicResult_t results[16];
-            int count=plan->heuristics(handle,results,16);
-            if (count<=0) throw std::runtime_error("no batched cuBLASLt heuristic");
-            LtEvent ev0,ev1;
-            float bestMs=1e30f; bool found=false; cublasLtMatmulAlgo_t bestAlgo{};
-            auto eval=[&](const cublasLtMatmulAlgo_t& algo) {
-                if (!supported(mult(*plan,algo))) return;
-                checkBlas(mult(*plan,algo));
-                checkCudaLt(cudaEventRecord(ev0.handle,stream));
-                for (int rep=0;rep<6;++rep) checkBlas(mult(*plan,algo));
-                checkCudaLt(cudaEventRecord(ev1.handle,stream));
-                checkCudaLt(cudaEventSynchronize(ev1.handle));
-                float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,ev0.handle,ev1.handle));
-                if (!found || ms<bestMs) {bestMs=ms; bestAlgo=algo; found=true;}
-            };
-            for (int i=0;i<count && i<10;++i) {
-                if (results[i].state!=CUBLAS_STATUS_SUCCESS || results[i].workspaceSize>workspaceBytes) continue;
-                eval(results[i].algo);
-                if (i<4 && !tf32) {
-                    int skSup=0; size_t ret=0;
-                    if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
-                            CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
-                        && skSup) {
-                        for (int sk:{2,4}) {
-                            cublasLtMatmulAlgo_t alt=results[i].algo;
-                            uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-                            cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
-                            cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
-                            cublasLtMatmulHeuristicResult_t chk{};
-                            if (cublasLtMatmulAlgoCheck(handle,plan->op,plan->w,plan->x,
-                                    plan->y,plan->y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
-                                && chk.workspaceSize<=workspaceBytes)
-                                eval(alt);
-                        }
+            float bestMs=1e30f;
+            if (!tuneCandidate(*plan,w,input,dest,alpha,beta,ws,stream,true,10,bestMs))
+                throw std::runtime_error("no executable batched cuBLASLt algorithm");
+            if (!Back && !tf32) {
+                bool created=false;
+                if (const float* wT=getTransposedWeight(w,n,k,batch,stream,created)) {
+                    auto nnPlan=std::make_unique<LtPlan>();
+                    float nnMs=1e30f;
+                    if (nnPlan->create(m,n,k,false,nullptr,false,batch,sw,sx,sy) &&
+                        tuneCandidate(*nnPlan,wT,input,dest,alpha,beta,ws,stream,true,10,nnMs) &&
+                        nnMs<bestMs*0.98f) {
+                        nnPlan->useTransposed=true;
+                        plan=std::move(nnPlan);
+                    } else if (created) {
+                        dropTransposedWeight(w,n,k,batch);
                     }
                 }
             }
-            if (!found) throw std::runtime_error("no executable batched cuBLASLt algorithm");
-            plan->result.algo=bestAlgo;
-            plan->result.state=CUBLAS_STATUS_SUCCESS;
-            plan->result.workspaceSize=workspaceBytes;
             it=batchPlans.emplace(key,std::move(plan)).first;
             return;
         }
-        if (!warm) checkBlas(mult(*it->second,it->second->result.algo));
+        if (!warm) {
+            const auto& p=*it->second;
+            checkBlas(cublasLtMatmul(handle,p.op,&alpha,p.execW,p.w,input,p.x,&beta,
+                                     dest,p.y,dest,p.y,&p.result.algo,ws,workspaceBytes,stream));
+        }
     }
     const OzakiWeight* getOzakiWeight(const float* wPtr,bool back,int outN,int k,cudaStream_t stream) {
         auto wk=WeightKey{wPtr,back,outN,k};
@@ -295,7 +387,7 @@ struct Dense {
             }
             auto it=plans.find(key);
             auto multiplyAlgo=[&](const LtPlan& p,const cublasLtMatmulAlgo_t& algo) {
-                return cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
+                return cublasLtMatmul(handle,p.op,&alpha,p.execW,p.w,input,p.x,&beta,
                                      dest,p.y,dest,p.y,&algo,ws,workspaceBytes,stream);
             };
             auto multiply=[&](const LtPlan& p) {
@@ -322,82 +414,58 @@ struct Dense {
                 float bestSimtMs=1e30f;
                 bool simtTimed=false;
                 auto attempt=[&](bool fused) {
-                    auto candidate=std::make_unique<LtPlan>();
-                    if (!candidate->create(m,n,k,Back,fused?bias:nullptr,tf32)) return false;
                     auto ak=AlgoKey{m,n,k,Back,fused && bias!=nullptr};
                     auto ta=tunedAlgos.find(ak);
                     if (ta!=tunedAlgos.end() && !ta->second.useOzaki) {
-                        candidate->result.algo=ta->second.algo;
-                        candidate->result.state=CUBLAS_STATUS_SUCCESS;
-                        candidate->result.workspaceSize=workspaceBytes;
-                        if (supported(multiply(*candidate))) {
-                            bestSimtMs=ta->second.ms;
-                            plan=std::move(candidate);
-                            return true;
+                        bool wantT=(!Back && !tf32 && ta->second.useTransposed);
+                        const float* wPtr=a.w;
+                        bool created=false;
+                        if (wantT) {
+                            wPtr=getTransposedWeight(a.w,n,k,1,stream,created);
+                            if (!wPtr) { wantT=false; wPtr=a.w; }
                         }
+                        auto candidate=std::make_unique<LtPlan>();
+                        if (candidate->create(m,n,k,!Back && !wantT,fused?bias:nullptr,tf32)) {
+                            candidate->useTransposed=wantT;
+                            candidate->execW=wPtr;
+                            candidate->result.algo=ta->second.algo;
+                            candidate->result.state=CUBLAS_STATUS_SUCCESS;
+                            candidate->result.workspaceSize=workspaceBytes;
+                            if (supported(multiply(*candidate))) {
+                                bestSimtMs=ta->second.ms;
+                                plan=std::move(candidate);
+                                return true;
+                            }
+                        }
+                        if (created) dropTransposedWeight(a.w,n,k,1);
                     }
-                    cublasLtMatmulHeuristicResult_t results[16];
-                    int count=candidate->heuristics(handle,results,16);
-                    if (count<=0) return false;
-                    bool shouldTime=size_t(m)*n*k>=1000000ull && count>1;
-                    int tested=0;
-                    bool found=false;
+                    auto candidate=std::make_unique<LtPlan>();
+                    if (!candidate->create(m,n,k,!Back,fused?bias:nullptr,tf32)) return false;
+                    bool shouldTime=size_t(m)*n*k>=1000000ull;
                     float bestMs=1e30f;
-                    cublasLtMatmulAlgo_t bestAlgo{};
-                    std::unique_ptr<LtEvent> ev0,ev1;
-                    if (shouldTime) {
-                        ev0=std::make_unique<LtEvent>();
-                        ev1=std::make_unique<LtEvent>();
-                    }
-                    auto evalCandidate=[&](const cublasLtMatmulAlgo_t& algo) {
-                        if (!supported(multiplyAlgo(*candidate,algo))) return false;
-                        ++tested;
-                        if (!shouldTime) {
-                            bestAlgo=algo; found=true;
-                            return true;
-                        }
-                        checkBlas(multiplyAlgo(*candidate,algo));
-                        checkCudaLt(cudaEventRecord(ev0->handle,stream));
-                        for (int rep=0;rep<6;rep++)
-                            checkBlas(multiplyAlgo(*candidate,algo));
-                        checkCudaLt(cudaEventRecord(ev1->handle,stream));
-                        checkCudaLt(cudaEventSynchronize(ev1->handle));
-                        float ms=0;
-                        checkCudaLt(cudaEventElapsedTime(&ms,ev0->handle,ev1->handle));
-                        if (!found || ms<bestMs) {bestMs=ms; bestAlgo=algo; found=true;}
-                        return true;
-                    };
-                    for (int i=0;i<count && tested<10;i++) {
-                        if (results[i].state!=CUBLAS_STATUS_SUCCESS ||
-                            results[i].workspaceSize>workspaceBytes) continue;
-                        if (!evalCandidate(results[i].algo)) continue;
-                        if (!shouldTime) break;
-                        if (i<4 && !tf32) {
-                            int skSup=0; size_t ret=0;
-                            if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
-                                    CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
-                                && skSup) {
-                                for (int sk:{2,4}) {
-                                    cublasLtMatmulAlgo_t alt=results[i].algo;
-                                    uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-                                    cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
-                                    cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
-                                    cublasLtMatmulHeuristicResult_t chk{};
-                                    if (cublasLtMatmulAlgoCheck(handle,candidate->op,candidate->w,candidate->x,
-                                            candidate->y,candidate->y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
-                                        && chk.workspaceSize<=workspaceBytes)
-                                        evalCandidate(alt);
-                                }
+                    if (!tuneCandidate(*candidate,a.w,input,dest,alpha,beta,ws,stream,shouldTime,10,bestMs))
+                        return false;
+                    bool pickedTransposed=false;
+                    if (!Back && !tf32 && shouldTime) {
+                        bool created=false;
+                        if (const float* wT=getTransposedWeight(a.w,n,k,1,stream,created)) {
+                            auto nnCand=std::make_unique<LtPlan>();
+                            float nnMs=1e30f;
+                            if (nnCand->create(m,n,k,false,fused?bias:nullptr,false) &&
+                                tuneCandidate(*nnCand,wT,input,dest,alpha,beta,ws,stream,true,10,nnMs) &&
+                                nnMs<bestMs*0.98f) {
+                                nnCand->useTransposed=true;
+                                candidate=std::move(nnCand);
+                                bestMs=nnMs;
+                                pickedTransposed=true;
+                            } else if (created) {
+                                dropTransposedWeight(a.w,n,k,1);
                             }
                         }
                     }
-                    if (!found) return false;
-                    candidate->result.algo=bestAlgo;
-                    candidate->result.state=CUBLAS_STATUS_SUCCESS;
-                    candidate->result.workspaceSize=workspaceBytes;
                     bestSimtMs=bestMs;
                     simtTimed=shouldTime;
-                    tunedAlgos[ak]={false,bestAlgo,bestMs};
+                    if (shouldTime) tunedAlgos[ak]={false,pickedTransposed,candidate->result.algo,bestMs};
                     plan=std::move(candidate);
                     return true;
                 };
@@ -467,7 +535,7 @@ struct Dense {
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
                                         float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
                                         if (ozakiForce || ozMs<bestSimtMs*0.90f) {
-                                            tunedAlgos[algoKey]={true,bestOzAlgo,ozMs};
+                                            tunedAlgos[algoKey]={true,false,bestOzAlgo,ozMs};
                                             ozPlans.emplace(key,std::move(op));
                                             cublasLtMatmulPreferenceDestroy(pref);
                                             return;
