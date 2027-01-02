@@ -1,0 +1,208 @@
+{
+  "hardware": "RTX PRO 6000 Blackwell x 1",
+  "status": "unverified",
+  "models": [
+    "uma-s-1p2p1",
+    "uma-m-1p1"
+  ],
+  "tests": [
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_official_ef",
+      "expect": "official CPU E/F and matching checkpoint"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[single-custom]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[single-cublaslt]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[single-cutlass]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[mixed-custom]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[mixed-cublaslt]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_backend_graph[mixed-cutlass]",
+      "expect": "Reference E/F for graph and eager with replay counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_separate_bias[fp32]",
+      "expect": "cuBLASLt separate-bias plan count survives reuse, FP32 parity and finite advisory TF32"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_separate_bias[tf32]",
+      "expect": "cuBLASLt separate-bias plan count survives reuse, FP32 parity and finite advisory TF32"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_invalid_coordinates_recover[False]",
+      "expect": "reject invalid coordinates without force contamination, recover same Context"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_invalid_coordinates_recover[True]",
+      "expect": "reject invalid coordinates without force contamination, recover same Context"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_isolated_lookup_recovery",
+      "expect": "synthetic nonperiodic UMA-M isolated lookup rejects invalid coordinates and recovers"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_atom_reordering[single]",
+      "expect": "real remap and invariant source atom forces"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_atom_reordering[mixed]",
+      "expect": "real remap and invariant source atom forces"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_capacity_and_neighbors[pairs]",
+      "expect": "overflow, minimum-image and multi-image search without lost edges"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_capacity_and_neighbors[cells]",
+      "expect": "overflow, minimum-image and multi-image search without lost edges"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_partial_and_rollback[noncontiguous]",
+      "expect": "ML/MM additivity and restoration after box trial"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_partial_and_rollback[link]",
+      "expect": "ML/MM additivity and restoration after box trial"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_context_isolation_and_xml",
+      "expect": "independent graph state and serialized model identity"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_dynamics[NVE]",
+      "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_dynamics[NVT]",
+      "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_dynamics[NPT]",
+      "expect": "conservation, constraints and restart"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[512]",
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[1024]",
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[2048]",
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_chunk_boundary[4096]",
+      "expect": "active-edge reuse at the chunk boundary and zero edges, graph and eager"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_multichunk_geometry",
+      "expect": "full, partial and zero extra geometry budgets and forced recomputation match Reference and counters"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_isolated_after_periodic",
+      "expect": "single atom retains no stale periodic images"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_force_only_no_host_sync",
+      "expect": "no steady force-only host synchronization, fallback or recapture"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_generic_model_contexts",
+      "expect": "one NETUMA02 model across compositions, task, charge and spin"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_tf32_advisory",
+      "expect": "explicit cuBLASLt TF32, report finite differences separately"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_while_multichunk_17",
+      "expect": "16-chunk static vs 17-chunk WHILE graph capture, replay and Reference parity"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_ozaki_advisory",
+      "expect": "strict FP32 uses zero Ozaki plans; explicit cuBLASLt Ozaki matches Reference E/F"
+    },
+    {
+      "id": "tests/gpu/test_native_gpu.py::test_bucket_boundary_oscillation",
+      "expect": "device-predicated edge GEMMs match Reference across edge-count boundaries with zero host syncs and zero recaptures"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-single]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[settle-shake-mixed]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1024-single]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1024-mixed]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1025-single]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_boundary[1025-mixed]",
+      "expect": "checkpoint restore and replay boundary at 1024"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_constraints[AllBonds]",
+      "expect": "equivalent constrained integration and error per bond"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_constraints[HAngles]",
+      "expect": "equivalent constrained integration and error per bond"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_npt[stock]",
+      "expect": "volume moves and constraint tolerance"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_ccma_npt[plugin]",
+      "expect": "volume moves and constraint tolerance"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_nonbonded[PME]",
+      "expect": "actual nonbonded evaluations and stock PME parity"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_nonbonded[LJPME]",
+      "expect": "actual nonbonded evaluations and stock PME parity"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_combined_graph[eager]",
+      "expect": "both component graphs, zero whole-step captures"
+    },
+    {
+      "id": "tests/cupo/test_gpu.py::test_combined_graph[graph]",
+      "expect": "both component graphs, zero whole-step captures"
+    }
+  ],
+  "sanitizers": [
+    "memcheck",
+    "racecheck",
+    "synccheck",
+    "initcheck"
+  ]
+}

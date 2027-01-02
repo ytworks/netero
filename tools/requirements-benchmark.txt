@@ -1,0 +1,40 @@
+# Linux x86_64, CPython 3.12. Add the two local wheels from this build.
+# Combine with tools/uma/requirements-cpu.txt excluding its torch line.
+# The CUDA 12 packages serve only the PyTorch baseline. OpenMM and the plugins use CUDA 13.4.3.
+cuda-bindings==12.9.11
+cuda-pathfinder==1.10.2
+cuda-toolkit==12.9.1
+iniconfig==2.3.1
+nvidia-cublas-cu12==12.9.1.4
+nvidia-cuda-crt==13.4.92
+nvidia-cuda-cupti-cu12==12.9.79
+nvidia-cuda-cupti==13.4.92
+nvidia-cuda-nvcc==13.4.92
+nvidia-cuda-nvrtc-cu12==12.9.86
+nvidia-cuda-nvrtc==13.4.92
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-cuda-runtime==13.4.92
+nvidia-cudnn-cu12==9.20.0.48
+nvidia-cufft-cu12==11.4.1.4
+nvidia-cufft==12.4.0.43
+nvidia-cufile-cu12==1.14.1.1
+nvidia-curand-cu12==10.3.10.19
+nvidia-cusolver-cu12==11.7.5.82
+nvidia-cusparse-cu12==12.5.10.65
+nvidia-cusparselt-cu12==0.8.1
+nvidia-ml-py==13.620.70
+nvidia-nccl-cu12==2.29.7
+nvidia-nvjitlink-cu12==12.9.86
+nvidia-nvjitlink==13.4.92
+nvidia-nvshmem-cu12==3.4.5
+nvidia-nvtx-cu12==12.9.79
+nvidia-nvvm==13.4.92
+nvtx==0.2.17
+OpenMM-CUDA-13==8.6.1
+OpenMM==8.6.1
+openmmml @ https://codeload.github.com/openmm/openmm-ml/tar.gz/fe1a0e6deb2f8e5f696fd4e933b240b102a7598a#sha256=ce18de76beb4ccd83013bcd6d2cbe72ad7770b9877afb5c7656d7b080bbd2212
+pluggy==1.7.0
+Pygments==2.21.1
+pytest==8.4.2
+torch @ https://download.pytorch.org/whl/cu129/torch-2.13.0%2Bcu129-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=df28741fcd89e3da7cce2d48cbe5299d6732d510ac20f5d422d0b85edf18c327
+triton==3.7.1

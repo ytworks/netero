@@ -1,0 +1,89 @@
+name: Solvated UMA CPU comparisons
+on:
+  push:
+    paths:
+      - ".github/workflows/solvated.yml"
+      - "benchmarks/solvated_cpu.py"
+      - "benchmarks/manifest.py"
+      - "benchmarks/prepare_solvated.py"
+      - "benchmarks/runner.py"
+      - "examples/solvated.py"
+      - "examples/_cli.py"
+      - "examples/data/5yj8/**"
+      - "tools/solvated.py"
+      - "tools/benchmark_solvated.sh"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: solvated-cpu-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [uma-s-1p2p1, uma-m-1p1]
+        case: [ligand, complex]
+    env:
+      MODEL: ${{ matrix.model }}
+      CASE: ${{ matrix.case }}
+      RESULTS: build/solvated-results/${{ matrix.model }}/${{ matrix.case }}
+      CUDA_VISIBLE_DEVICES: ""
+      NVIDIA_VISIBLE_DEVICES: void
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+      HF_HUB_OFFLINE: "1"
+      WANDB_MODE: disabled
+      OPENMM_CPU_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      CMAKE_ARGS: "-DNETERO_CUDA=OFF"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      PIP_NO_CACHE_DIR: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Isolate Reference and stage the pinned FAIR-Chem CPU source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/empty"
+          echo "OPENMM_PLUGIN_DIR=$RUNNER_TEMP/empty" >> "$GITHUB_ENV"
+          sha=c08e91316ec1cf4ded774442c5518e7fa7635506
+          curl -fsSL --retry 3 "https://codeload.github.com/facebookresearch/fairchem/tar.gz/$sha" |
+            tar -xz -C "$RUNNER_TEMP" "fairchem-$sha/packages/fairchem-core/src"
+          echo "PYTHONPATH=$RUNNER_TEMP/fairchem-$sha/packages/fairchem-core/src" >> "$GITHUB_ENV"
+      - name: Install CPU-only dependencies and build the Reference plugin
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.13.0+cpu
+          python -m pip install -r tools/uma/requirements-cpu.txt
+          python -m pip install cmake==3.31.10 swig==4.5.1 ninja==1.13.2 scikit-build-core==1.2.1
+          python -m pip install --no-deps openmm==8.6.1
+          python -m pip install --no-deps https://codeload.github.com/openmm/openmm-ml/tar.gz/fe1a0e6deb2f8e5f696fd4e933b240b102a7598a
+          python -m pip install --no-deps --no-build-isolation .
+          python -m pip freeze
+      - name: Time official and native UMA sequentially on one CPU core
+        run: make bench-examples-cpu MODELS="$MODEL" CASES="$CASE"
+      - name: Record timings and environment
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          folder = Path(os.environ["RESULTS"])
+          for tag, filename in (("SOLVATED_RESULT", "result.json"), ("SOLVATED_ENV", "environment.json")):
+              print(tag + "=" + json.dumps(json.loads((folder / filename).read_text()), allow_nan=False))
+      - uses: actions/upload-artifact@v6
+        with:
+          name: solvated-cpu-${{ matrix.model }}-${{ matrix.case }}
+          if-no-files-found: error
+          path: |
+            ${{ env.RESULTS }}/*.csv
+            ${{ env.RESULTS }}/*.json
+            ${{ env.RESULTS }}/*.npz

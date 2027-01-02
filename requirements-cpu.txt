@@ -1,0 +1,10 @@
+# Native CPU wheel, Reference MD and GPU test collection, CPython 3.12
+cmake==3.31.10
+swig==4.5.1
+ninja==1.13.2
+scikit-build-core==1.2.1
+numpy==2.3.5
+ase==3.30.0
+openmm==8.6.1
+pytest==8.4.2
+openmmml @ https://codeload.github.com/openmm/openmm-ml/tar.gz/fe1a0e6deb2f8e5f696fd4e933b240b102a7598a

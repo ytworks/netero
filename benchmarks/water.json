@@ -1,0 +1,23 @@
+{
+  "target": "representative",
+  "checkpoint": "fixture.pt",
+  "converted": "model.numa",
+  "task": "omol",
+  "charge": 0,
+  "spin": 1,
+  "actual_baseline": false,
+  "inference": "single_point",
+  "mm_backend": "openmm",
+  "precision": "mixed",
+  "ml_atoms": [0, 1, 2, 6, 7, 8],
+  "mlLongRange": false,
+  "temperature_K": 300,
+  "friction_ps": 1,
+  "constraint_tolerance": 0.00001,
+  "seed": 41,
+  "fs": 0.1,
+  "report_every": 0,
+  "warmup": 100,
+  "steps": 1000,
+  "repeats": 5
+}

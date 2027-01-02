@@ -1,0 +1,70 @@
+name: OpenMM Reference
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/openmm.yml"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "python/openmm_uma/**"
+      - "src/openmm/**"
+      - "src/core/**"
+      - "examples/**"
+      - "tools/uma/**"
+      - "tools/solvated.py"
+      - "tests/openmm/**"
+      - "tests/native/**"
+      - "tests/gpu/**"
+      - "benchmarks/**"
+      - "Makefile"
+permissions:
+  contents: read
+concurrency:
+  group: openmm-reference-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      NVIDIA_VISIBLE_DEVICES: void
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      CMAKE_ARGS: "-DNETERO_CUDA=OFF"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Isolate the built-in Reference platform
+        run: |
+          mkdir "$RUNNER_TEMP/empty"
+          echo "OPENMM_PLUGIN_DIR=$RUNNER_TEMP/empty" >> "$GITHUB_ENV"
+      - name: Build and install the CPU wheel
+        run: |
+          python -m pip install cmake==3.31.10 swig==4.5.1 ninja==1.13.2 scikit-build-core==1.2.1
+          python -m pip install numpy==2.3.5 ase==3.30.0 openmm==8.6.1 pytest==8.4.2
+          python -m pip install --no-deps https://codeload.github.com/openmm/openmm-ml/tar.gz/fe1a0e6deb2f8e5f696fd4e933b240b102a7598a
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir build/wheels .
+          python -m pip install --no-index --no-deps build/wheels/openmm_uma-*.whl
+          python -m pip freeze
+      - name: Check both models through the native executable and installed plugin
+        run: |
+          cmake -S . -B build/core -DNETERO_OPENMM=OFF -DNETERO_CUDA=OFF -DNETERO_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/core --target uma_eval
+          python -m unittest discover -s tests/native -v
+          make prepare-examples
+          export NETERO_SOLVATED_INPUTS="$PWD/build/solvated"
+          for model in uma-s-1p2p1 uma-m-1p1; do
+            export NETERO_TEST_MODEL="$RUNNER_TEMP/$model.numa"
+            python -m tools.uma.fixture --tiny --model "$model" --out "$NETERO_TEST_MODEL"
+            python -m unittest discover -s tests/openmm -v
+            python examples/simulation.py "$NETERO_TEST_MODEL" --mode full
+            python examples/simulation.py "$NETERO_TEST_MODEL" --mode mixed
+          done
+      - name: Collect CUDA tests without importing accelerator APIs
+        run: |
+          make gpu-plan > build/gpu-plan.json
+          diff -u docs/gpu-plan.json build/gpu-plan.json
