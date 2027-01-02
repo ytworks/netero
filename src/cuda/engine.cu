@@ -61,6 +61,7 @@ struct Storage {
         :stride(degree),capacity(degree*p.N),rows(int(std::min(size_t(chunk),(size_t(capacity)+15)/16*16))) {
         candidates.allocate(capacity); edges.allocate(capacity);
         rotation.allocate(size_t(rows)*rotationSize(p.L)); derivative.allocate(rows);
+        check(cudaMemsetAsync(derivative.p,0,size_t(rows)*sizeof(Vec),stream));
         key.allocate(rows); sorted.allocate(rows); index.allocate(rows); order.allocate(rows);
         size_t size=Nodes(p,nullptr).total+Chunk(p,rows,nullptr).total;
         arena.allocate(size);
@@ -238,6 +239,7 @@ struct GpuEngine::Impl {
         scan.allocate(scanBytes);
         if (backend!="custom") {
             workspace.allocate(3*workspaceBytes);
+            check(cudaMemsetAsync(workspace.p,0,3*workspaceBytes,queue));
             dense.workspace=workspace.p;
         }
         check(cudaMemsetAsync(flags.p,0,sizeof(GridState),queue));
