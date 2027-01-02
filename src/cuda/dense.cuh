@@ -6,11 +6,13 @@
 #include <cutlass/gemm/device/gemm.h>
 #include <memory>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
 #include <map>
+#include <utility>
 
 namespace netero::cuda_native {
 inline void checkBlas(cublasStatus_t s) {
@@ -180,12 +182,26 @@ struct Dense {
     using Key=std::tuple<int,int,int,bool,const float*,const float*>;
     using BatchKey=std::tuple<int,int,int,int,bool,int64_t,int64_t,int64_t,const float*>;
     using AlgoKey=std::tuple<int,int,int,bool,bool>;
+    using So2Key=std::tuple<int,int,int,bool,int,int,bool,int,int,bool,bool>;
     using WeightKey=std::tuple<const float*,bool,int,int>;
     using TransKey=std::tuple<const float*,int,int,int>;
+    struct TuneResult {
+        cublasLtMatmulAlgo_t best{};
+        float bestMs=1e30f;
+        int candCount=0;
+        cublasLtMatmulAlgo_t cands[3]{};
+    };
     struct TunedAlgo {
         bool useOzaki=false,useTransposed=false;
         cublasLtMatmulAlgo_t algo{};
         float ms=1e30f;
+        int candCount=0;
+        cublasLtMatmulAlgo_t cands[3]{};
+    };
+    struct TunedSo2 {
+        cublasLtMatmulAlgo_t algo[3]{};
+        bool useTransposed[3]{};
+        bool separateBias[3]{};
     };
     std::map<Key,std::unique_ptr<LtPlan>> plans;
     std::map<BatchKey,std::unique_ptr<LtPlan>> batchPlans;
@@ -193,6 +209,7 @@ struct Dense {
     std::map<WeightKey,std::unique_ptr<OzakiWeight>> ozWeights;
     std::map<TransKey,std::unique_ptr<TransposedWeight>> transWeights;
     std::map<AlgoKey,TunedAlgo> tunedAlgos;
+    std::map<So2Key,TunedSo2> tunedSo2;
     OzakiScratch ozScratch[3];
     std::string mode,mathMode;
     bool tf32,ozakiMode,forceSeparate=false,ozakiEnabled=false,ozakiForce=false;
@@ -256,9 +273,25 @@ struct Dense {
     void dropTransposedWeight(const float* src,int n,int k,int batch) {
         transWeights.erase(TransKey{src,n,k,batch});
     }
+    static int algoSplitK(const cublasLtMatmulAlgo_t& a) {
+        int sk=1; size_t ret=0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&a,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk),&ret)
+            !=CUBLAS_STATUS_SUCCESS || sk<=0) return 1;
+        return sk;
+    }
+    static std::pair<int,int> algoTag(const cublasLtMatmulAlgo_t& a) {
+        int id=0,tile=0; size_t ret=0;
+        cublasLtMatmulAlgoConfigGetAttribute(&a,CUBLASLT_ALGO_CONFIG_ID,&id,sizeof(id),&ret);
+        cublasLtMatmulAlgoConfigGetAttribute(&a,CUBLASLT_ALGO_CONFIG_TILE_ID,&tile,sizeof(tile),&ret);
+        return {id,tile};
+    }
+    static bool sameAlgo(const cublasLtMatmulAlgo_t& a,const cublasLtMatmulAlgo_t& b) {
+        return std::memcmp(&a,&b,sizeof(cublasLtMatmulAlgo_t))==0;
+    }
     bool tuneCandidate(LtPlan& cand,const float* wPtr,const float* input,float* dest,
                        float alpha,float beta,void* ws,cudaStream_t stream,
-                       bool shouldTime,int maxTested,float& outMs) {
+                       bool shouldTime,int maxTested,TuneResult& out) {
+        out=TuneResult{};
         cublasLtMatmulHeuristicResult_t results[16];
         int count=cand.heuristics(handle,results,16);
         if (count<=0) return false;
@@ -266,10 +299,11 @@ struct Dense {
             return cublasLtMatmul(handle,cand.op,&alpha,wPtr,cand.w,input,cand.x,&beta,
                                   dest,cand.y,dest,cand.y,&algo,ws,workspaceBytes,stream);
         };
-        int tested=0;
-        bool found=false;
-        float bestMs=1e30f;
-        cublasLtMatmulAlgo_t bestAlgo{};
+        int heurTested=0;
+        bool found=false,hasNoSk=false,hasAltNoSk=false,hasSk2=false;
+        float bestMs=1e30f,bestNoSkMs=1e30f,altNoSkMs=1e30f,bestSk2Ms=1e30f;
+        cublasLtMatmulAlgo_t bestAlgo{},bestNoSk{},altNoSk{},bestSk2{};
+        std::pair<int,int> bestNoSkTag{-1,-1};
         std::unique_ptr<LtEvent> ev0,ev1;
         if (shouldTime) {
             ev0=std::make_unique<LtEvent>();
@@ -277,7 +311,6 @@ struct Dense {
         }
         auto eval=[&](const cublasLtMatmulAlgo_t& algo) {
             if (!supported(runAlgo(algo))) return false;
-            ++tested;
             if (!shouldTime) { bestAlgo=algo; found=true; return true; }
             checkBlas(runAlgo(algo));
             checkCudaLt(cudaEventRecord(ev0->handle,stream));
@@ -286,27 +319,52 @@ struct Dense {
             checkCudaLt(cudaEventSynchronize(ev1->handle));
             float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,ev0->handle,ev1->handle));
             if (!found || ms<bestMs) { bestMs=ms; bestAlgo=algo; found=true; }
+            int sk=algoSplitK(algo);
+            if (sk<=1) {
+                auto tag=algoTag(algo);
+                if (!hasNoSk) {
+                    bestNoSk=algo; bestNoSkMs=ms; bestNoSkTag=tag; hasNoSk=true;
+                } else if (tag==bestNoSkTag) {
+                    if (ms<bestNoSkMs) { bestNoSk=algo; bestNoSkMs=ms; }
+                } else if (ms<bestNoSkMs) {
+                    altNoSk=bestNoSk; altNoSkMs=bestNoSkMs; hasAltNoSk=true;
+                    bestNoSk=algo; bestNoSkMs=ms; bestNoSkTag=tag;
+                } else if (!hasAltNoSk || ms<altNoSkMs) {
+                    altNoSk=algo; altNoSkMs=ms; hasAltNoSk=true;
+                }
+            } else if (sk==2) {
+                if (!hasSk2 || ms<bestSk2Ms) { bestSk2=algo; bestSk2Ms=ms; hasSk2=true; }
+            }
             return true;
         };
-        for (int i=0;i<count && tested<maxTested;++i) {
+        auto trySk=[&](const cublasLtMatmulAlgo_t& base,int sk) {
+            cublasLtMatmulAlgo_t alt=base;
+            uint32_t red=(sk<=1)?uint32_t(CUBLASLT_REDUCTION_SCHEME_NONE)
+                                :uint32_t(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+            if (cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk))
+                !=CUBLAS_STATUS_SUCCESS) return;
+            if (cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red))
+                !=CUBLAS_STATUS_SUCCESS) return;
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (cublasLtMatmulAlgoCheck(handle,cand.op,cand.w,cand.x,
+                    cand.y,cand.y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
+                && chk.workspaceSize<=workspaceBytes)
+                eval(alt);
+        };
+        for (int i=0;i<count && heurTested<maxTested;++i) {
             if (results[i].state!=CUBLAS_STATUS_SUCCESS || results[i].workspaceSize>workspaceBytes) continue;
             if (!eval(results[i].algo)) continue;
+            ++heurTested;
             if (!shouldTime) break;
-            if (i<4 && !tf32) {
-                int skSup=0; size_t ret=0;
-                if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
-                        CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
-                    && skSup) {
-                    for (int sk:{2,4}) {
-                        cublasLtMatmulAlgo_t alt=results[i].algo;
-                        uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-                        cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
-                        cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
-                        cublasLtMatmulHeuristicResult_t chk{};
-                        if (cublasLtMatmulAlgoCheck(handle,cand.op,cand.w,cand.x,
-                                cand.y,cand.y,&alt,&chk)==CUBLAS_STATUS_SUCCESS
-                            && chk.workspaceSize<=workspaceBytes)
-                            eval(alt);
+            if (!tf32) {
+                int origSk=algoSplitK(results[i].algo);
+                if (origSk>1) trySk(results[i].algo,1);
+                if (heurTested<=4) {
+                    int skSup=0; size_t ret=0;
+                    if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,
+                            CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
+                        && skSup) {
+                        for (int sk:{2,4}) if (origSk!=sk) trySk(results[i].algo,sk);
                     }
                 }
             }
@@ -316,8 +374,147 @@ struct Dense {
         cand.result.state=CUBLAS_STATUS_SUCCESS;
         cand.result.workspaceSize=workspaceBytes;
         cand.execW=wPtr;
-        outMs=bestMs;
+        out.best=bestAlgo;
+        out.bestMs=bestMs;
+        auto pushCand=[&](const cublasLtMatmulAlgo_t& a) {
+            if (out.candCount>=3) return;
+            for (int j=0;j<out.candCount;++j) if (sameAlgo(out.cands[j],a)) return;
+            out.cands[out.candCount++]=a;
+        };
+        if (hasNoSk) pushCand(bestNoSk);
+        if (hasAltNoSk) pushCand(altNoSk);
+        if (hasSk2) pushCand(bestSk2);
+        if (out.candCount==0) pushCand(bestAlgo);
         return true;
+    }
+    template<bool Back> void tuneSo2Triple(int rows,
+                                           Matrix a0,const float* in0,float* out0,
+                                           Matrix a1,const float* in1,float* out1,
+                                           Matrix a2,const float* in2,float* out2,
+                                           cudaStream_t warmStream,cudaStream_t capStream,
+                                           cudaStream_t br0,cudaStream_t br1,
+                                           cudaEvent_t forkEv,cudaEvent_t join0,cudaEvent_t join1) {
+        if (mode!="cublaslt") return;
+        Matrix mats[3]={a0,a1,a2};
+        const float* ins[3]={in0,in1,in2};
+        float* outs[3]={out0,out1,out2};
+        int ns[3],ks[3];
+        bool hasBias[3];
+        LtPlan* p[3]{};
+        for (int i=0;i<3;++i) {
+            ns[i]=Back?mats[i].k:mats[i].n;
+            ks[i]=Back?mats[i].n:mats[i].k;
+            const float* bias=Back?nullptr:mats[i].bias;
+            hasBias[i]=(bias!=nullptr);
+            auto pit=plans.find(Key{rows,ns[i],ks[i],Back,bias,mats[i].w});
+            if (pit==plans.end() || !pit->second) return;
+            p[i]=pit->second.get();
+        }
+        auto skey=So2Key{rows,ns[0],ks[0],hasBias[0],ns[1],ks[1],hasBias[1],ns[2],ks[2],hasBias[2],Back};
+        auto sit=tunedSo2.find(skey);
+        if (sit!=tunedSo2.end()) {
+            for (int i=0;i<3;++i) {
+                if (p[i]->useTransposed==sit->second.useTransposed[i] &&
+                    p[i]->separateBias==sit->second.separateBias[i])
+                    p[i]->result.algo=sit->second.algo[i];
+            }
+            return;
+        }
+        cublasLtMatmulAlgo_t cands[3][3]{};
+        int cnt[3]{};
+        cublasLtMatmulAlgo_t solo[3]{p[0]->result.algo,p[1]->result.algo,p[2]->result.algo};
+        for (int i=0;i<3;++i) {
+            auto ak=AlgoKey{rows,ns[i],ks[i],Back,hasBias[i] && !p[i]->separateBias};
+            auto ta=tunedAlgos.find(ak);
+            if (ta!=tunedAlgos.end() && !ta->second.useOzaki && ta->second.candCount>0 &&
+                ta->second.useTransposed==p[i]->useTransposed) {
+                cnt[i]=ta->second.candCount;
+                for (int j=0;j<cnt[i];++j) cands[i][j]=ta->second.cands[j];
+            } else {
+                cnt[i]=1;
+                cands[i][0]=solo[i];
+            }
+        }
+        checkCudaLt(cudaStreamSynchronize(warmStream));
+        LtEvent ev0,ev1;
+        float alpha=1.f,beta=0.f;
+        void* ws[3]={
+            workspace?static_cast<unsigned char*>(workspace):nullptr,
+            workspace?static_cast<unsigned char*>(workspace)+workspaceBytes:nullptr,
+            workspace?static_cast<unsigned char*>(workspace)+2*workspaceBytes:nullptr
+        };
+        auto timeCombo=[&](const cublasLtMatmulAlgo_t a[3]) -> float {
+            cudaGraph_t g=nullptr;
+            cudaGraphExec_t exec=nullptr;
+            checkCudaLt(cudaStreamBeginCapture(capStream,cudaStreamCaptureModeThreadLocal));
+            checkCudaLt(cudaEventRecord(forkEv,capStream));
+            checkCudaLt(cudaStreamWaitEvent(br0,forkEv,0));
+            checkCudaLt(cudaStreamWaitEvent(br1,forkEv,0));
+            cublasStatus_t st0=cublasLtMatmul(handle,p[0]->op,&alpha,p[0]->execW,p[0]->w,
+                                              ins[0],p[0]->x,&beta,outs[0],p[0]->y,outs[0],p[0]->y,
+                                              &a[0],ws[0],workspaceBytes,capStream);
+            cublasStatus_t st1=cublasLtMatmul(handle,p[1]->op,&alpha,p[1]->execW,p[1]->w,
+                                              ins[1],p[1]->x,&beta,outs[1],p[1]->y,outs[1],p[1]->y,
+                                              &a[1],ws[1],workspaceBytes,br0);
+            cublasStatus_t st2=cublasLtMatmul(handle,p[2]->op,&alpha,p[2]->execW,p[2]->w,
+                                              ins[2],p[2]->x,&beta,outs[2],p[2]->y,outs[2],p[2]->y,
+                                              &a[2],ws[2],workspaceBytes,br1);
+            checkCudaLt(cudaEventRecord(join0,br0));
+            checkCudaLt(cudaEventRecord(join1,br1));
+            checkCudaLt(cudaStreamWaitEvent(capStream,join0,0));
+            checkCudaLt(cudaStreamWaitEvent(capStream,join1,0));
+            checkCudaLt(cudaStreamEndCapture(capStream,&g));
+            if (st0!=CUBLAS_STATUS_SUCCESS || st1!=CUBLAS_STATUS_SUCCESS || st2!=CUBLAS_STATUS_SUCCESS) {
+                if (g) cudaGraphDestroy(g);
+                return 1e30f;
+            }
+            cudaError_t ist=cudaGraphInstantiate(&exec,g,0);
+            cudaGraphDestroy(g);
+            if (ist!=cudaSuccess) { cudaGetLastError(); return 1e30f; }
+            for (int rep=0;rep<2;++rep) checkCudaLt(cudaGraphLaunch(exec,capStream));
+            checkCudaLt(cudaEventRecord(ev0.handle,capStream));
+            for (int rep=0;rep<8;++rep) checkCudaLt(cudaGraphLaunch(exec,capStream));
+            checkCudaLt(cudaEventRecord(ev1.handle,capStream));
+            checkCudaLt(cudaEventSynchronize(ev1.handle));
+            float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,ev0.handle,ev1.handle));
+            cudaGraphExecDestroy(exec);
+            return ms;
+        };
+        cublasLtMatmulAlgo_t best[3]={solo[0],solo[1],solo[2]};
+        float bestMs=timeCombo(solo);
+        for (int i0=0;i0<cnt[0];++i0)
+            for (int i1=0;i1<cnt[1];++i1)
+                for (int i2=0;i2<cnt[2];++i2) {
+                    cublasLtMatmulAlgo_t cur[3]={cands[0][i0],cands[1][i1],cands[2][i2]};
+                    if (sameAlgo(cur[0],solo[0]) && sameAlgo(cur[1],solo[1]) && sameAlgo(cur[2],solo[2]))
+                        continue;
+                    float ms=timeCombo(cur);
+                    if (ms<bestMs) {
+                        bestMs=ms;
+                        for (int b=0;b<3;++b) best[b]=cur[b];
+                    }
+                }
+        // Also test swapping each branch to its solo-fastest (e.g. splitK>=4) against the Phase-1 winner.
+        for (int b=0;b<3;++b) {
+            bool inCands=false;
+            for (int j=0;j<cnt[b];++j) if (sameAlgo(cands[b][j],solo[b])) inCands=true;
+            if (inCands || sameAlgo(best[b],solo[b])) continue;
+            cublasLtMatmulAlgo_t cur[3]={best[0],best[1],best[2]};
+            cur[b]=solo[b];
+            float ms=timeCombo(cur);
+            if (ms<bestMs) {
+                bestMs=ms;
+                best[b]=solo[b];
+            }
+        }
+        TunedSo2 entry{};
+        for (int i=0;i<3;++i) {
+            entry.algo[i]=best[i];
+            entry.useTransposed[i]=p[i]->useTransposed;
+            entry.separateBias[i]=p[i]->separateBias;
+            p[i]->result.algo=best[i];
+        }
+        tunedSo2.emplace(skey,entry);
     }
     template<bool Back> void runBatched(int m,int n,int k,int batch,const float* w,int64_t sw,
                                         const float* input,int64_t sx,float* dest,int64_t sy,
@@ -331,17 +528,17 @@ struct Dense {
             auto plan=std::make_unique<LtPlan>();
             if (!plan->create(m,n,k,!Back,nullptr,tf32,batch,sw,sx,sy))
                 throw std::runtime_error("failed to create batched cuBLASLt plan");
-            float bestMs=1e30f;
-            if (!tuneCandidate(*plan,w,input,dest,alpha,beta,ws,stream,true,10,bestMs))
+            TuneResult tr{};
+            if (!tuneCandidate(*plan,w,input,dest,alpha,beta,ws,stream,true,10,tr))
                 throw std::runtime_error("no executable batched cuBLASLt algorithm");
             if (!Back && !tf32) {
                 bool created=false;
                 if (const float* wT=getTransposedWeight(w,n,k,batch,stream,created)) {
                     auto nnPlan=std::make_unique<LtPlan>();
-                    float nnMs=1e30f;
+                    TuneResult nnTr{};
                     if (nnPlan->create(m,n,k,false,nullptr,false,batch,sw,sx,sy) &&
-                        tuneCandidate(*nnPlan,wT,input,dest,alpha,beta,ws,stream,true,10,nnMs) &&
-                        nnMs<bestMs*0.98f) {
+                        tuneCandidate(*nnPlan,wT,input,dest,alpha,beta,ws,stream,true,10,nnTr) &&
+                        nnTr.bestMs<tr.bestMs*0.98f) {
                         nnPlan->useTransposed=true;
                         plan=std::move(nnPlan);
                     } else if (created) {
@@ -442,30 +639,34 @@ struct Dense {
                     auto candidate=std::make_unique<LtPlan>();
                     if (!candidate->create(m,n,k,!Back,fused?bias:nullptr,tf32)) return false;
                     bool shouldTime=size_t(m)*n*k>=1000000ull;
-                    float bestMs=1e30f;
-                    if (!tuneCandidate(*candidate,a.w,input,dest,alpha,beta,ws,stream,shouldTime,10,bestMs))
+                    TuneResult tr{};
+                    if (!tuneCandidate(*candidate,a.w,input,dest,alpha,beta,ws,stream,shouldTime,10,tr))
                         return false;
                     bool pickedTransposed=false;
                     if (!Back && !tf32 && shouldTime) {
                         bool created=false;
                         if (const float* wT=getTransposedWeight(a.w,n,k,1,stream,created)) {
                             auto nnCand=std::make_unique<LtPlan>();
-                            float nnMs=1e30f;
+                            TuneResult nnTr{};
                             if (nnCand->create(m,n,k,false,fused?bias:nullptr,false) &&
-                                tuneCandidate(*nnCand,wT,input,dest,alpha,beta,ws,stream,true,10,nnMs) &&
-                                nnMs<bestMs*0.98f) {
+                                tuneCandidate(*nnCand,wT,input,dest,alpha,beta,ws,stream,true,10,nnTr) &&
+                                nnTr.bestMs<tr.bestMs*0.98f) {
                                 nnCand->useTransposed=true;
                                 candidate=std::move(nnCand);
-                                bestMs=nnMs;
+                                tr=nnTr;
                                 pickedTransposed=true;
                             } else if (created) {
                                 dropTransposedWeight(a.w,n,k,1);
                             }
                         }
                     }
-                    bestSimtMs=bestMs;
+                    bestSimtMs=tr.bestMs;
                     simtTimed=shouldTime;
-                    if (shouldTime) tunedAlgos[ak]={false,pickedTransposed,candidate->result.algo,bestMs};
+                    if (shouldTime) {
+                        TunedAlgo taEntry{false,pickedTransposed,candidate->result.algo,tr.bestMs,tr.candCount,{}};
+                        for (int ci=0;ci<tr.candCount;++ci) taEntry.cands[ci]=tr.cands[ci];
+                        tunedAlgos[ak]=taEntry;
+                    }
                     plan=std::move(candidate);
                     return true;
                 };
@@ -535,7 +736,7 @@ struct Dense {
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
                                         float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
                                         if (ozakiForce || ozMs<bestSimtMs*0.90f) {
-                                            tunedAlgos[algoKey]={true,false,bestOzAlgo,ozMs};
+                                            tunedAlgos[algoKey]={true,false,bestOzAlgo,ozMs,0,{}};
                                             ozPlans.emplace(key,std::move(op));
                                             cublasLtMatmulPreferenceDestroy(pref);
                                             return;
