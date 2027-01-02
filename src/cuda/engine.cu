@@ -176,7 +176,7 @@ struct GpuEngine::Impl {
             dense.workspace=workspace.p;
         }
         check(cudaMemsetAsync(flags.p,0,sizeof(GridState),queue));
-        int initial=n;
+        int initial=std::max(1,n-1);
         if (auto v=getenv("NETERO_EDGE_CAPACITY")) initial=std::max(1,std::stoi(v)/n);
         grow(initial);
         check(cudaStreamSynchronize(queue));
@@ -197,9 +197,10 @@ struct GpuEngine::Impl {
         }
         Cell c;
         if (!c.init(hostBox)) throw std::runtime_error("invalid UMA cell");
-        double degree=m.n;
+        double images=1.0;
         if (hostBox) for (auto v:{c.ra,c.rb,c.rc})
-            degree*=1+std::floor(2.00001*(m.cutoff+padding)*std::sqrt(dot(v,v)));
+            images*=1+std::floor(2.00001*(m.cutoff+padding)*std::sqrt(dot(v,v)));
+        double degree=std::max(1.0,images*m.n-1.0);
         if (!(degree<=INT_MAX/m.n)) throw std::overflow_error("UMA image reserve exceeds 32-bit indices");
         return int(degree);
     }
@@ -248,6 +249,7 @@ struct GpuEngine::Impl {
             check(cudaPeekAtLastError());
         } catch (...) {
             warm=false;
+            for(auto& g:graphs) g.reset();
             storage.swap(next);
             throw;
         }

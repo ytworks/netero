@@ -36,7 +36,8 @@ def stage(name):
                 "boundaries": "edge_sort", "sortedges": "edge_sort",
                 "segmentsfast": "aggregation",
                 "gathergradfast": "backward", "scattergradfast": "backward",
-                "addbias": "gemm"}.get(kernel, "other_uma")
+                "addbias": "gemm", "quantize3slabs": "gemm",
+                "combine3mx3n": "gemm", "transposef32": "gemm"}.get(kernel, "other_uma")
     if "netero::" in name:
         if "::gatherpositions" in name or "::addforces" in name:
             return "adapter"
@@ -46,7 +47,7 @@ def stage(name):
             return "edge_sort"
         if "devicescan" in name or "::scan::" in name:
             return "neighbors"
-    if any(x in name for x in ("gemm", "cublas", "cutlass")):
+    if any(x in name for x in ("gemm", "cublas", "cutlass", "imma", "xmma")):
         return "gemm"
     if any(
         x in name for x in ("langevin", "verlet", "settle", "shake", "ccma", "constraint", "integrat")

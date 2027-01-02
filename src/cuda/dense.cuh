@@ -1,5 +1,6 @@
 #pragma once
 #include "dense_plan.h"
+#include "ozaki.cuh"
 #include "ops.h"
 #include <cublasLt.h>
 #include <cutlass/gemm/device/gemm.h>
@@ -134,12 +135,21 @@ __global__ void addBias(float* out,const float* bias,size_t count,int n) {
 }
 struct Dense {
     cublasLtHandle_t handle{};
-    using Key=std::tuple<int,int,int,bool,const float*>;
+    using Key=std::tuple<int,int,int,bool,const float*,const float*>;
     using AlgoKey=std::tuple<int,int,int,bool,bool>;
+    using WeightKey=std::tuple<const float*,bool,int,int>;
+    struct TunedAlgo {
+        bool useOzaki=false;
+        cublasLtMatmulAlgo_t algo{};
+        float ms=1e30f;
+    };
     std::map<Key,std::unique_ptr<LtPlan>> plans;
-    std::map<AlgoKey,cublasLtMatmulAlgo_t> tunedAlgos;
+    std::map<Key,std::unique_ptr<OzakiPlan>> ozPlans;
+    std::map<WeightKey,std::unique_ptr<OzakiWeight>> ozWeights;
+    std::map<AlgoKey,TunedAlgo> tunedAlgos;
+    OzakiScratch ozScratch[3];
     std::string mode;
-    bool tf32,forceSeparate=false;
+    bool tf32,forceSeparate=false,ozakiEnabled=false;
     void* workspace=nullptr;
     // Count distinct plans (including the bias address), not graph launches.
     long long fallbacks=0,separateBiasPlans=0;
@@ -151,10 +161,30 @@ struct Dense {
             if (!forceSeparate && std::string(option)!="0")
                 throw std::invalid_argument("NETERO_SEPARATE_BIAS must be 0 or 1");
         }
+        ozakiEnabled=(mode=="cublaslt" && !tf32 && !forceSeparate);
+        if (auto option=std::getenv("NETERO_OZAKI")) {
+            if (std::string(option)=="0") ozakiEnabled=false;
+            else if (std::string(option)!="1")
+                throw std::invalid_argument("NETERO_OZAKI must be 0 or 1");
+        }
         if (mode=="cublaslt") checkBlas(cublasLtCreate(&handle));
         else if (mode!="cutlass" && mode!="custom") throw std::invalid_argument("unknown UMA GEMM backend");
     }
-    ~Dense(){plans.clear(); if (handle) cublasLtDestroy(handle);}
+    ~Dense(){ozPlans.clear(); ozWeights.clear(); plans.clear(); if (handle) cublasLtDestroy(handle);}
+    const OzakiWeight* getOzakiWeight(const float* wPtr,bool back,int outN,int k,cudaStream_t stream) {
+        auto wk=WeightKey{wPtr,back,outN,k};
+        auto it=ozWeights.find(wk);
+        if (it!=ozWeights.end()) return it->second.get();
+        auto ow=std::make_unique<OzakiWeight>();
+        if (!ow->build(wPtr,back,outN,k,stream)) return nullptr;
+        auto* raw=ow.get();
+        ozWeights.emplace(wk,std::move(ow));
+        return raw;
+    }
+    bool ensureOzakiScratch(int m,int n,int k) {
+        for (int s=0;s<3;++s) if (!ozScratch[s].ensure(m,n,k)) return false;
+        return true;
+    }
     template<bool Back> void run(int m,Matrix a,const float* input,float* dest,float alpha,
                                  bool add,cudaStream_t stream,bool warm,int wsSlot=0) {
         int n=Back?a.k:a.n,k=Back?a.n:a.k;
@@ -162,7 +192,12 @@ struct Dense {
         float beta=add?1:0;
         void* ws=workspace?static_cast<unsigned char*>(workspace)+size_t(wsSlot)*workspaceBytes:nullptr;
         if (mode=="cublaslt") {
-            auto key=Key{m,n,k,Back,bias};
+            auto key=Key{m,n,k,Back,bias,a.w};
+            auto oit=ozPlans.find(key);
+            if (oit!=ozPlans.end()) {
+                if (!warm) oit->second->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
+                return;
+            }
             auto it=plans.find(key);
             auto multiplyAlgo=[&](const LtPlan& p,const cublasLtMatmulAlgo_t& algo) {
                 return cublasLtMatmul(handle,p.op,&alpha,a.w,p.w,input,p.x,&beta,
@@ -173,17 +208,35 @@ struct Dense {
             };
             if (it==plans.end()) {
                 if (!warm) throw std::logic_error("unexpected UMA matrix shape during execution");
+                auto algoKey=AlgoKey{m,n,k,Back,bias!=nullptr};
+                auto ait=tunedAlgos.find(algoKey);
+                if (ait!=tunedAlgos.end() && ait->second.useOzaki && ozakiEnabled && ozakiEligible(m,n,k)) {
+                    if (ensureOzakiScratch(m,n,k)) {
+                        if (auto* ow=getOzakiWeight(a.w,Back,n,k,stream)) {
+                            auto op=std::make_unique<OzakiPlan>();
+                            if (op->create(m,n,k,ow,bias)) {
+                                op->algo=ait->second.algo;
+                                op->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
+                                ozPlans.emplace(key,std::move(op));
+                                return;
+                            }
+                        }
+                    }
+                }
                 std::unique_ptr<LtPlan> plan;
+                float bestSimtMs=1e30f;
+                bool simtTimed=false;
                 auto attempt=[&](bool fused) {
                     auto candidate=std::make_unique<LtPlan>();
                     if (!candidate->create(m,n,k,Back,fused?bias:nullptr,tf32)) return false;
-                    auto algoKey=AlgoKey{m,n,k,Back,fused && bias!=nullptr};
-                    auto ait=tunedAlgos.find(algoKey);
-                    if (ait!=tunedAlgos.end()) {
-                        candidate->result.algo=ait->second;
+                    auto ak=AlgoKey{m,n,k,Back,fused && bias!=nullptr};
+                    auto ta=tunedAlgos.find(ak);
+                    if (ta!=tunedAlgos.end() && !ta->second.useOzaki) {
+                        candidate->result.algo=ta->second.algo;
                         candidate->result.state=CUBLAS_STATUS_SUCCESS;
                         candidate->result.workspaceSize=workspaceBytes;
                         if (supported(multiply(*candidate))) {
+                            bestSimtMs=ta->second.ms;
                             plan=std::move(candidate);
                             return true;
                         }
@@ -209,7 +262,7 @@ struct Dense {
                             return true;
                         }
                         checkCudaLt(cudaEventRecord(ev0->handle,stream));
-                        for (int rep=0;rep<2;rep++)
+                        for (int rep=0;rep<4;rep++)
                             checkBlas(multiplyAlgo(*candidate,algo));
                         checkCudaLt(cudaEventRecord(ev1->handle,stream));
                         checkCudaLt(cudaEventSynchronize(ev1->handle));
@@ -246,7 +299,9 @@ struct Dense {
                     candidate->result.algo=bestAlgo;
                     candidate->result.state=CUBLAS_STATUS_SUCCESS;
                     candidate->result.workspaceSize=workspaceBytes;
-                    tunedAlgos[algoKey]=bestAlgo;
+                    bestSimtMs=bestMs;
+                    simtTimed=shouldTime;
+                    tunedAlgos[ak]={false,bestAlgo,bestMs};
                     plan=std::move(candidate);
                     return true;
                 };
@@ -257,6 +312,74 @@ struct Dense {
                     throw std::runtime_error(std::string(error.what())+" (m="+std::to_string(m)+
                         ", n="+std::to_string(n)+", k="+std::to_string(k)+
                         (Back?", adjoint":", forward")+(tf32?", tf32)":", fp32)"));
+                }
+                if (plan && simtTimed && ozakiEnabled && ozakiEligible(m,n,k) &&
+                    route!=LtRoute::SeparateBias && ensureOzakiScratch(m,n,k)) {
+                    if (auto* ow=getOzakiWeight(a.w,Back,n,k,stream)) {
+                        auto op=std::make_unique<OzakiPlan>();
+                        if (op->create(m,n,k,ow,bias)) {
+                            cublasLtMatmulPreference_t pref{};
+                            if (cublasLtMatmulPreferenceCreate(&pref)==CUBLAS_STATUS_SUCCESS) {
+                                cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                                     &workspaceBytes,sizeof(workspaceBytes));
+                                cublasLtMatmulHeuristicResult_t res[24]; int cnt=0;
+                                if (cublasLtMatmulAlgoGetHeuristic(handle,op->op,op->lw,op->lx,op->ly,op->ly,
+                                                                   pref,24,res,&cnt)==CUBLAS_STATUS_SUCCESS && cnt>0) {
+                                    quantize3Slabs<<<m,128,0,stream>>>(input,ozScratch[wsSlot].x3,ozScratch[wsSlot].exX,m,k);
+                                    LtEvent e0,e1;
+                                    float bestGMs=1e30f; bool foundOz=false; cublasLtMatmulAlgo_t bestOzAlgo{};
+                                    auto evalOz=[&](const cublasLtMatmulAlgo_t& cand) {
+                                        if (op->runGemm(handle,ozScratch[wsSlot],cand,ws,workspaceBytes,stream)!=CUBLAS_STATUS_SUCCESS) return;
+                                        checkCudaLt(cudaEventRecord(e0.handle,stream));
+                                        for (int r=0;r<4;++r)
+                                            checkBlas(op->runGemm(handle,ozScratch[wsSlot],cand,ws,workspaceBytes,stream));
+                                        checkCudaLt(cudaEventRecord(e1.handle,stream));
+                                        checkCudaLt(cudaEventSynchronize(e1.handle));
+                                        float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,e0.handle,e1.handle));
+                                        if (!foundOz || ms<bestGMs) {bestGMs=ms; bestOzAlgo=cand; foundOz=true;}
+                                    };
+                                    for (int i=0;i<cnt && i<12;++i) {
+                                        if (res[i].state!=CUBLAS_STATUS_SUCCESS || res[i].workspaceSize>workspaceBytes) continue;
+                                        evalOz(res[i].algo);
+                                        if (i<4) {
+                                            int skSup=0; size_t ret=0;
+                                            if (cublasLtMatmulAlgoCapGetAttribute(&res[i].algo,
+                                                    CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&skSup,sizeof(skSup),&ret)==CUBLAS_STATUS_SUCCESS
+                                                && skSup) {
+                                                for (int sk:{2,4}) {
+                                                    cublasLtMatmulAlgo_t alt=res[i].algo;
+                                                    uint32_t red=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                                                    cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&sk,sizeof(sk));
+                                                    cublasLtMatmulAlgoConfigSetAttribute(&alt,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&red,sizeof(red));
+                                                    cublasLtMatmulHeuristicResult_t chk{};
+                                                    if (cublasLtMatmulAlgoCheck(handle,op->op,op->lw,op->lx,op->ly,op->ly,&alt,&chk)==CUBLAS_STATUS_SUCCESS
+                                                        && chk.workspaceSize<=workspaceBytes)
+                                                        evalOz(alt);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (foundOz) {
+                                        op->algo=bestOzAlgo;
+                                        op->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
+                                        checkCudaLt(cudaEventRecord(e0.handle,stream));
+                                        for (int r=0;r<4;++r)
+                                            op->run(handle,input,dest,alpha,add,ozScratch[wsSlot],ws,workspaceBytes,stream);
+                                        checkCudaLt(cudaEventRecord(e1.handle,stream));
+                                        checkCudaLt(cudaEventSynchronize(e1.handle));
+                                        float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
+                                        if (ozMs<bestSimtMs*0.97f) {
+                                            tunedAlgos[algoKey]={true,bestOzAlgo,ozMs};
+                                            ozPlans.emplace(key,std::move(op));
+                                            cublasLtMatmulPreferenceDestroy(pref);
+                                            return;
+                                        }
+                                    }
+                                }
+                                cublasLtMatmulPreferenceDestroy(pref);
+                            }
+                        }
+                    }
                 }
                 if (plan) plan->separateBias=route==LtRoute::SeparateBias;
                 it=plans.emplace(key,std::move(plan)).first;
@@ -289,7 +412,7 @@ struct Dense {
                 if (bias) addBias<<<(size_t(m)*n+255)/256,256,0,stream>>>(dest,bias,size_t(m)*n,n);
                 return;
             }
-            if (warm && plans.emplace(Key{m,n,k,Back,bias},nullptr).second) ++fallbacks;
+            if (warm && plans.emplace(Key{m,n,k,Back,bias,a.w},nullptr).second) ++fallbacks;
         }
         if (!warm) tiles(m,a,input,dest,Back,1,alpha,add,stream);
     }
