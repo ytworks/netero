@@ -368,16 +368,20 @@ struct GpuEngine::Impl {
         int n=m.n, blocks=(n+127)/128;
         Search g{m,flags.p,storage->stride,storage->capacity,grid,indices.p,indices.p+n,indices.p+2*n,
                  indices.p+3*n,base.p,shift.p,storage->candidates.p,storage->edges.p,limits.p,indices.p+4*n};
-        checkBox<<<1,1,0,launch>>>(g,box);
-        checkMove<<<blocks,128,0,launch>>>(g,xyz);
-        clearGrid<<<blocks,128,0,launch>>>(g);
-        binAtoms<<<blocks,128,0,launch>>>(g,xyz);
-        buildCandidates<<<blocks,128,0,launch>>>(g,xyz);
-        selectLimits<<<n,256,0,launch>>>(g,xyz);
-        compact<false><<<blocks,128,0,launch>>>(g,xyz);
-        check(cub::DeviceScan::ExclusiveSum(scan.p,scanBytes,g.activeCounts,g.offset,n,launch));
-        finishSearch<<<1,1,0,launch>>>(g,fault.device);
-        compact<true><<<blocks,128,0,launch>>>(g,xyz);
+        if (!grid && n>0 && n<=32 && storage->stride<=m.maxNeighbors) {
+            neighborsSmallN<<<1,n*32,0,launch>>>(g,xyz,box,fault.device);
+        } else {
+            checkBox<<<1,1,0,launch>>>(g,box);
+            checkMove<<<blocks,128,0,launch>>>(g,xyz);
+            clearGrid<<<blocks,128,0,launch>>>(g);
+            binAtoms<<<blocks,128,0,launch>>>(g,xyz);
+            buildCandidates<<<blocks,128,0,launch>>>(g,xyz);
+            selectLimits<<<n,256,0,launch>>>(g,xyz);
+            compact<false><<<blocks,128,0,launch>>>(g,xyz);
+            check(cub::DeviceScan::ExclusiveSum(scan.p,scanBytes,g.activeCounts,g.offset,n,launch));
+            finishSearch<<<1,1,0,launch>>>(g,fault.device);
+            compact<true><<<blocks,128,0,launch>>>(g,xyz);
+        }
         check(cudaPeekAtLastError());
         if (!graph) {++syncs; eagerCount=status().total;}
     }
@@ -416,8 +420,9 @@ struct GpuEngine::Impl {
                     if (f.reverse) gateFast<true,true><<<grid,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
                     else gateFast<true,false><<<grid,256,0,launch>>>(n,f.in,f.out,f.scalar,f.dscalar);
                 } else {
-                    if (f.reverse) gateFast<false,true><<<grid,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
-                    else gateFast<false,false><<<grid,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr);
+                    const int* actM=&window.p->count;
+                    if (f.reverse) gateFast<false,true><<<grid,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr,actM);
+                    else gateFast<false,false><<<grid,256,0,launch>>>(n,f.in,f.out,nullptr,nullptr,actM);
                 }
                 return;
             }

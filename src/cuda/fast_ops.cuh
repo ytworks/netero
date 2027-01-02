@@ -757,11 +757,15 @@ __global__ void scatterGradFast(Batch b, Planes x, Planes grad, const float* nod
 // Degree-parallel (r, l, ch4) float4 Gate for both edge planes and node tensors.
 // Grid: ((rows*(c/4)+255)/256, L+1), Block: 256.
 template<bool HasScalar, bool Reverse>
-__global__ void gateFast(int rows, Planes in, Planes out, float* scalar, float* dscalar) {
+__global__ void gateFast(int rows, Planes in, Planes out, float* scalar, float* dscalar,
+                         const int* activeM = nullptr) {
     int c = in.c, c4 = c >> 2, L = in.L;
     size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(rows) * c4) return;
     int r = int(idx / c4);
+    if constexpr (!HasScalar) {
+        if (activeM && r >= *activeM) return;
+    }
     int ch4 = int(idx - size_t(r) * c4);
     int ch = ch4 << 2;
     int l = blockIdx.y;

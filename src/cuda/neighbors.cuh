@@ -229,5 +229,184 @@ template<bool Write> __global__ void compact(Search g,const float* xyz) {
     }
     if (!Write) g.activeCounts[i]=count;
 }
+// Fused single-block neighbor search for small ML regions (n <= 32, !grid,
+// stride <= maxNeighbors). Collapses all 11 neighbor kernels + CUB scan into
+// 1 block of n warps with identical fault and edge-ordering semantics.
+__global__ void neighborsSmallN(Search g,const float* xyz,const float* box,int* notice) {
+    const int n=g.spec.n;
+    const int tid=threadIdx.x;
+    const int warp=tid>>5;
+    const int lane=tid&31;
+    __shared__ Cell shCell;
+    __shared__ Vec shPos[32],shShift[32];
+    __shared__ int shAct[32],shCand[32],shOff[32];
+    __shared__ int shInvalid;
+    if (tid==0) {
+        auto& state=*g.state;
+        state.begin();
+        state.stats={};
+        int inv=state.invalid;
+        Cell cell;
+        if (!inv) {
+            if (!cell.init(box)) {inv=BadCell; state.invalid=BadCell;}
+            else state.cell=cell;
+        }
+        shCell=state.cell;
+        shInvalid=inv;
+    }
+    __syncthreads();
+    if (shInvalid) {
+        if (tid==0) {g.state->total=0; g.state->rebuild=1; *notice=shInvalid;}
+        return;
+    }
+    const Cell c=shCell;
+    if (tid<n) {
+        Vec p=load(xyz+3*tid);
+        if (!validPosition(p) || !c.validImage(p))
+            atomicCAS(&shInvalid,0,int(BadCoordinates));
+        shPos[tid]=p;
+        shShift[tid]=c.shift(int(floorf(dot(c.ra,p))),int(floorf(dot(c.rb,p))),int(floorf(dot(c.rc,p))));
+        g.base[tid]=p;
+        g.shift[tid]=shShift[tid];
+    }
+    __syncthreads();
+    if (shInvalid) {
+        if (tid==0) {
+            g.state->invalid=shInvalid;
+            g.state->total=0;
+            g.state->rebuild=1;
+            *notice=shInvalid;
+        }
+        return;
+    }
+    const float rad=g.spec.cutoff+padding;
+    const float rad2=rad*rad;
+    const float cut=g.spec.cutoff*g.spec.cutoff;
+    const Key bins=dimensions(c,rad);
+    const bool minImg=minimumImage(bins);
+
+    if (minImg || !c.periodic) {
+        Vec v{0,0,0};
+        float rr=0.f;
+        bool cand=false,act=false;
+        if (warp<n && lane<n && lane!=warp) {
+            if (c.periodic) {
+                Vec dst=shPos[warp]-shShift[warp];
+                Vec d0=dst-(shPos[lane]-shShift[lane]);
+                Vec t=c.shift(binIndex(nearbyintf(dot(c.ra,d0))),binIndex(nearbyintf(dot(c.rb,d0))),
+                              binIndex(nearbyintf(dot(c.rc,d0))));
+                Vec off=t+shShift[warp]-shShift[lane];
+                v=shPos[lane]-shPos[warp]+off;
+            } else {
+                v=shPos[lane]-shPos[warp];
+            }
+            rr=dot(v,v);
+            cand=(rr<=rad2);
+            act=(rr>0.f && rr<=cut);
+        }
+        unsigned candMask=__ballot_sync(0xffffffffu,cand);
+        unsigned actMask=__ballot_sync(0xffffffffu,act);
+        if (warp<n && lane==0) {
+            shCand[warp]=__popc(candMask);
+            shAct[warp]=__popc(actMask);
+        }
+        __syncthreads();
+        if (warp==0) {
+            int cnt=lane<n?shAct[lane]:0;
+            int deg=lane<n?shCand[lane]:0;
+            int sum=cnt;
+            #pragma unroll
+            for (int off=1;off<32;off<<=1) {
+                int up=__shfl_up_sync(0xffffffffu,sum,off);
+                if (lane>=off) sum+=up;
+            }
+            int mx=deg;
+            #pragma unroll
+            for (int off=16;off>0;off>>=1)
+                mx=max(mx,__shfl_xor_sync(0xffffffffu,mx,off));
+            if (lane<n) shOff[lane]=sum-cnt;
+            __syncwarp();
+            if (lane==0) {
+                g.state->degree=mx;
+                g.state->finish(n>0?shOff[n-1]:0,n>0?shAct[n-1]:0,g.stride,g.capacity);
+                shInvalid=g.state->invalid;
+                if (shInvalid) *notice=shInvalid;
+            }
+        }
+        __syncthreads();
+        if (!shInvalid && act) {
+            int localPos=__popc(actMask&((1u<<lane)-1u));
+            int k=shOff[warp]+localPos;
+            g.active[k]={lane,warp,(1.f/sqrtf(rr))*v,sqrtf(rr)};
+        }
+        return;
+    }
+
+    // Small periodic cell with multiple images (still bounded by stride <= maxNeighbors).
+    const int nx=int(ceilf(rad*sqrtf(dot(c.ra,c.ra))));
+    const int ny=int(ceilf(rad*sqrtf(dot(c.rb,c.rb))));
+    const int nz=int(ceilf(rad*sqrtf(dot(c.rc,c.rc))));
+    int candCnt=0,actCnt=0;
+    if (warp<n) {
+        for (int x=-nx;x<=nx;++x) for (int y=-ny;y<=ny;++y) for (int z=-nz;z<=nz;++z) {
+            Vec t=c.shift(x,y,z)+shShift[warp];
+            bool cand=false,act=false;
+            if (lane<n && (warp!=lane || x || y || z)) {
+                Vec off=t-shShift[lane];
+                Vec v=shPos[lane]-shPos[warp]+off;
+                float rr=dot(v,v);
+                cand=(rr<=rad2);
+                act=(rr>0.f && rr<=cut);
+            }
+            candCnt+=__popc(__ballot_sync(0xffffffffu,cand));
+            actCnt+=__popc(__ballot_sync(0xffffffffu,act));
+        }
+        if (lane==0) {shCand[warp]=candCnt; shAct[warp]=actCnt;}
+    }
+    __syncthreads();
+    if (warp==0) {
+        int cnt=lane<n?shAct[lane]:0;
+        int deg=lane<n?shCand[lane]:0;
+        int sum=cnt;
+        #pragma unroll
+        for (int off=1;off<32;off<<=1) {
+            int up=__shfl_up_sync(0xffffffffu,sum,off);
+            if (lane>=off) sum+=up;
+        }
+        int mx=deg;
+        #pragma unroll
+        for (int off=16;off>0;off>>=1)
+            mx=max(mx,__shfl_xor_sync(0xffffffffu,mx,off));
+        if (lane<n) shOff[lane]=sum-cnt;
+        __syncwarp();
+        if (lane==0) {
+            g.state->degree=mx;
+            g.state->finish(n>0?shOff[n-1]:0,n>0?shAct[n-1]:0,g.stride,g.capacity);
+            shInvalid=g.state->invalid;
+            if (shInvalid) *notice=shInvalid;
+        }
+    }
+    __syncthreads();
+    if (shInvalid || warp>=n) return;
+    int pos=shOff[warp];
+    for (int x=-nx;x<=nx;++x) for (int y=-ny;y<=ny;++y) for (int z=-nz;z<=nz;++z) {
+        Vec t=c.shift(x,y,z)+shShift[warp];
+        Vec v{0,0,0};
+        float rr=0.f;
+        bool act=false;
+        if (lane<n && (warp!=lane || x || y || z)) {
+            Vec off=t-shShift[lane];
+            v=shPos[lane]-shPos[warp]+off;
+            rr=dot(v,v);
+            act=(rr>0.f && rr<=cut);
+        }
+        unsigned actMask=__ballot_sync(0xffffffffu,act);
+        if (act) {
+            int localPos=__popc(actMask&((1u<<lane)-1u));
+            g.active[pos+localPos]={lane,warp,(1.f/sqrtf(rr))*v,sqrtf(rr)};
+        }
+        pos+=__popc(actMask);
+    }
+}
 }
 }

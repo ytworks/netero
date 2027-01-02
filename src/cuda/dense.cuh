@@ -184,8 +184,8 @@ struct Dense {
     using WeightKey=std::tuple<const float*,bool,int,int>;
     using TransKey=std::tuple<const float*,int,int,int>;
     struct TunedAlgo {
-        bool useOzaki=false,useTransposed=false,usePred=false,predUse32=false;
-        int predSplitK=1;
+        bool useOzaki=false,useTransposed=false,usePred=false;
+        int predTile=0,predSplitK=1;
         cublasLtMatmulAlgo_t algo{};
         float ms=1e30f;
     };
@@ -420,7 +420,7 @@ struct Dense {
                     if (wPtr) {
                         auto pp=std::make_unique<PredPlan>();
                         pp->execW=wPtr; pp->bias=bias; pp->m=m; pp->n=n; pp->k=k;
-                        pp->splitK=ait->second.predSplitK; pp->use32=ait->second.predUse32;
+                        pp->splitK=ait->second.predSplitK; pp->tileKind=ait->second.predTile;
                         pp->useTransposed=!Back;
                         pp->run(input,dest,ws,nullptr,m,stream);
                         predPlans.emplace(key,std::move(pp));
@@ -495,7 +495,7 @@ struct Dense {
                     }
                     bestSimtMs=bestMs;
                     simtTimed=shouldTime;
-                    if (shouldTime) tunedAlgos[ak]={false,pickedTransposed,false,false,1,candidate->result.algo,bestMs};
+                    if (shouldTime) tunedAlgos[ak]={false,pickedTransposed,false,0,1,candidate->result.algo,bestMs};
                     plan=std::move(candidate);
                     return true;
                 };
@@ -516,29 +516,30 @@ struct Dense {
                         int kTotal=k>>3;
                         LtEvent e0,e1;
                         float bestPredMs=1e30f;
-                        int bestSk=1; bool bestUse32=false; bool foundPred=false;
-                        for (bool use32:{false,true}) {
+                        int bestSk=1,bestTile=0; bool foundPred=false;
+                        for (int tileKind:{0,1,2}) {
                             for (int sk:{1,2,4,6,8}) {
                                 if (sk>kTotal) continue;
                                 if (sk>1 && (!ws || size_t(sk)*m*n*sizeof(float)>workspaceBytes)) continue;
-                                launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,use32,nullptr,tuneM,stream);
-                                launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,use32,nullptr,tuneM,stream);
+                                launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);
+                                launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);
                                 checkCudaLt(cudaEventRecord(e0.handle,stream));
                                 for (int r=0;r<6;++r)
-                                    launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,use32,nullptr,tuneM,stream);
+                                    launchPredSgemm(input,wPtr,dest,bias,ws,m,n,k,sk,tileKind,nullptr,tuneM,stream);
                                 checkCudaLt(cudaEventRecord(e1.handle,stream));
                                 checkCudaLt(cudaEventSynchronize(e1.handle));
                                 float ms=0; checkCudaLt(cudaEventElapsedTime(&ms,e0.handle,e1.handle));
-                                if (!foundPred || ms<bestPredMs) {
-                                    bestPredMs=ms; bestSk=sk; bestUse32=use32; foundPred=true;
+                                float threshold=(!foundPred || sk<=bestSk)?1.f:0.95f;
+                                if (!foundPred || ms<bestPredMs*threshold) {
+                                    bestPredMs=ms; bestSk=sk; bestTile=tileKind; foundPred=true;
                                 }
                             }
                         }
                         if (foundPred && bestPredMs<bestSimtMs) {
                             auto pp=std::make_unique<PredPlan>();
                             pp->execW=wPtr; pp->bias=bias; pp->m=m; pp->n=n; pp->k=k;
-                            pp->splitK=bestSk; pp->use32=bestUse32; pp->useTransposed=!Back;
-                            tunedAlgos[algoKey]={false,!Back,true,bestUse32,bestSk,{},bestPredMs};
+                            pp->splitK=bestSk; pp->tileKind=bestTile; pp->useTransposed=!Back;
+                            tunedAlgos[algoKey]={false,!Back,true,bestTile,bestSk,{},bestPredMs};
                             predPlans.emplace(key,std::move(pp));
                             return;
                         }
@@ -603,7 +604,7 @@ struct Dense {
                                         checkCudaLt(cudaEventSynchronize(e1.handle));
                                         float ozMs=0; checkCudaLt(cudaEventElapsedTime(&ozMs,e0.handle,e1.handle));
                                         if (ozakiForce || ozMs<bestSimtMs*0.90f) {
-                                            tunedAlgos[algoKey]={true,false,false,false,1,bestOzAlgo,ozMs};
+                                            tunedAlgos[algoKey]={true,false,false,0,1,bestOzAlgo,ozMs};
                                             ozPlans.emplace(key,std::move(op));
                                             cublasLtMatmulPreferenceDestroy(pref);
                                             return;
