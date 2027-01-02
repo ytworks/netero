@@ -9,25 +9,40 @@ trajectory at matching precision and MD conditions, separately for each model.
 ## Current Status
 
 [Blackwell verification and speedup](docs/plans/2027-01-01-sm120-speedup.md) is
-active on one dedicated RTX PRO 6000 Blackwell (SM120, CUDA 13.4.3). Replacing
-CUDA Graph conditional nodes (`maxChunks <= 16`) with a static chunk schedule
-and a custom single-block 4-bit `sortEdges` kernel passed all 45 GPU tests on
-UMA-S (604 s) and all 45 GPU tests on UMA-M (4368 s). Targeted Compute Sanitizer
-checks passed with zero errors in `memcheck` and `synccheck`, zero netero errors
-in `initcheck` (remaining uninitialized `cudaMemcpyAsync` reports originate in
-external `libcupo.so.0.3` `KSpace::tune_convolution`), and zero hazards across
-netero kernels in `racecheck` (`cuBLASLt` GEMM volume currently drives high
-`racecheck` host RAM on multi-chunk frames).
+complete on RTX PRO 6000 Blackwell (SM120, CUDA 13.4.3). Commit `af304ef` builds
+with 0 register spills across all 100 SM120 kernels ([sm120-resources.tsv](docs/sm120-resources.tsv))
+and passes all 45 GPU tests on UMA-S (579 s) and all 45 GPU tests on UMA-M
+(4,486 s). Compute Sanitizer on `test_native_gpu.py` (including Ozaki INT8
+Tensor Core GEMMs, batched `radialMLP`, and `chunk_boundary[512]`) passes with
+0 `memcheck` errors, 0 unfiltered `initcheck` errors, 0 `synccheck` (`kns=netero`)
+errors, and 0 `racecheck` (`kns=netero`) hazards. Remaining external tool limits:
+prebuilt `libcupo.so.0.3` reports uninitialized `cudaMemcpyAsync` inside
+`KSpace::tune_convolution` under `initcheck`, and unfiltered `synccheck` overflows
+CUDA 13.4.3's barrier tracker inside NVIDIA's `nvjet` TMA kernels.
 
-Next: capture baseline A–D timings and `nsys` profiles on solvated `ligand`
-(723 atoms, 27 ML) and `complex` (8,959 atoms, 27 ML) for UMA-S and UMA-M, then
-optimize the dominant CUDA kernels while preserving strict FP32 `acceptance.json`
-compliance.
+Paired strict-FP32 medians (5×1000 steps native, 3×100 steps PyTorch A, 0 host
+syncs, all passing `acceptance.json`): UMA-S `ligand` B **1.221 ms/step**
+(7.07 ns/day, **55.6× vs A**, **3.76× vs baseline**), UMA-S `complex` D
+**1.271 ms/step** (6.80 ns/day, **54.7× vs A**, **3.65× vs baseline**), UMA-M
+`ligand` B **5.539 ms/step** (1.56 ns/day, **26.6× vs A**, **3.84× vs baseline**),
+UMA-M `complex` D **5.639 ms/step** (1.53 ns/day, **27.4× vs A**, **3.77× vs
+baseline**). GEMM + stream overlap now represents ~81% of UMA-M step time.
 
 All 80 stdlib unit tests pass. Licensed checkpoints and production systems remain
 unavailable; all timings use synthetic full-width checkpoints.
 
 ## Change Log
+
+### 2027-01-02 — Complete SM120 optimization (3.7–3.8x native speedup) and full GPU qualification
+
+Completed [the SM120 speedup plan](docs/plans/2027-01-01-sm120-speedup.md): fused
+SO(2) complex GEMMs (9->3/conv) with 3-stream graph execution, bounded single-chunk
+activation caching, autotuned exact-FP32 Ozaki 3M×3N INT8 Tensor Core GEMMs,
+all-layer batched `radialMLP` overlapped with geometry prep, vectorized `float4`
+edge/node kernels, and async `GatherGrad + radial.last(bwd)` overlap across
+`spectral(bwd)`. Verified 45/45 UMA-S and 45/45 UMA-M GPU tests, 0 spills across
+100 SM120 kernels, clean Compute Sanitizer checks, and 5×1000-step paired A–D
+medians (UMA-S 54.7–55.6× vs A; UMA-M 26.6–27.4× vs A) within `acceptance.json`.
 
 ### 2027-01-01 — Pass all 45 GPU tests on UMA-S and UMA-M with static graphs
 

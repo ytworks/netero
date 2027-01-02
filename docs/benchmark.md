@@ -162,8 +162,7 @@ M では `MODEL=uma-m-1p1` と `build/dimer/m/` を指定する。各構造に�
 `custom`、`cublaslt`、`cutlass` を FP32 で個別に測る。既定は cuBLASLt で、
 候補の自動選択は行わない。辺のチャンクサイズは `--chunk-size` で
 512、1024、2048、4096 から選ぶ。既定は 4096。
-`edge_checkpointing=recompute_per_chunk` は逆伝播の際に辺の中間値を
-チャンクごとに再計算する設定で、独自推論では常に有効。
+`edge_checkpointing=recompute_per_chunk` は複数チャンク時や `NETERO_RECOMPUTE=1` 時に逆伝播で辺の中間値をチャンクごとに再計算する方針を表す。`NETERO_RECOMPUTE=0`（既定）かつ全辺が単一チャンクに収まる場合（上限 1,536 MiB、不足時は自動フォールバック）は、順伝播の辺・ノード中間値と一括バッチ化した `radialMLP` 出力を保持して逆伝播の再計算を省略する。また `cublaslt` の FP32 経路では、大規模な行列積に対して INT8 Tensor Core 上の厳密 3M×3N Ozaki 分解（`NETERO_OZAKI=0` で無効化可）をウォームアップ時に自動計測・選択し、SIMT FP32 と同等の数値検収精度を保ったまま高速化する。
 `NETERO_RECOMPUTE=0`（既定）では、同じ座標評価内で Wigner 回転とその微分、
 辺の順序と両方向の索引を共有する。実辺数が 1 チャンクに収まれば通常の作業領域だけで共有できる。
 CUDA の追加確保量は有効辺数が決まる前に[近傍の予約容量から決める](layout.md)。
